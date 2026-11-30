@@ -1,0 +1,225 @@
+# SituationBoard 導入パッケージ
+
+版数: {{VERSION}}
+構成: {{PROFILE}}（client-setup = 既存 Python / standalone = 同梱 Python）
+作成: {{GENERATED}}
+
+このパッケージは、メールと作業の状況を1画面で見る SituationBoard の初期版です。
+管理者権限は要りません。
+インターネット接続も不要です。
+元のメール、Redmine、GitLab は読み取るだけで、変更しません。
+
+構成は `client-setup` または `standalone` です。
+`client-setup` は既存の client-setup Python を使います。
+`standalone` は Python と pywin32 を同梱します。
+セットアップ後の画面と操作は同じです。
+
+## まず読む
+
+- 機能紹介: `app\docs\guides\features.md`
+- 試行ユーザー向けセットアップ: `app\docs\guides\trial-setup.md`
+- 困ったとき: `app\docs\guides\troubleshooting.md`
+
+## はじめる前に
+
+- Windows 10 または Windows 11 の、標準ユーザーで使います。
+- `client-setup` 版は、client-setup の Python を使います。
+  既定では `%LOCALAPPDATA%\EdgeAI` の Python を使います。
+- `standalone` 版は、同梱の Python を `%LOCALAPPDATA%\EdgeAI` に置いて使います。
+  client-setup は要りません。
+  client-setup が既にある PC では、その Python を再利用します。
+- 実メールを読むには、Outlook Classic が起動している必要があります。
+  新 Outlook だけの環境では、デモデータで動きます。
+- Redmine / GitLab / AI は、`site\config.json` を設定したときだけ使います。
+  未設定でも、メールの分類と要約はルールで動きます。
+
+## 導入
+
+1. zip を `C:\Temp\situation-board-<版数>` のような短い作業フォルダへ
+   「すべて展開」で展開します。zip の中から直接実行しないでください。
+   前回展開したフォルダへ重ねて展開しないでください。
+2. 展開した直後の `setup.cmd` を実行します。管理者権限は要りません。
+3. 配布物の確認、複写、自己点検が順に進みます。
+   standalone では runtime の確認と複写も行います。
+   自己点検は実メールと AI を呼ばないため、ネットワーク待ちで止まりません。
+4. 続けて設定案内が始まります。Outlook と AI の使い方を質問されます。
+   わからない項目は Enter で既定値を使えます。
+5. 画面に `起動しました` と URL が出たら完了です。
+
+同じ版の `setup.cmd` をもう一度実行したときは、アプリの複写を飛ばして
+設定案内だけを行います。設定とデータは変わりません。
+アプリを複写し直すときは `setup.cmd --force` を使います。
+
+導入先は `%LOCALAPPDATA%\SituationBoard` です。
+
+```
+%LOCALAPPDATA%\SituationBoard\
+  current.txt
+  runtime.json
+  launcher.cmd
+  rollback.cmd
+  verify.cmd
+  configure.cmd
+  releases\<版数>\app\
+  site\config.json
+  data\
+  logs\
+  tools\install.py
+  tools\configure.py
+```
+
+`site` と `data` は新版を入れても残ります。
+Python は `%LOCALAPPDATA%\EdgeAI\bin\python` に1つだけ置きます。
+standalone を入れても、client-setup の Python があれば複写しません。
+
+環境変数は `launcher.cmd` と `verify.cmd` が `setlocal` の中で設定します。
+ユーザー環境変数とマシン環境変数は変更しません。
+`EDGEAI_HOME` は両方の版で使います。
+
+`site` と `data` は新版を入れても残ります。
+
+## 起動
+
+`%LOCALAPPDATA%\SituationBoard\launcher.cmd` を実行します。
+起動準備の進み具合が CUI に表示されます。
+コンソールを出したくないときは、`set SB_QUIET=1` を設定してから実行します。
+
+```
+[1/7] メール取得
+[2/7] スレッド化
+[3/7] AI分類 3/15
+...
+[7/7] 表示の準備ができました
+起動しました: http://127.0.0.1:8765/
+```
+
+初回起動の環境確認は簡易版です。COM、MCP、AI の確認は、
+画面右上の `環境` を押したときに行います。
+`更新` でメールの取り込みと分類をやり直します。
+`ログ` で持ち帰り用の zip を作ります。
+
+## 最初に持ち帰るログ
+
+初回起動時に、次の場所へログ zip ができます。
+
+```
+%LOCALAPPDATA%\SituationBoard\logs\bundles\situation-board-first-run-<日時>.zip
+```
+
+画面の初回バナーにもパスが出ます。
+任意の時点で作り直す場合は、`%LOCALAPPDATA%\SituationBoard\verify.cmd` を実行します。
+
+zip には次が入ります。
+
+- `doctor-latest.json` — 環境、COM、MCP、AI の可否
+- `last-run.json` — 直近の実行結果
+- `run-history.jsonl` — 実行履歴
+- `events.jsonl` — 起動、更新、環境確認、ログ作成
+- `usage.json` — 利用回数
+- `app.log` — エラーとアクセス
+- `view-summary.json` — 件数とメタ情報だけ
+- `README.txt` — 持ち帰り方
+- `manifest.json` — ファイル一覧と SHA-256
+
+メールの件名、本文、宛先、下書き、`site\config.json`、`view.json` は入りません。
+
+## 設定
+
+初回導入時に `site\config.json` が作られ、続けて設定案内が始まります。
+あとから変更するときは `%LOCALAPPDATA%\SituationBoard\configure.cmd` を実行します。
+
+設定案内で聞くこと:
+
+1. Outlook Classic のメールを読むか。
+2. 画面のポート番号。
+3. 相手の見分け方（自分、社内、顧客、チーム、パートナー）。
+   分からない項目は Enter で今のままにする。あとから `configure.cmd` でやり直せる。
+4. 社内 AI を使うか。
+5. AI を使う場合、接続先 URL、モデルID、APIキー、待ち時間。
+   APIキーは画面に出ません。端末の `site\config.json` にだけ保存します。
+   共有 PC では、設定ファイルに置かず環境変数を使ってください。
+   client-setup の `LAN_LLM_BASE_URL`、`LAN_LLM_MODEL`、`LAN_LLM_API_KEY` が
+   あるときは、それを既定にし、キーは保存しません。
+5. 設定の保存後に、未設定の項目をユーザー環境変数へ保存するか聞かれます。
+   既定は `Y` です。既存の値は上書きしません。
+   あとから client-setup を入れても、同じ値を入力し直さなくて済みます。
+
+v0.1 の設定案内で聞くのは、Outlook と AI だけです。
+Redmine / GitLab は API を使わず、メール中の番号だけを拾うため、
+URL とキーは聞きません。必要になった版で追加します。
+
+わからない項目は Enter で既定値を使えます。
+保存前に内容を確認し、既存の設定は
+`config.json.bak-YYYYmmdd-HHMMSS` に退避します。
+設定案内はネットワークへ接続しません。
+AI の接続確認は、起動後の画面の `AI調整` で行います。
+
+設定案内の最後に、表示データとAIキャッシュを初期状態に戻すか聞きます。
+既定は `N` です。`y` を選んでも、`data\view.json`、`data\ai-cache.json`、
+`data\ai-profile.json` を `data\reset-<日時>\` へ移動するだけで、削除はしません。
+メール、設定、ログは残ります。
+
+API キーは `site\config.json` か、ユーザーの環境変数に置きます。
+共有 PC では設定ファイルに置かず、環境変数を使います。
+初回設定で保存したユーザー環境変数は、
+`configure.cmd --clear-user-env` で削除できます。
+値が後から変わっている項目は消しません。
+Redmine / GitLab は `sources` と `workflow.ticket_system` で切り替えます。
+client-setup の `REDMINE_URL`、`REDMINE_API_KEY`、`GITLAB_API_URL`、
+`GITLAB_TOKEN` は、設定ファイルに値が無いときだけ使います。
+会社固有の値は `site\config.json` だけに置き、配布 zip には入れません。
+
+## 更新
+
+1. アプリを閉じます。
+2. 新しい版の zip を展開します。
+3. `setup.cmd` を実行します。
+4. `current.txt` が新しい版に切り替わります。
+5. `launcher.cmd` で起動します。
+
+`site` と `data` は残ります。
+古い release は `releases` に残るため、すぐ戻せます。
+
+## 戻す
+
+`rollback.cmd` を実行すると、直前の release に戻ります。
+`current.txt` を直接編集しても戻せますが、`rollback.cmd` を使ってください。
+
+## 確認
+
+`verify.cmd` を実行すると、環境確認、ダミー描画、持ち帰りログ作成をまとめて行います。
+導入先の受入では、次を確認します。
+
+- `環境` が表示され、NO-GO の理由が読める
+- `更新` が完了する
+- `ログ` で zip のパスが出る
+- Outlook Classic 起動中なら、実メールの件数が出る
+- 管理者権限を求められない
+
+## 困ったとき
+
+| 現象 | 見るところ | 対応 |
+|---|---|---|
+| `setup.cmd` がすぐ閉じる | 実行制限、または Python 不在 | 展開元の `README.md` と `logs` を確認する。場合は担当者へ渡す |
+| `configure.cmd` で `先に setup.cmd を実行してください` と出る | `site\config.json`、`configure.cmd` の版 | 版を上げて `setup.cmd` を再実行する |
+| `rollback.cmd` で `release がありません` と出る | `current.txt`、`releases`、`rollback.cmd` の版 | 版を上げて `setup.cmd` を再実行する |
+| セットアップが途中で止まる | 画面の最後の `[n/5]` | 自己点検は実メールと AI を呼ばない。止まる場合は `logs\install-*.json` を回収する |
+| 設定をやり直したい | `configure.cmd` | 実行して質問に答える。既存設定はバックアップされる |
+| `manifest の SHA-256 が一致しません` | zip の破損、または改変 | 配布元のハッシュと照合し、zip をコピーし直す |
+| `manifest のファイルがありません` | 展開が不完全 | 展開したフォルダを削除する。zip を右クリック →「すべて展開」で短いパスへ展開し直す。`logs\install-failed-<日時>.json` の `missing` を見る |
+| `No Python runtime was found` | 配布物と PC の組み合わせ | client-setup 版なら client-setup を入れる。入れられなければ standalone 版を使う |
+| `runtime のファイルがありません` | standalone の展開が不完全 | 展開したフォルダを削除し、zip を「すべて展開」で展開し直す |
+| standalone の容量が足りない | 展開先と `%LOCALAPPDATA%` | 展開後に約45MB、導入後に約45MBを使う |
+| `Outlook が起動していません` | Outlook Classic | Classic を起動してから `更新` を押す |
+| COM の許可表示が出る | Outlook の保護 | 表示に従って一時許可する。恒久設定は情シスに相談する |
+| MCP が NO-GO | `%LOCALAPPDATA%\EdgeAI\mcp.json` | アプリはMCPなしでも動く。必要なら client-setup の設定を直す |
+| AI が NO-GO | `site\config.json` の `ai` | ルール要約で動く。接続先とモデル名を確認する |
+| 画面が白い | `http://127.0.0.1:8765/healthz` | `launcher.cmd` から起動する。ポートが埋まっていれば `launcher.cmd --port 8766` |
+| `launcher.cmd` や `verify.cmd` の文字が記号になる | `.cmd` の文字コード | 新しい配布 zip を使う。`.cmd` は ASCII だけで、日本語の案内は `README.md` にある |
+| ログが欲しい | `logs\bundles` | `ログ` ボタンか `verify.cmd` で zip を作る |
+
+## 触らないもの
+
+`releases`、`current.txt`、`tools` は仕組みのための領域です。
+`site` と `data` は利用者の設定と記録です。
+`releases` の中を直接書き換えないでください。

@@ -1,0 +1,1627 @@
+"""OpenAI 互換 API の呼び出しと、LLM を使った表示データの結合テスト。"""
+
+from __future__ import annotations
+
+import copy
+import json
+import sys
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "src"))
+
+from situation_board import ai_fit, llm  # noqa: E402
+from situation_board.build import build_view  # noqa: E402
+from situation_board.config import load_config  # noqa: E402
+from situation_board.llm import LLMCall, LLMClient, extract_json  # noqa: E402
+from situation_board.classify import completion_evidence  # noqa: E402
+from situation_board.llm_tasks import (  # noqa: E402
+    _apply_classification,
+    _date_literal_in_text,
+    _normalize_kind,
+    _thread_payload,
+    _valid_ai_due,
+    apply_classification_cache,
+    assist_split_chain,
+    classify_threads,
+    daily_brief,
+    judge_split_actions,
+    load_classification_cache,
+    split_suggestions,
+    thread_signature,
+    weekly_summary,
+)
+from situation_board.models import MailMessage, Thread  # noqa: E402
+
+STATE = {"mode": "ok"}
+
+
+class FakeLLMHandler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        return
+
+    def _json(self, value, status=200):
+        body = json.dumps(value, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):  # noqa: N802
+        if self.path.endswith("/models"):
+            self._json({"data": [{"id": "test-model"}]})
+            return
+        self._json({"error": "not_found"}, 404)
+
+    def do_POST(self):  # noqa: N802
+        length = int(self.headers.get("Content-Length") or "0")
+        try:
+            request = json.loads(self.rfile.read(length) or b"{}")
+        except json.JSONDecodeError:
+            self._json({"error": "bad_request"}, 400)
+            return
+        STATE["last_request"] = request
+        if STATE["mode"] == "overflow":
+            user = str((request.get("messages") or [{}, {}])[1].get("content") or "")
+            limit = int(STATE.get("overflow_limit") or 12000)
+            if len(user) > limit:
+                STATE["overflow_calls"] = int(STATE.get("overflow_calls") or 0) + 1
+                self._json({"error": {"message": "maximum context length exceeded"}}, 400)
+                return
+        if STATE["mode"] == "invalid":
+            self._json({"choices": [{"message": {"content": "not-json"}}]})
+            return
+        if STATE["mode"] == "reasoning":
+            self._json(
+                {
+                    "choices": [
+                        {
+                            "message": {"content": "", "reasoning_content": "考え中"},
+                            "finish_reason": "length",
+                        }
+                    ]
+                }
+            )
+            return
+        if STATE["mode"] == "reasoning_continue":
+            messages = request.get("messages") or []
+            if len(messages) >= 4:
+                self._json(
+                    {
+                        "choices": [
+                            {
+                                "message": {
+                                    "content": '{"headline": "ok", "bullets": [], "unknowns": []}',
+                                    "reasoning_content": "",
+                                },
+                                "finish_reason": "stop",
+                            }
+                        ],
+                        "usage": {"prompt_tokens": 30, "completion_tokens": 5, "total_tokens": 35},
+                    }
+                )
+            else:
+                self._json(
+                    {
+                        "choices": [
+                            {
+                                "message": {"content": "", "reasoning_content": "考え中"},
+                                "finish_reason": "length",
+                            }
+                        ],
+                        "usage": {"prompt_tokens": 30, "completion_tokens": 20, "total_tokens": 50},
+                    }
+                )
+            return
+        if STATE["mode"] == "reasoning_retry":
+            if request.get("chat_template_kwargs") or request.get("reasoning_effort") == "none":
+                self._json(
+                    {
+                        "choices": [
+                            {
+                                "message": {
+                                    "content": '{"headline": "retry ok", "bullets": [], "unknowns": []}'
+                                },
+                                "finish_reason": "stop",
+                            }
+                        ]
+                    }
+                )
+            else:
+                self._json(
+                    {
+                        "choices": [
+                            {
+                                "message": {"content": "", "reasoning_content": "考え中"},
+                                "finish_reason": "length",
+                            }
+                        ]
+                    }
+                )
+            return
+        if STATE["mode"] == "length_once":
+            count = STATE.get("length_calls", 0)
+            STATE["length_calls"] = count + 1
+            if count == 0:
+                self._json(
+                    {
+                        "choices": [
+                            {
+                                "message": {
+                                    "content": '{"headline": "x", "bullets": [{"kind": "decision", "text":'
+                                },
+                                "finish_reason": "length",
+                            }
+                        ]
+                    }
+                )
+            else:
+                self._json(
+                    {
+                        "choices": [
+                            {
+                                "message": {
+                                    "content": '{"headline": "ok", "bullets": [], "unknowns": []}'
+                                },
+                                "finish_reason": "stop",
+                            }
+                        ]
+                    }
+                )
+            return
+        system = str((request.get("messages") or [{}])[0].get("content") or "")
+        user_raw = str((request.get("messages") or [{}, {}])[1].get("content") or "{}")
+        try:
+            payload = json.loads(user_raw)
+        except json.JSONDecodeError:
+            payload = {}
+        if "TASK: classify" in system:
+            STATE["classify_calls"] = int(STATE.get("classify_calls") or 0) + 1
+            source = payload.get("threads") or []
+            if STATE["mode"] == "classify_short":
+                # 出力上限で切れたサーバを模す。件数だけ減らし、形は壊さない。
+                source = source[: int(STATE.get("cut_items") or 1)]
+            items = []
+            for index, thread in enumerate(source):
+                items.append(
+                    {
+                        "id": thread.get("id"),
+                        "category": ["act", "wait", "read", "unknown"][index % 4],
+                        "counterpart_type": "team",
+                        "counterpart": "上長C",
+                        "importance": "high" if index == 0 else "normal",
+                        "due": None,
+                        "tags": ["LLM"],
+                        "confidence": 0.9,
+                        "reason": "テスト分類",
+                        "evidence": None,
+                    }
+                )
+            data = {"threads": items}
+        elif "TASK: daily" in system:
+            threads = payload.get("threads") or []
+            data = {
+                "headline": "今日はテストの対応。",
+                "overview": {
+                    "activity": "テストの返信を送った。",
+                    "report": "上長には返信済みを共有する。",
+                    "insights": "返信待ちが残っている。",
+                    "work": {
+                        "done": None,
+                        "received": "テストの依頼を受けた。",
+                        "doing": None,
+                        "blocked": None,
+                    },
+                },
+                "activity": [
+                    {
+                        "text": "テストの返信を送った。",
+                        "thread_id": threads[0].get("id") if threads else None,
+                        "evidence": None,
+                        "confidence": "high",
+                    }
+                ],
+                "report": [
+                    {
+                        "text": "上長にはテストの返信済みを共有する。",
+                        "thread_id": None,
+                        "evidence": None,
+                    }
+                ],
+                "insights": [
+                    {
+                        "text": "返信待ちが残っている。",
+                        "thread_id": threads[0].get("id") if threads else None,
+                        "evidence": None,
+                    }
+                ],
+                "work": {
+                    "done": [],
+                    "received": [
+                        {
+                            "text": "テストの依頼を受けた。",
+                            "thread_id": threads[0].get("id") if threads else None,
+                            "evidence": None,
+                        }
+                    ],
+                    "doing": [],
+                    "blocked": [],
+                },
+                "bullets": [
+                    {
+                        "kind": "decision",
+                        "text": "テストの返信をする。",
+                        "thread_id": threads[0].get("id") if threads else None,
+                        "evidence": None,
+                    }
+                ],
+                "unknowns": [],
+            }
+        elif "TASK: weekly" in system:
+            threads = payload.get("threads") or []
+            data = {
+                "headline": "今週はテストの傾向。",
+                "activity": [
+                    {
+                        "text": "テストの連絡を今週送った。",
+                        "thread_id": threads[0].get("id") if threads else None,
+                        "evidence": None,
+                    }
+                ],
+                "report": [
+                    {
+                        "text": "上長にはテストの停滞を共有する。",
+                        "thread_id": None,
+                        "evidence": None,
+                    }
+                ],
+                "insights": [
+                    {
+                        "text": "停滞が1件ある。",
+                        "thread_id": threads[0].get("id") if threads else None,
+                        "evidence": None,
+                    }
+                ],
+                "work": {
+                    "done": [],
+                    "received": [],
+                    "doing": [],
+                    "blocked": [
+                        {
+                            "text": "テストの返信待ちが続いている。",
+                            "thread_id": threads[0].get("id") if threads else None,
+                            "evidence": None,
+                        }
+                    ],
+                },
+                "bullets": [
+                    {
+                        "kind": "risk",
+                        "text": "テストの停滞がある。",
+                        "thread_id": threads[0].get("id") if threads else None,
+                        "evidence": None,
+                    }
+                ],
+                "unknowns": [],
+            }
+        elif "TASK: split_action" in system:
+            text = str(payload.get("text") or "")
+            data = {
+                "action_needed": True,
+                "who_acts": "me",
+                "kind": "request",
+                "due_hint": None,
+                "reason": "返信が必要",
+                "confidence": 0.8,
+                "evidence": text[:10] or None,
+            }
+        elif "TASK: split" in system:
+            threads = payload.get("threads") or []
+            first = threads[0] if threads else {}
+            excerpt = str(first.get("excerpt") or "")
+            topics = []
+            if len(excerpt) >= 20:
+                topics = [
+                    {
+                        "title": "テスト話題1",
+                        "excerpt": excerpt[:20],
+                        "kind": "request",
+                        "who_acts": "me",
+                        "due_hint": None,
+                        "ticket_candidates": [],
+                        "confidence": 0.8,
+                    },
+                    {
+                        "title": "テスト話題2",
+                        "excerpt": excerpt[20:40] if len(excerpt) >= 40 else excerpt[:20],
+                        "kind": "question",
+                        "who_acts": "other",
+                        "due_hint": None,
+                        "ticket_candidates": [],
+                        "confidence": 0.7,
+                    },
+                ]
+            data = {"splits": [{"thread_id": first.get("id"), "topics": topics}] if len(topics) >= 2 else []}
+        else:
+            data = {}
+        finish = "length" if STATE["mode"] == "classify_short" else "stop"
+        self._json(
+            {
+                "choices": [
+                    {
+                        "message": {"content": json.dumps(data, ensure_ascii=False)},
+                        "finish_reason": finish,
+                    }
+                ],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+            }
+        )
+
+
+class FakeSplitChainClient:
+    """ネットワークを使わない split_chain 用の偽クライアント。"""
+
+    def __init__(self, data: dict[str, Any] | None = None, *, ok: bool = True, error: str | None = None):
+        self.data = data or {}
+        self.ok = ok
+        self.error = error
+        self.payloads: list[tuple[str, dict[str, Any]]] = []
+        self.fallbacks: list[str] = []
+
+    def enabled(self) -> bool:
+        return True
+
+    def chat_json(self, task: str, payload: dict[str, Any], *, max_tokens: int = 1200) -> LLMCall:
+        self.payloads.append((task, json.loads(json.dumps(payload, ensure_ascii=False))))
+        return LLMCall(self.ok, data=self.data if self.ok else None, error=self.error)
+
+    def fallback(self, reason: str) -> None:
+        self.fallbacks.append(reason)
+
+
+class LLMTest(unittest.TestCase):
+    def test_direct_api_key_takes_precedence_over_env(self):
+        import os
+        from unittest import mock
+        config = {"ai": {"api_key": "direct", "api_key_env": "SB_TEST_KEY"}}
+        with mock.patch.dict(os.environ, {"SB_TEST_KEY": "env"}):
+            self.assertEqual(llm._api_key(config), "direct")
+        config["ai"]["api_key"] = ""
+        with mock.patch.dict(os.environ, {"SB_TEST_KEY": "env"}):
+            self.assertEqual(llm._api_key(config), "env")
+
+    def test_client_setup_env_is_a_fallback(self):
+        import os
+        from unittest import mock
+        config = {"ai": {"base_url": "", "model": "", "api_key": "", "api_key_env": ""}}
+        env = {
+            "LAN_LLM_BASE_URL": "http://llm.internal/v1",
+            "LAN_LLM_MODEL": "internal-model",
+            "LAN_LLM_API_KEY": "vllm_test",
+        }
+        with mock.patch.dict(os.environ, env, clear=False):
+            self.assertEqual(llm._base_url(config), "http://llm.internal/v1")
+            self.assertEqual(llm._model(config), "internal-model")
+            self.assertEqual(llm._api_key(config), "vllm_test")
+
+    @classmethod
+    def setUpClass(cls):
+        cls.httpd = ThreadingHTTPServer(("127.0.0.1", 0), FakeLLMHandler)
+        cls.httpd.daemon_threads = True
+        cls.thread = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
+        cls.thread.start()
+        cls.base = f"http://127.0.0.1:{cls.httpd.server_address[1]}/v1"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+        cls.thread.join(timeout=2)
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        STATE["mode"] = "ok"
+        STATE["last_request"] = None
+        STATE["length_calls"] = 0
+        STATE["overflow_calls"] = 0
+        STATE["classify_calls"] = 0
+        STATE["cut_items"] = 0
+        self.config = load_config()
+        self.config["app"]["data_dir"] = self.tmp.name
+        self.config["logging"]["dir"] = str(Path(self.tmp.name) / "logs")
+        self.config["sources"]["outlook"]["mode"] = "dummy"
+        self.config["ai"].update(
+            {
+                "enabled": True,
+                "base_url": self.base,
+                "model": "test-model",
+                "api_key_env": "",
+                "cache_days": 0,
+                "timeout_seconds": 5,
+                "send_subject": True,
+                "send_excerpt": True,
+            }
+        )
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_embed_check_uses_configured_model(self):
+        from situation_board import ai as ai_module
+
+        self.config["ai"]["embed_model"] = "ruri-v3-310m"
+        status = ai_module.check(self.config)
+        self.assertEqual(status.status, "go")
+        self.assertEqual(status.embed_model, "ruri-v3-310m")
+        self.assertIsNone(status.embed_error)
+
+    def test_embed_check_falls_back_when_models_hide_embeddings(self):
+        from situation_board import ai as ai_module
+
+        self.config["ai"]["embed_model"] = ""
+        candidates = ai_module._embed_candidates({"embed_model": ""}, ["test-model"])
+        self.assertEqual(candidates, ["ruri-v3-310m"])
+
+    def test_extract_json_handles_fence_and_text(self):
+        self.assertEqual(extract_json('```json\n{"a": 1}\n```'), {"a": 1})
+        self.assertEqual(extract_json('前置き {"a": [1, 2]} 後置き'), {"a": [1, 2]})
+
+    def test_extract_json_prefers_expected_keys_and_repairs_truncation(self):
+        text = '考え中 {"example": true} のあと {"threads": [{"id": "t1"}]}'
+        self.assertEqual(extract_json(text, {"threads"}), {"threads": [{"id": "t1"}]})
+        self.assertEqual(extract_json('{"threads": [{"id": "t1"', {"threads"})["threads"][0]["id"], "t1")
+
+    def test_extract_json_does_not_accept_fragment_without_expected_key(self):
+        # 切れた断片を「解析できた」とみなすと、中身のない分類が成功扱いになる。
+        with self.assertRaises(ValueError):
+            extract_json('{"id": "t1", "category": "act"}', {"threads"})
+        with self.assertRaises(ValueError):
+            extract_json("前置きだけ", {"threads"})
+        self.assertEqual(
+            extract_json('{"result": {"threads": [{"id": "t1"}]}}', {"threads"}),
+            {"result": {"threads": [{"id": "t1"}]}},
+        )
+
+    def test_classify_packs_by_context_budget(self):
+        self.config["ai"].update(
+            {
+                "context_window": 3000,
+                "context_margin_tokens": 300,
+                "max_tokens_classify": 800,
+            }
+        )
+        threads = [Thread(id=f"t{i}", subject="件名", excerpt="本文です。" * 10) for i in range(8)]
+        client = LLMClient(self.config)
+        result = classify_threads(client, threads, self.config, as_of="2026-11-20")
+        self.assertEqual(result["applied"], 8)
+        self.assertGreater(STATE["classify_calls"], 1)
+        self.assertLess(STATE["classify_calls"], 9)
+        for index in range(min(3, STATE["classify_calls"])):
+            self.assertGreater(int(STATE["last_request"].get("max_tokens") or 0), 0)
+        hint = ai_fit.classify_hint(self.config, client.prompt_version("classify"))
+        self.assertGreaterEqual(hint["items_ok"], 1)
+        self.assertGreater(hint["in_per_item"], 0)
+        self.assertGreater(hint["out_per_item"], 0)
+
+    def test_classify_sends_every_thread_in_few_calls_when_context_is_large(self):
+        self.config["ai"].update(
+            {
+                "context_window": 16384,
+                "context_margin_tokens": 512,
+                "max_tokens_classify": 2400,
+            }
+        )
+        threads = [Thread(id=f"t{i}", subject="件名", excerpt="本文です。" * 10) for i in range(10)]
+        client = LLMClient(self.config)
+        result = classify_threads(client, threads, self.config, as_of="2026-11-20")
+        self.assertEqual(result["applied"], 10)
+        self.assertEqual(STATE["classify_calls"], 1)
+        self.assertGreaterEqual(int(STATE["last_request"]["max_tokens"]), 400)
+
+    def test_classify_recovers_when_server_cuts_the_output(self):
+        self.config["ai"].update(
+            {
+                "context_window": 16384,
+                "context_margin_tokens": 512,
+                "max_tokens_classify": 2400,
+            }
+        )
+        STATE["mode"] = "classify_short"
+        STATE["cut_items"] = 2
+        threads = [Thread(id=f"t{i}", subject="件名", excerpt="本文です。" * 10) for i in range(6)]
+        client = LLMClient(self.config)
+        result = classify_threads(client, threads, self.config, as_of="2026-11-20")
+        # 切れた分だけ半分に分けて拾い直し、全件を適用する。
+        self.assertEqual(result["applied"], 6)
+        self.assertNotIn("error", result)
+        self.assertGreaterEqual(STATE["classify_calls"], 3)
+
+    def test_context_window_clamps_output_tokens(self):
+        self.config["ai"].update(
+            {"context_window": 3000, "context_margin_tokens": 300}
+        )
+        client = LLMClient(self.config)
+        call = client.chat_json("daily", {"counts": {}, "threads": []}, max_tokens=5000)
+        self.assertTrue(call.ok, call.error)
+        sent = STATE["last_request"]["max_tokens"]
+        self.assertGreater(sent, 0)
+        self.assertLess(sent, 5000)
+        self.assertEqual(client.stats()["context_window"], 3000)
+
+    def test_chat_template_kwargs_are_sent(self):
+        self.config["ai"]["chat_template_kwargs"] = {"enable_thinking": False}
+        client = LLMClient(self.config)
+        call = client.chat_json("daily", {"counts": {}, "threads": []}, max_tokens=100)
+        self.assertTrue(call.ok, call.error)
+        self.assertEqual(STATE["last_request"]["chat_template_kwargs"], {"enable_thinking": False})
+
+    def test_reasoning_only_is_reported(self):
+        STATE["mode"] = "reasoning"
+        client = LLMClient(self.config)
+        call = client.chat_json("daily", {"counts": {}, "threads": []}, max_tokens=100)
+        self.assertFalse(call.ok)
+        self.assertEqual(call.error, "reasoning_only")
+        self.assertIn("reasoning_only", client.stats()["fallback_reasons"])
+
+    def test_reasoning_continuation_returns_final_json(self):
+        STATE["mode"] = "reasoning_continue"
+        client = LLMClient(self.config)
+        call = client.chat_json("daily", {"counts": {}, "threads": []}, max_tokens=100)
+        self.assertTrue(call.ok, call.error)
+        self.assertEqual(call.data["headline"], "ok")
+        self.assertEqual(client.stats()["continuations"], 1)
+        self.assertGreaterEqual(len(STATE["last_request"]["messages"]), 4)
+        self.assertGreaterEqual(STATE["last_request"]["max_tokens"], 512)
+
+    def test_reasoning_only_retries_with_thinking_off(self):
+        STATE["mode"] = "reasoning_retry"
+        client = LLMClient(self.config)
+        call = client.chat_json("daily", {"counts": {}, "threads": []}, max_tokens=100)
+        self.assertTrue(call.ok, call.error)
+        self.assertEqual(call.data["headline"], "retry ok")
+        self.assertEqual(client.stats()["calls"], 2)
+        self.assertNotIn("reasoning_only", client.stats()["fallback_reasons"])
+        self.assertIn("/no_think", STATE["last_request"]["messages"][0]["content"])
+
+    def test_length_retries_once_with_larger_budget(self):
+        STATE["mode"] = "length_once"
+        client = LLMClient(self.config)
+        call = client.chat_json("daily", {"counts": {}, "threads": []}, max_tokens=100)
+        self.assertTrue(call.ok, call.error)
+        self.assertEqual(call.data["headline"], "ok")
+        self.assertEqual(client.stats()["calls"], 2)
+        tasks = client.stats()["tasks"]
+        self.assertEqual(tasks["daily"]["logical_calls"], 1)
+        self.assertEqual(tasks["daily"]["attempts"], 2)
+        self.assertEqual(tasks["daily"]["success"], 1)
+        self.assertEqual(tasks["daily"]["truncated_retries"], 1)
+
+    def test_client_calls_chat_and_parses_json(self):
+        client = LLMClient(self.config)
+        call = client.chat_json("daily", {"counts": {"threads": 1}, "threads": []}, max_tokens=100)
+        self.assertTrue(call.ok, call.error)
+        self.assertEqual(call.data["headline"], "今日はテストの対応。")
+        self.assertEqual(client.stats()["success"], 1)
+        self.assertEqual(client.stats()["tokens"]["total_tokens"], 15)
+        tasks = client.stats()["tasks"]
+        self.assertEqual(tasks["daily"]["logical_calls"], 1)
+        self.assertEqual(tasks["daily"]["attempts"], 1)
+        self.assertEqual(tasks["daily"]["success"], 1)
+        self.assertEqual(tasks["daily"]["failure"], 0)
+
+    def test_weekly_kind_aliases_are_accepted(self):
+        weekly = {"risk", "waiting", "change", "done"}
+        self.assertEqual(_normalize_kind("completed", weekly), "done")
+        self.assertEqual(_normalize_kind("wait", weekly), "waiting")
+        self.assertEqual(_normalize_kind("action", weekly), "risk")
+        self.assertEqual(_normalize_kind("decision", weekly), "change")
+        self.assertEqual(_normalize_kind("unknown-kind", weekly), "")
+
+    def test_build_skip_ai_keeps_rule_view(self):
+        view = build_view(self.config, force_dummy=True, skip_ai=True)
+        self.assertEqual(view["meta"]["classify_mode"], "rule")
+        self.assertEqual(view["meta"]["metrics"]["ai"]["calls"], 0)
+        self.assertEqual(view["brief"]["status"], "fallback")
+        self.assertEqual(view["weekly"]["status"], "fallback")
+        self.assertIn("起動時はルール", view["meta"]["coverage_note"])
+
+    def test_build_uses_llm_for_classification_and_summaries(self):
+        view = build_view(self.config, force_dummy=True)
+        self.assertEqual(view["meta"]["classify_mode"], "llm")
+        self.assertEqual(view["meta"]["model"], "test-model")
+        self.assertEqual(view["sources"][1]["status"], "go")
+        self.assertEqual(view["brief"]["status"], "ok")
+        self.assertEqual(view["weekly"]["status"], "ok")
+        self.assertTrue(view["splits"])
+        ai = view["meta"]["metrics"]["ai"]
+        self.assertGreaterEqual(ai["calls"], 3)
+        self.assertGreaterEqual(ai["success"], 3)
+        self.assertGreater(ai["classified"], 0)
+        self.assertIsNotNone(ai["agreement_rate"])
+        self.assertTrue(view["brief"]["activity"])
+        self.assertTrue(view["brief"]["report"])
+        self.assertTrue(view["brief"]["insights"])
+        self.assertEqual(view["brief"]["overview"]["activity"], "テストの返信を送った。")
+        self.assertIn(view["brief"]["activity"][0]["importance"], {"high", "mid", "low"})
+        self.assertTrue(view["weekly"]["work"]["blocked"])
+        self.assertGreaterEqual(view["meta"]["digest_days"], 1)
+
+    def test_thread_payload_exposes_my_activity(self):
+        sent = MailMessage(
+            id="m1",
+            subject="件名",
+            sender_name="自分",
+            sender_email="me@example.invalid",
+            sent_at="2026-11-11T09:00:00+09:00",
+            body="回答を送りました。",
+            folder="sent",
+            is_from_me=True,
+        )
+        received = MailMessage(
+            id="m2",
+            subject="件名",
+            sender_name="顧客A",
+            sender_email="customer@example.invalid",
+            received_at="2026-11-11T09:30:00+09:00",
+            body="確認しました。",
+            folder="inbox",
+        )
+        thread = Thread(id="t1", subject="件名", messages=[sent, received], excerpt="回答を送りました。確認しました。")
+        payload = _thread_payload(thread, with_subject=True, with_excerpt=True)
+        self.assertEqual(payload["my_sent_count"], 1)
+        self.assertEqual(payload["their_message_count"], 1)
+        self.assertEqual(payload["my_recent_sent"][0]["excerpt"], "回答を送りました。")
+        self.assertEqual(payload["my_recent_sent"][0]["at"], "2026-11-11T09:00:00+09:00")
+        self.assertEqual(payload["latest_received"]["excerpt"], "確認しました。")
+        self.assertEqual(payload["latest_received"]["at"], "2026-11-11T09:30:00+09:00")
+        self.assertIn("due_hint", payload)
+        self.assertFalse(payload["from_me"])
+
+    def test_daily_digest_is_saved_for_weekly(self):
+        from situation_board import digest_store
+
+        build_view(self.config, force_dummy=True, classify_limit=30)
+        store = digest_store.load(self.config)
+        key = digest_store.day_key("2026-11-11")
+        self.assertIn(key, store["days"])
+        digest = store["days"][key]
+        self.assertEqual(digest["date"], key)
+        self.assertTrue(digest["activity"])
+        self.assertIn("work", digest)
+        self.assertTrue(digest["work"]["received"])
+
+    def test_classification_cache_is_reused_without_calling_ai(self):
+        first = build_view(self.config, force_dummy=True, classify_limit=30)
+        cache = load_classification_cache(first)
+        self.assertEqual(len(cache), 30)
+        second = build_view(self.config, force_dummy=True, ai_cache=cache, classify_limit=30)
+        self.assertEqual(second["meta"]["organized"]["threads"], 30)
+        self.assertEqual(second["meta"]["metrics"]["ai"]["classified"], 0)
+
+    def test_summaries_false_reuses_previous_panels(self):
+        first = build_view(self.config, force_dummy=True, classify_limit=30)
+        second = build_view(
+            self.config,
+            force_dummy=True,
+            ai_cache=load_classification_cache(first),
+            classify_limit=1,
+            summaries=False,
+            previous_view=first,
+        )
+        self.assertEqual(second["brief"], first["brief"])
+        self.assertEqual(second["weekly"], first["weekly"])
+        self.assertLess(second["meta"]["metrics"]["ai"]["calls"], first["meta"]["metrics"]["ai"]["calls"])
+
+    def test_daily_brief_trims_input_to_small_context(self):
+        self.config["ai"].update(
+            {
+                "context_window": 8192,
+                "context_margin_tokens": 400,
+                "max_tokens_daily": 4096,
+                "max_excerpt_chars": 1200,
+            }
+        )
+        threads = [Thread(id=f"t{i}", subject="件名", excerpt="あ" * 1200) for i in range(30)]
+        client = LLMClient(self.config)
+        result = daily_brief(
+            client,
+            threads,
+            {"threads": 30},
+            self.config,
+            groups=[{"id": "name:A案件", "name": "A案件", "thread_count": 2}],
+        )
+        self.assertIsNotNone(result)
+        self.assertEqual(result["headline"], "今日はテストの対応。")
+        sent = STATE["last_request"]
+        self.assertLessEqual(sent["max_tokens"], 4096)
+        self.assertLess(len(sent["messages"][1]["content"]), 30 * 1200)
+        payload = json.loads(sent["messages"][1]["content"])
+        self.assertEqual(payload["cases"][0]["id"], "name:A案件")
+
+    def test_weekly_compacts_large_daily_digests(self):
+        self.config["ai"].update(
+            {
+                "context_window": 8192,
+                "context_margin_tokens": 400,
+                "max_tokens_weekly": 4096,
+            }
+        )
+        notes = [{"text": "あ" * 400, "thread_id": "t0", "evidence": None} for _ in range(5)]
+        days = [
+            {
+                "date": f"2026-11-{day:02d}",
+                "headline": "い" * 400,
+                "activity": notes,
+                "report": notes,
+                "insights": notes,
+                "work": {
+                    "done": notes,
+                    "received": notes,
+                    "doing": notes,
+                    "blocked": notes,
+                },
+                "counts": {"threads": 30},
+                "thread_ids": [f"t{i}" for i in range(30)],
+            }
+            for day in range(1, 8)
+        ]
+        threads = [Thread(id=f"t{i}", subject="件名", excerpt="う" * 1200) for i in range(50)]
+        client = LLMClient(self.config)
+        result = weekly_summary(client, threads, {"threads": 50}, self.config, days=days)
+        self.assertIsNotNone(result)
+        self.assertEqual(result["headline"], "今週はテストの傾向。")
+        sent = STATE["last_request"]
+        body = sent["messages"][1]["content"]
+        self.assertLess(len(body), 7 * 5 * 4 * 400)
+        self.assertNotIn("thread_ids", body)
+
+    def test_weekly_sends_full_days_when_context_allows(self):
+        self.config["ai"]["context_window"] = 0
+        days = [
+            {
+                "date": "2026-11-11",
+                "headline": "日次の見出し",
+                "activity": [{"text": "送った。", "thread_id": "t0"}],
+                "report": [],
+                "insights": [],
+                "work": {"done": [], "received": [], "doing": [], "blocked": []},
+                "thread_ids": ["t0", "t1"],
+            }
+        ]
+        threads = [Thread(id="t0", subject="件名", excerpt="本文")]
+        client = LLMClient(self.config)
+        result = weekly_summary(client, threads, {"threads": 1}, self.config, days=days)
+        self.assertIsNotNone(result)
+        body = STATE["last_request"]["messages"][1]["content"]
+        self.assertIn("thread_ids", body)
+        self.assertIn("日次の見出し", body)
+
+    def test_ai_fit_probes_above_success_and_below_overflow(self):
+        version = "weekly-v4"
+        ai_fit.record(self.config, "weekly", version, estimate=1000, ok=True)
+        self.assertEqual(
+            ai_fit.target(self.config, "weekly", version, 5000),
+            int(1000 * 1.15) + 32,
+        )
+        ai_fit.record(
+            self.config,
+            "weekly",
+            version,
+            estimate=1500,
+            ok=False,
+            overflow=True,
+        )
+        self.assertEqual(
+            ai_fit.target(self.config, "weekly", version, 5000),
+            int(1000 * 1.15) + 32,
+        )
+
+    def test_weekly_finds_a_smaller_input_after_overflow(self):
+        self.config["ai"]["context_window"] = 0
+        STATE["mode"] = "overflow"
+        STATE["overflow_limit"] = 12000
+        days = [
+            {
+                "date": f"2026-11-{day:02d}",
+                "headline": "見出し" * 80,
+                "activity": [{"text": "動き" * 200, "thread_id": "t0"} for _ in range(5)],
+                "report": [{"text": "共有" * 200, "thread_id": "t0"} for _ in range(3)],
+                "insights": [{"text": "気づき" * 200, "thread_id": "t0"} for _ in range(4)],
+                "work": {
+                    "done": [{"text": "完了" * 200, "thread_id": "t0"} for _ in range(5)],
+                    "received": [{"text": "受領" * 200, "thread_id": "t0"} for _ in range(5)],
+                    "doing": [{"text": "進行" * 200, "thread_id": "t0"} for _ in range(5)],
+                    "blocked": [{"text": "停滞" * 200, "thread_id": "t0"} for _ in range(5)],
+                },
+                "thread_ids": [f"t{i}" for i in range(30)],
+            }
+            for day in range(1, 8)
+        ]
+        threads = [Thread(id=f"t{i}", subject="件名", excerpt="本文" * 500) for i in range(30)]
+        client = LLMClient(self.config)
+        result = weekly_summary(client, threads, {"threads": 30}, self.config, days=days)
+        self.assertIsNotNone(result)
+        self.assertGreater(STATE["overflow_calls"], 1)
+        fit = ai_fit.load(self.config, "weekly", client.prompt_version("weekly"))
+        self.assertGreater(fit.get("best", 0), 0)
+        self.assertGreater(fit.get("ceiling", 0), fit.get("best", 0))
+
+    def test_no_think_is_added_to_system(self):
+        self.config["ai"]["no_think"] = True
+        client = LLMClient(self.config)
+        call = client.chat_json("daily", {"counts": {}, "threads": []}, max_tokens=100)
+        self.assertTrue(call.ok, call.error)
+        self.assertIn("/no_think", STATE["last_request"]["messages"][0]["content"])
+
+    def test_split_suggestions_uses_llm_for_long_thread(self):
+        client = LLMClient(self.config)
+        thread = Thread(id="t1", subject="長いメール", excerpt="あ" * 300)
+        result = split_suggestions(client, [thread], self.config)
+        self.assertIsNotNone(result)
+        self.assertEqual(result[0]["thread_id"], "t1")
+        self.assertGreaterEqual(len(result[0]["topics"]), 2)
+
+    def test_judge_split_actions_updates_each_topic(self):
+        client = LLMClient(self.config)
+        splits = [
+            {
+                "thread_id": "t1",
+                "topics": [
+                    {
+                        "title": "依頼",
+                        "excerpt": "資料を送ってください。",
+                        "kind": "request",
+                        "who_acts": "me",
+                        "action_needed": True,
+                        "decided_by": "rule",
+                    },
+                    {
+                        "title": "共有",
+                        "excerpt": "前回の件は確認済みです。",
+                        "kind": "fyi",
+                        "who_acts": "other",
+                        "action_needed": False,
+                        "decided_by": "rule",
+                    },
+                ],
+            }
+        ]
+        result, used = judge_split_actions(client, splits, self.config)
+        self.assertTrue(used)
+        self.assertEqual(result[0]["topics"][0]["decided_by"], "llm")
+        self.assertTrue(result[0]["topics"][0]["action_needed"])
+        self.assertEqual(result[0]["topics"][0]["action_reason"], "返信が必要")
+        self.assertEqual(result[0]["action_count"], 2)
+        self.assertEqual(result[0]["decided_by"], "llm")
+
+    def test_build_marks_classify_failure_even_with_cache(self):
+        cache: dict[str, Any] = {}
+        first = build_view(self.config, force_dummy=True, ai_cache=cache)
+        self.assertIsNone(first["meta"]["metrics"]["features"]["ai_classify_error"])
+        # ログと同じく、前回の結果が1件だけ残っている状態を作る。
+        one_id = next(iter(cache))
+        cache = {one_id: cache[one_id]}
+        STATE["mode"] = "invalid"
+        steps: dict[str, tuple[str, str]] = {}
+
+        def progress(stage: str, detail: str, status: str = "running") -> None:
+            steps[stage] = (detail, status)
+
+        view = build_view(self.config, force_dummy=True, ai_cache=cache, progress=progress)
+        features = view["meta"]["metrics"]["features"]
+        self.assertEqual(features["ai_classify_applied"], 0)
+        self.assertEqual(features["ai_classify_cached"], 1)
+        self.assertTrue(features["ai_classify_error"])
+        self.assertEqual(steps["classify"][1], "warn")
+        self.assertIn("AI分類に失敗", steps["classify"][0])
+        self.assertIn("今回の AI 分類は失敗した", view["meta"]["coverage_note"])
+        self.assertIn("AI整理 1/", view["meta"]["coverage_note"])
+        self.assertIn("AI分類は失敗", steps["done"][0])
+
+    def test_build_falls_back_when_llm_returns_invalid_json(self):
+        STATE["mode"] = "invalid"
+        view = build_view(self.config, force_dummy=True)
+        self.assertEqual(view["meta"]["classify_mode"], "rule")
+        self.assertEqual(view["sources"][1]["status"], "nogo")
+        self.assertEqual(view["brief"]["status"], "fallback")
+        self.assertEqual(view["weekly"]["status"], "fallback")
+        self.assertIn("invalid_json", view["meta"]["metrics"]["ai"]["fallback_reasons"])
+
+
+class SplitChainAssistTest(unittest.TestCase):
+    def _thread(self, *, closed: bool = False) -> Thread:
+        msg = MailMessage(
+            id="m1",
+            subject="秘密の件名",
+            sender_name="顧客A",
+            sender_email="customer@example.invalid",
+            to=["me@example.invalid"],
+            received_at="2026-11-10T09:00:00+09:00",
+            body="対応ありがとうございました。",
+        )
+        return Thread(
+            id="t1",
+            subject="秘密の件名",
+            messages=[msg],
+            closed_by_reply=closed,
+            excerpt="対応ありがとうございました。",
+        )
+
+    def _split(self, *, closed: bool = False) -> list[dict[str, Any]]:
+        return [
+            {
+                "thread_id": "t1",
+                "closed_by_reply": closed,
+                "topics": [
+                    {
+                        "id": "t1:0:aaaaaaaa",
+                        "excerpt": "資料を送ってください。",
+                        "kind": "request",
+                        "who_acts": "me",
+                        "action_needed": True,
+                        "action_reason": "自分が返信・判断する可能性がある。",
+                        "quoted": False,
+                        "from_me": False,
+                        "sender": "顧客A",
+                        "received_at": "2026-11-10T09:00:00+09:00",
+                        "due_hint": None,
+                        "ticket_candidates": [],
+                    },
+                    {
+                        "id": "t1:1:bbbbbbbb",
+                        "excerpt": "見積を確認しました。",
+                        "kind": "fyi",
+                        "who_acts": "other",
+                        "action_needed": False,
+                        "action_reason": "共有・参考の可能性がある。",
+                        "quoted": True,
+                        "from_me": False,
+                        "sender": "顧客A",
+                        "received_at": "2026-11-09T09:00:00+09:00",
+                        "due_hint": None,
+                        "ticket_candidates": [],
+                    },
+                ],
+            }
+        ]
+
+    def _config(self, *, suppress: bool = False) -> dict[str, Any]:
+        return {
+            "ai": {
+                "split_chain_suppress_actions": suppress,
+                "max_tokens_split_chain": 600,
+                "split_chain_max_threads": 2,
+                "split_chain_max_units": 8,
+            }
+        }
+
+    def test_rejects_unknown_unit_and_fake_basis(self):
+        splits = self._split()
+        client = FakeSplitChainClient(
+            {
+                "chain_completed": True,
+                "completion_basis": "入力にない根拠",
+                "completion_confidence": "high",
+                "units": [
+                    {"unit_id": "unknown", "state": "done", "evidence": "x", "confidence": "high"},
+                    {
+                        "unit_id": "t1:0:aaaaaaaa",
+                        "state": "done",
+                        "evidence": "資料を送ってください",
+                        "reason": "返信済み",
+                        "confidence": "high",
+                    },
+                ],
+            }
+        )
+        result, used = assist_split_chain(client, splits, [self._thread()], self._config())
+        self.assertTrue(used)
+        self.assertFalse(result[0]["chain_completed"])
+        self.assertEqual(result[0].get("chain_rejected"), "basis")
+        self.assertEqual(len(result[0]["topics"]), 2)
+        self.assertTrue(result[0]["topics"][0]["chain_state"] == "done")
+        self.assertFalse(any(topic.get("id") == "unknown" for topic in result[0]["topics"]))
+
+    def test_send_excerpt_false_skips_the_chain_assist(self):
+        splits = self._split()
+        before = copy.deepcopy(splits)
+        client = FakeSplitChainClient({"chain_completed": True, "units": []})
+        config = self._config()
+        config["ai"]["send_excerpt"] = False
+        result, used = assist_split_chain(client, splits, [self._thread()], config)
+        self.assertFalse(used)
+        self.assertEqual(result, before)
+        self.assertEqual(client.payloads, [])
+
+    def test_failure_keeps_the_rule_split(self):
+        splits = self._split()
+        before = copy.deepcopy(splits)
+        client = FakeSplitChainClient(ok=False, error="timeout")
+        result, used = assist_split_chain(client, splits, [self._thread()], self._config())
+        self.assertFalse(used)
+        self.assertEqual(result, before)
+        self.assertIn("timeout", client.fallbacks)
+
+    def test_payload_has_no_subject_addresses_or_attachments(self):
+        splits = self._split()
+        client = FakeSplitChainClient({"chain_completed": False, "units": []})
+        assist_split_chain(client, splits, [self._thread()], self._config())
+        self.assertEqual(client.payloads[0][0], "split_chain")
+        payload = client.payloads[0][1]
+        dumped = json.dumps(payload, ensure_ascii=False)
+        self.assertIn("head", payload)
+        self.assertIn("units", payload)
+        self.assertNotIn("subject", payload)
+        self.assertNotIn("秘密の件名", dumped)
+        self.assertNotIn("customer@example.invalid", dumped)
+        self.assertNotIn("me@example.invalid", dumped)
+        self.assertNotIn("attachment", dumped)
+
+    def test_ai_cannot_hide_a_topic_by_default(self):
+        splits = self._split()
+        before_count = len(splits[0]["topics"])
+        before_actions = [topic["action_needed"] for topic in splits[0]["topics"]]
+        client = FakeSplitChainClient(
+            {
+                "chain_completed": False,
+                "units": [
+                    {
+                        "unit_id": "t1:0:aaaaaaaa",
+                        "state": "open",
+                        "evidence": "資料を送ってください",
+                        "confidence": "mid",
+                    }
+                ],
+            }
+        )
+        result, _ = assist_split_chain(client, splits, [self._thread()], self._config())
+        self.assertEqual(len(result[0]["topics"]), before_count)
+        self.assertEqual([topic["action_needed"] for topic in result[0]["topics"]], before_actions)
+
+    def test_completed_chain_maps_to_units_and_suppression_is_opt_in(self):
+        units = [
+            {
+                "unit_id": "t1:0:aaaaaaaa",
+                "state": "done",
+                "evidence": "資料を送ってください",
+                "reason": "返信済み",
+                "confidence": "high",
+            }
+        ]
+        data = {
+            "chain_completed": True,
+            "completion_basis": "ありがとうございました",
+            "completion_confidence": "high",
+            "units": units,
+        }
+        splits = self._split()
+        client = FakeSplitChainClient(data)
+        result, used = assist_split_chain(client, splits, [self._thread()], self._config())
+        self.assertTrue(used)
+        self.assertTrue(result[0]["chain_completed"])
+        self.assertEqual(result[0]["topics"][0]["chain_state"], "done")
+        self.assertTrue(result[0]["topics"][0]["action_needed"])
+
+        suppressed = self._split()
+        client = FakeSplitChainClient(data)
+        result, _ = assist_split_chain(
+            client, suppressed, [self._thread()], self._config(suppress=True)
+        )
+        self.assertFalse(result[0]["topics"][0]["action_needed"])
+        self.assertTrue(result[0]["topics"][0]["ai_action_locked"])
+
+    def test_deterministic_closed_suppression_wins_over_ai(self):
+        splits = self._split(closed=True)
+        topic = splits[0]["topics"][1]
+        topic["action_needed"] = False
+        topic["action_reason"] = "完了の返信済み。引用内の依頼は残っていない。"
+        topic["deterministic_suppressed"] = True
+        topic["ai_action_locked"] = True
+        client = FakeSplitChainClient(
+            {
+                "chain_completed": False,
+                "units": [
+                    {
+                        "unit_id": "t1:1:bbbbbbbb",
+                        "state": "open",
+                        "evidence": "見積を確認しました",
+                        "confidence": "high",
+                    }
+                ],
+            }
+        )
+        result, _ = assist_split_chain(
+            client, splits, [self._thread(closed=True)], self._config(suppress=True)
+        )
+        self.assertFalse(result[0]["topics"][1]["action_needed"])
+        self.assertEqual(
+            result[0]["topics"][1]["action_reason"],
+            "完了の返信済み。引用内の依頼は残っていない。",
+        )
+        # 完了済みの引用は、要処置判定にも送らない。自分側の単位は対象に残る。
+        action_client = FakeSplitChainClient({"action_needed": True})
+        judge_split_actions(action_client, result, self._config())
+        sent_texts = [payload.get("text") for _, payload in action_client.payloads]
+        self.assertNotIn("見積を確認しました。", sent_texts)
+
+
+class DueValidationTest(unittest.TestCase):
+    def test_literal_dates_are_accepted(self):
+        text = "2026年11月20日が期限です。"
+        self.assertTrue(_date_literal_in_text("2026-11-20", text))
+        self.assertTrue(_date_literal_in_text("2026-11-20", "11月20日まで"))
+        self.assertTrue(_date_literal_in_text("2026-11-20", "2026/11/20 締切"))
+
+    def test_invented_date_is_rejected(self):
+        self.assertFalse(_date_literal_in_text("2026-12-01", "今週中にお願いします。"))
+
+    def test_relative_ai_due_is_recomputed_from_message_date(self):
+        self.assertEqual(
+            _valid_ai_due(
+                "2026-11-11",
+                "明日まで",
+                "明日までにお願いします。",
+                "2026-11-10T09:00:00+09:00",
+            ),
+            "2026-11-11",
+        )
+        self.assertIsNone(
+            _valid_ai_due(
+                "2026-11-18",
+                "明日まで",
+                "明日までにお願いします。",
+                "2026-11-10T09:00:00+09:00",
+            )
+        )
+
+    def test_ai_due_requires_a_quote_from_the_text(self):
+        self.assertIsNone(
+            _valid_ai_due(
+                "2026-11-20",
+                "来週中",
+                "11月20日に対応をお願いします。",
+                "2026-11-10T09:00:00+09:00",
+            )
+        )
+
+    def test_ai_only_due_is_adopted_with_source(self):
+        msg = MailMessage(
+            id="m1",
+            subject="件名",
+            sender_name="顧客",
+            received_at="2026-11-10T09:00:00+09:00",
+            body="11月20日に対応をお願いします。",
+        )
+        thread = Thread(id="t1", subject="件名", messages=[msg], excerpt="11月20日に対応をお願いします。")
+        item = {
+            "id": "t1",
+            "category": "act",
+            "due": "2026-11-20",
+            "due_basis": "11月20日",
+        }
+        _apply_classification(LLMClient({}), [item], [thread], {})
+        self.assertEqual(thread.due, "2026-11-20")
+        self.assertEqual(thread.due_source, "ai")
+        self.assertEqual(thread.due_basis, "11月20日")
+
+    def test_ai_due_conflict_keeps_rule(self):
+        msg = MailMessage(
+            id="m1",
+            subject="件名",
+            sender_name="顧客",
+            received_at="2026-11-10T09:00:00+09:00",
+            body="11月20日まで。11月25日は会議です。",
+        )
+        thread = Thread(
+            id="t1",
+            subject="件名",
+            messages=[msg],
+            due="2026-11-20",
+            due_source="rule",
+            excerpt="11月20日まで。11月25日は会議です。",
+        )
+        item = {
+            "id": "t1",
+            "category": "act",
+            "due": "2026-11-25",
+            "due_basis": "11月25日",
+        }
+        _apply_classification(LLMClient({}), [item], [thread], {})
+        self.assertEqual(thread.due, "2026-11-20")
+        self.assertEqual(thread.due_source, "rule")
+
+    def test_ai_due_agreement_marks_both_sources(self):
+        msg = MailMessage(
+            id="m1",
+            subject="件名",
+            sender_name="顧客",
+            received_at="2026-11-10T09:00:00+09:00",
+            body="11月20日までにお願いします。",
+        )
+        thread = Thread(
+            id="t1",
+            subject="件名",
+            messages=[msg],
+            due="2026-11-20",
+            due_source="rule",
+            excerpt="11月20日までにお願いします。",
+        )
+        item = {
+            "id": "t1",
+            "category": "act",
+            "due": "2026-11-20",
+            "due_basis": "11月20日まで",
+        }
+        _apply_classification(LLMClient({}), [item], [thread], {})
+        self.assertEqual(thread.due, "2026-11-20")
+        self.assertEqual(thread.due_source, "rule+ai")
+        self.assertEqual(thread.due_basis, "11月20日まで")
+
+    def test_cached_due_outside_source_is_dropped(self):
+        msg = MailMessage(
+            id="m1",
+            subject="件名",
+            sender_name="顧客",
+            received_at="2026-11-10T09:00:00+09:00",
+            body="2026年11月20日が期限です。",
+        )
+        thread = Thread(id="t1", subject="件名", messages=[msg], excerpt="2026年11月20日が期限です。")
+        cache = {
+            "t1": {
+                "signature": thread_signature(thread),
+                "prompt_version": LLMClient({}).prompt_version("classify"),
+                "category": "act",
+                "counterpart": "customer",
+                "importance": "normal",
+                "due": "2026-12-01",
+                "tags": [],
+                "decided_by": "llm",
+                "confidence": "high",
+                "reason": "",
+                "evidence": None,
+            }
+        }
+        self.assertEqual(apply_classification_cache([thread], cache), ["t1"])
+        self.assertIsNone(thread.due)
+
+    def test_cached_ai_due_is_restored_only_with_valid_basis(self):
+        msg = MailMessage(
+            id="m1",
+            subject="件名",
+            sender_name="顧客",
+            received_at="2026-11-10T09:00:00+09:00",
+            body="11月20日に対応をお願いします。",
+        )
+        thread = Thread(
+            id="t1",
+            subject="件名",
+            messages=[msg],
+            excerpt="11月20日に対応をお願いします。",
+        )
+        cache = {
+            "t1": {
+                "signature": thread_signature(thread),
+                "prompt_version": LLMClient({}).prompt_version("classify"),
+                "category": "act",
+                "counterpart": "customer",
+                "importance": "normal",
+                "due": "2026-11-20",
+                "due_source": "ai",
+                "due_basis": "11月20日",
+                "tags": [],
+                "decided_by": "llm",
+                "confidence": "high",
+                "reason": "",
+                "evidence": None,
+            }
+        }
+        self.assertEqual(apply_classification_cache([thread], cache), ["t1"])
+        self.assertEqual(thread.due, "2026-11-20")
+        self.assertEqual(thread.due_source, "ai")
+
+        thread.due = None
+        thread.due_source = None
+        cache["t1"]["due_basis"] = "来週中"
+        apply_classification_cache([thread], cache)
+        self.assertIsNone(thread.due)
+
+    def test_ai_cannot_reopen_a_completed_thread(self):
+        msg = MailMessage(
+            id="m1",
+            subject="件名",
+            sender_name="顧客",
+            received_at="2026-11-10T09:00:00+09:00",
+            body="ご対応ありがとうございました。",
+        )
+        thread = Thread(
+            id="t1",
+            subject="件名",
+            messages=[msg],
+            category="read",
+            closed_by_reply=True,
+            reason="完了・感謝の返信。返信は不要。",
+            excerpt="ご対応ありがとうございました。",
+        )
+        item = {"id": "t1", "category": "wait", "tags": ["返信待ち"]}
+        _apply_classification(LLMClient({}), [item], [thread], {})
+        self.assertEqual(thread.category, "read")
+        self.assertNotIn("返信待ち", thread.tags)
+        self.assertIn("完了", thread.tags)
+
+    def test_cached_ai_cannot_reopen_a_completed_thread(self):
+        msg = MailMessage(
+            id="m1",
+            subject="件名",
+            sender_name="顧客",
+            received_at="2026-11-10T09:00:00+09:00",
+            body="ご対応ありがとうございました。",
+        )
+        thread = Thread(
+            id="t1",
+            subject="件名",
+            messages=[msg],
+            category="read",
+            closed_by_reply=True,
+            reason="完了・感謝の返信。返信は不要。",
+            excerpt="ご対応ありがとうございました。",
+        )
+        cache = {
+            "t1": {
+                "signature": thread_signature(thread),
+                "prompt_version": LLMClient({}).prompt_version("classify"),
+                "category": "wait",
+                "counterpart": "customer",
+                "importance": "normal",
+                "tags": ["返信待ち"],
+                "decided_by": "llm",
+                "confidence": "high",
+                "reason": "返信待ち",
+                "evidence": None,
+            }
+        }
+        apply_classification_cache([thread], cache)
+        self.assertEqual(thread.category, "read")
+        self.assertNotIn("返信待ち", thread.tags)
+
+
+class CompletionValidationTest(unittest.TestCase):
+    def _thread(self, body: str, **overrides) -> Thread:
+        msg = MailMessage(
+            id="m1",
+            subject="件名",
+            sender_name="顧客",
+            received_at="2026-11-10T09:00:00+09:00",
+            body=body,
+        )
+        values = {
+            "id": "t1",
+            "subject": "件名",
+            "messages": [msg],
+            "excerpt": body,
+        }
+        values.update(overrides)
+        return Thread(**values)
+
+    def test_ai_only_completion_is_adopted_with_a_quote(self):
+        body = "作業を終えました。引き継ぎは不要です。"
+        thread = self._thread(body, category="wait")
+        item = {
+            "id": "t1",
+            "category": "wait",
+            "completed": True,
+            "completion_basis": "作業を終えました",
+        }
+        _apply_classification(LLMClient({}), [item], [thread], {})
+        self.assertTrue(thread.closed_by_reply)
+        self.assertEqual(thread.category, "read")
+        self.assertEqual(thread.completion_source, "ai")
+        self.assertEqual(thread.completion_basis, "作業を終えました")
+        self.assertIn("完了", thread.tags)
+        self.assertIn("AI 推定の完了", thread.reason)
+
+    def test_ai_completion_without_quote_is_rejected(self):
+        thread = self._thread("引き継ぎは不要です。", category="wait")
+        item = {"id": "t1", "category": "wait", "completed": True, "completion_basis": "完了"}
+        _apply_classification(LLMClient({}), [item], [thread], {})
+        self.assertFalse(thread.closed_by_reply)
+        self.assertIsNone(thread.completion_source)
+
+    def test_ai_completion_with_machine_blocker_is_rejected(self):
+        body = "作業は終わりました。追加でご確認ください。"
+        thread = self._thread(body, category="act")
+        item = {
+            "id": "t1",
+            "category": "act",
+            "completed": True,
+            "completion_basis": "作業は終わりました",
+        }
+        _apply_classification(LLMClient({}), [item], [thread], {})
+        self.assertFalse(thread.closed_by_reply)
+        self.assertEqual(thread.category, "act")
+
+    def test_ai_completion_marks_rule_and_ai(self):
+        body = "ご対応ありがとうございました。"
+        thread = self._thread(
+            body,
+            category="read",
+            closed_by_reply=True,
+            completion_source="rule",
+            completion_basis="ありがとうございました",
+        )
+        item = {
+            "id": "t1",
+            "category": "read",
+            "completed": True,
+            "completion_basis": "ありがとうございました",
+        }
+        _apply_classification(LLMClient({}), [item], [thread], {})
+        self.assertTrue(thread.closed_by_reply)
+        self.assertEqual(thread.completion_source, "rule+ai")
+
+    def test_cached_ai_completion_is_restored_only_with_valid_basis(self):
+        body = "作業を終えました。引き継ぎは不要です。"
+        thread = self._thread(body, category="wait")
+        cache = {
+            "t1": {
+                "signature": thread_signature(thread),
+                "prompt_version": LLMClient({}).prompt_version("classify"),
+                "category": "wait",
+                "counterpart": "customer",
+                "importance": "normal",
+                "tags": [],
+                "decided_by": "llm",
+                "confidence": "high",
+                "reason": "",
+                "evidence": None,
+                "completion_source": "ai",
+                "completion_basis": "作業を終えました",
+            }
+        }
+        self.assertEqual(apply_classification_cache([thread], cache), ["t1"])
+        self.assertTrue(thread.closed_by_reply)
+        self.assertEqual(thread.category, "read")
+        self.assertEqual(thread.completion_source, "ai")
+
+        reopened = self._thread(body, category="wait")
+        cache["t1"]["completion_basis"] = "完了"
+        apply_classification_cache([reopened], cache)
+        self.assertFalse(reopened.closed_by_reply)
+
+    def test_thread_payload_includes_machine_completion_evidence(self):
+        thread = self._thread("ご確認ください。", category="act")
+        payload = _thread_payload(thread, with_subject=True, with_excerpt=True)
+        self.assertFalse(payload["completion_rule"]["closed"])
+        self.assertIn("ください", payload["completion_rule"]["blockers"])
+
+        closed = self._thread("対応ありがとうございました。", category="read")
+        closed_payload = _thread_payload(closed, with_subject=True, with_excerpt=True)
+        self.assertTrue(closed_payload["completion_rule"]["closed"])
+
+    def test_thread_payload_completion_rule_uses_reply_text(self):
+        sent = MailMessage(
+            id="m1",
+            subject="件名",
+            sender_name="自分",
+            is_from_me=True,
+            sent_at="2026-11-10T09:00:00+09:00",
+            body="明日の会議の開始時刻は何時からでしょうか。",
+        )
+        reply = MailMessage(
+            id="m2",
+            subject="件名",
+            sender_name="顧客",
+            received_at="2026-11-10T09:30:00+09:00",
+            body="明日の会議の開始時刻は何時からでしょうか。\n10時からです。",
+        )
+        thread = Thread(
+            id="t1",
+            subject="件名",
+            messages=[sent, reply],
+            excerpt="10時からです。",
+        )
+        payload = _thread_payload(thread, with_subject=True, with_excerpt=True)
+        self.assertFalse(payload["completion_rule"]["closed"])
+        self.assertEqual(payload["completion_rule"]["blockers"], [])
+
+    def test_completion_evidence_past_thanks_and_later_request(self):
+        self.assertTrue(completion_evidence("ご確認いただきありがとうございました。")["closed"])
+        evidence = completion_evidence("ご確認いただきありがとうございました。追加でご確認ください。")
+        self.assertFalse(evidence["closed"])
+        self.assertTrue(evidence["blockers"])
+
+
+    def test_ai_completion_basis_matches_across_newlines(self):
+        body = "作業を\n終えました。引き継ぎは不要です。"
+        thread = self._thread(body, category="wait")
+        item = {
+            "id": "t1",
+            "category": "wait",
+            "completed": True,
+            "completion_basis": "作業を終えました",
+        }
+        _apply_classification(LLMClient({}), [item], [thread], {})
+        self.assertTrue(thread.closed_by_reply)
+        self.assertEqual(thread.completion_source, "ai")
+
+    def test_ai_completion_accepts_lowercase_true_only(self):
+        body = "作業を終えました。引き継ぎは不要です。"
+        thread = self._thread(body, category="wait")
+        item = {
+            "id": "t1",
+            "category": "wait",
+            "completed": "true",
+            "completion_basis": "作業を終えました",
+        }
+        _apply_classification(LLMClient({}), [item], [thread], {})
+        self.assertTrue(thread.closed_by_reply)
+
+        rejected = self._thread(body, category="wait")
+        item["completed"] = "yes"
+        _apply_classification(LLMClient({}), [item], [rejected], {})
+        self.assertFalse(rejected.closed_by_reply)
+
+        upper = self._thread(body, category="wait")
+        item["completed"] = "True"
+        _apply_classification(LLMClient({}), [item], [upper], {})
+        self.assertFalse(upper.closed_by_reply)
+
+    def test_cached_ai_completion_matches_across_newlines(self):
+        body = "作業を\n終えました。引き継ぎは不要です。"
+        thread = self._thread(body, category="wait")
+        cache = {
+            "t1": {
+                "signature": thread_signature(thread),
+                "prompt_version": LLMClient({}).prompt_version("classify"),
+                "category": "wait",
+                "counterpart": "customer",
+                "importance": "normal",
+                "tags": [],
+                "decided_by": "llm",
+                "confidence": "high",
+                "reason": "",
+                "evidence": None,
+                "completion_source": "ai",
+                "completion_basis": "作業を\n終えました",
+            }
+        }
+        apply_classification_cache([thread], cache)
+        self.assertTrue(thread.closed_by_reply)
+        self.assertEqual(thread.completion_source, "ai")
+
+    def test_cached_ai_keeps_answered_thread_in_act(self):
+        body = "10時からです。"
+        thread = self._thread(
+            body,
+            category="act",
+            answered_by_reply=True,
+            answer_source="rule",
+            answer_basis="10時からです。",
+        )
+        cache = {
+            "t1": {
+                "signature": thread_signature(thread),
+                "prompt_version": LLMClient({}).prompt_version("classify"),
+                "category": "read",
+                "counterpart": "customer",
+                "importance": "normal",
+                "tags": ["共有"],
+                "decided_by": "llm",
+                "confidence": "high",
+                "reason": "共有",
+                "evidence": None,
+            }
+        }
+        apply_classification_cache([thread], cache)
+        self.assertEqual(thread.category, "act")
+        self.assertTrue(thread.answered_by_reply)
+        self.assertEqual(thread.answer_source, "rule")
+
+
+if __name__ == "__main__":
+    unittest.main()

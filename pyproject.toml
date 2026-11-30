@@ -1,0 +1,25 @@
+[project]
+name = "situation-board"
+version = "0.1.49"
+description = "Local situation dashboard for airgapped Windows clients"
+license = "Apache-2.0 OR MIT"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+outlook = [
+  "pywin32>=306; sys_platform == 'win32'",
+  "outlook-mcp-server==0.1.1; sys_platform == 'win32'",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+# 公開前に落とす穴だけを blocking にする。整形は別の段で行う。
+select = ["E9", "F63", "F7", "F82"]

@@ -1,0 +1,39 @@
+@echo off
+setlocal
+rem No admin. Verify manifest.json, then install under %LOCALAPPDATA%\SituationBoard.
+rem Args: --no-selftest / --force / --version VERSION
+
+rem Use the bundled runtime when this is the standalone package.
+rem Otherwise use client-setup's Python. Do not use bare "python".
+set "SB_STANDALONE="
+if exist "%~dp0runtime" set "SB_STANDALONE=1"
+if not defined EDGEAI_HOME set "EDGEAI_HOME=%LOCALAPPDATA%\EdgeAI"
+set "PY="
+if defined SB_STANDALONE (
+  if exist "%~dp0runtime\bin\python\python\python.exe" set "PY=%~dp0runtime\bin\python\python\python.exe"
+) else (
+  if exist "%EDGEAI_HOME%\bin\python\python\python.exe" set "PY=%EDGEAI_HOME%\bin\python\python\python.exe"
+)
+
+if not defined PY (
+  echo.
+  echo No Python runtime was found.
+  if defined SB_STANDALONE (
+    echo The bundled runtime is incomplete. Extract the zip again.
+  ) else (
+    echo Use the standalone package, or install client-setup.
+  )
+  echo See README.md for the two package types.
+  pause
+  exit /b 1
+)
+
+"%PY%" "%~dp0install.py" --source "%~dp0." --home "%LOCALAPPDATA%\SituationBoard" --edgeai-home "%EDGEAI_HOME%" --python "%PY%" %*
+if errorlevel 1 (
+  echo.
+  echo Install failed. Show the NG line and the logs folder to the operator.
+  pause
+  exit /b 1
+)
+endlocal
+exit /b 0

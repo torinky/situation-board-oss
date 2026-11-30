@@ -1,0 +1,53 @@
+{
+  "_notes": [
+    "site/config.json にコピーして使う。会社固有の値はコミットしない。",
+    "パスは Windows の環境変数で展開される。ユーザー名は直書きしない。",
+    "この例は client-setup の環境測定結果の形に合わせている。"
+  ],
+  "app": {
+    "bind": "127.0.0.1",
+    "port": 8765,
+    "data_dir": "%LOCALAPPDATA%\\SituationBoard\\data"
+  },
+  "sources": {
+    "outlook": {
+      "enabled": true,
+      "mode": "auto"
+    }
+  },
+  "identity": {
+    "me_emails": [],
+    "me_names": ["自分"],
+    "team_names": ["部下B", "上長C"],
+    "team_emails": [],
+    "customer_names": ["顧客A"],
+    "customer_domains": [],
+    "partner_names": [],
+    "partner_domains": [],
+    "internal_names": ["他部門D"],
+    "internal_domains": [],
+    "internal_domain": ""
+  },
+  "environment": {
+    "edgeai_home": "%LOCALAPPDATA%\\EdgeAI",
+    "python": "%LOCALAPPDATA%\\EdgeAI\\bin\\python\\python\\python.exe",
+    "mcp_config": "%LOCALAPPDATA%\\EdgeAI\\mcp.json",
+    "workspace": "%USERPROFILE%\\Documents\\EdgeAI",
+    "outlook_exe": "C:\\Program Files (x86)\\Microsoft Office\\Root\\Office16\\OUTLOOK.EXE"
+  },
+  "mcp": {
+    "enabled": true,
+    "probe_servers": ["outlook", "redmine", "gitlab"]
+  },
+  "ai": {
+    "enabled": false,
+    "base_url": "",
+    "model": "",
+    "embed_model": "",
+    "api_key": "",
+    "api_key_env": "SITUATIONBOARD_AI_API_KEY"
+  },
+  "update": {
+    "enabled": false
+  }
+}

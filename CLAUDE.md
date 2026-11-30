@@ -1,0 +1,51 @@
+@AGENTS.md
+
+# Claude Code の入口
+
+このプロジェクトの正本は `AGENTS.md` と `docs/`。衝突したらプロジェクト側を優先する。
+
+## 変更後に必ず通す
+
+開発の主環境は Windows ネイティブ。同じ検査を1回で通せる。
+
+```bat
+scripts\check.cmd
+```
+
+`check.cmd` は `.venv\Scripts\python.exe` があればそれを使い、なければ `python` を使う。
+Linux と macOS では次を順に実行する。
+
+```bash
+PYTHONPATH=src python3 -m unittest discover -s tests
+python3 scripts/check_mock.py
+python3 scripts/docs_check.py
+python3 scripts/check_windows_constraints.py
+```
+
+UI を変えたら `python3 scripts/build_mock.py` で `mock/dist/situation-board-mock.html` を作り、
+390 / 1440 / 1920 の幅を確認する。
+
+配布パッケージは Windows のビルド機で `scripts\build.cmd` を引数なしで実行する。既定は standalone。
+client-setup が既にある配布先には Python を置かない。詳細は `docs/reference/windows-dev.md`。
+
+## 守ること
+
+- 会社名、実パス、メール本文、件名、スクリーンショット、秘密を差分に入れない。
+- 情報源は読み取り専用。送信、削除、移動、外部チケットの更新をしない。
+- AI は分類、分割候補、要約、注釈、期限候補、下書きだけ。順位はコードが決める。
+- 取得できない値は `—`、古い値は `as of`。推測で埋めない。
+
+## スキル
+
+`.claude/skills/` を使う。`retrospective` の実体は `.opencode/skills/retrospective` に置き、
+`.claude/skills/retrospective` から symlink する。
+Windows では symlink が実体化して解決できないことがある。その場合は `.opencode/skills/retrospective` を直接読む。
+Windows とエアギャップの制約は `windows-airgap-dev` で模擬し、`windows-constraints-auditor` に監査させる。
+外部スキルは `.agents/skills/` に置き、`skills-lock.json` で取得元と commit を固定する。
+
+## AI ハーネス
+
+構成、正本、MCP、プラグインの方針は `docs/reference/harness.md` に置く。
+変更後は `scripts\check.cmd` を通す。単体で確かめるときは `python scripts/check_harness.py` を使う。
+Claude Code の読み取り専用サブエージェントは `Read`、`Grep`、`Glob` だけを使う。
+`Bash` はツール全体を許可するため、監査役には持たせない。差分は親セッションから渡す。

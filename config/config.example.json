@@ -1,0 +1,249 @@
+{
+  "_notes": [
+    "このファイルはサンプルです。会社固有の値は site/config.json に置きます。",
+    "秘密は環境変数か、ユーザーだけが読めるファイルに置きます。",
+    "URL とモデル名はプレースホルダーです。実値はコミットしません。"
+  ],
+  "app": {
+    "bind": "127.0.0.1",
+    "port": 8765,
+    "locale": "ja-JP",
+    "theme": "dark",
+    "display_days": 7,
+    "auto_refresh_display": "compact",
+    "open_browser_on_start": true,
+    "data_dir": ""
+  },
+  "demo": {
+    "read_only": true,
+    "panels": [
+      "today",
+      "classify",
+      "split",
+      "daily",
+      "weekly",
+      "source"
+    ]
+  },
+  "sources": {
+    "outlook": {
+      "enabled": true,
+      "folders": [
+        "inbox",
+        "sent"
+      ],
+      "max_items_per_folder": 500,
+      "overlap_days": 7,
+      "cache_days": 30,
+      "body_excerpt_chars": 2000,
+      "timeout_seconds": 120,
+      "body_messages_per_thread": 3,
+      "exclude_sensitivity": [
+        2,
+        3
+      ],
+      "retention_days": 90,
+      "excerpt_retention_days": 14,
+      "mode": "auto",
+      "dummy_fixture": ""
+    },
+    "outlook_calendar": {
+      "enabled": false,
+      "days_ahead": 7,
+      "max_items": 200,
+      "retention_days": 30,
+      "workday": {
+        "start": "09:00",
+        "end": "18:00"
+      },
+      "min_block_minutes": 10,
+      "count_tentative": false,
+      "mode": "auto"
+    },
+    "redmine": {
+      "enabled": false,
+      "base_url": "https://redmine.example.invalid",
+      "api_key_env": "REDMINE_API_KEY",
+      "query": "assigned_to=me",
+      "retention_days": 90
+    },
+    "gitlab": {
+      "enabled": false,
+      "base_url": "https://gitlab.example.invalid",
+      "api_key_env": "GITLAB_TOKEN",
+      "scope": "assigned",
+      "retention_days": 90
+    },
+    "external_app": {
+      "enabled": false,
+      "base_url": "https://external-app.example.invalid",
+      "api_key_env": "EXTERNAL_APP_TOKEN",
+      "retention_days": 90
+    }
+  },
+  "ai": {
+    "enabled": true,
+    "base_url": "https://llm.example.invalid/v1",
+    "model": "your-model-name",
+    "api_key": "",
+    "api_key_env": "SITUATIONBOARD_AI_API_KEY",
+    "timeout_seconds": 30,
+    "max_threads_per_run": 15,
+    "organize_enabled": true,
+    "organize_days": 7,
+    "organize_interval_seconds": 60,
+    "organize_summary_seconds": 600,
+    "organize_diff_seconds": 300,
+    "organize_batch_threads": 10,
+    "reasoning_effort": "none",
+    "persona": "pm",
+    "prompt_overrides": {},
+    "prompt_aux": {},
+    "classify_prompt_version": "classify-v6",
+    "split_prompt_version": "split-v1",
+    "split_action_prompt_version": "split-action-v1",
+    "split_chain_prompt_version": "split-chain-v1",
+    "daily_prompt_version": "daily-v7",
+    "weekly_prompt_version": "weekly-v8",
+    "annotate_prompt_version": "annotate-v1",
+    "draft_prompt_version": "draft-v1",
+    "max_drafts_per_run": 5,
+    "draft_default_tone": "short",
+    "cache_days": 30,
+    "embed_base_url": "",
+    "embed_path": "/embeddings",
+    "embed_model": "ruri-v3-310m",
+    "embed_timeout_seconds": 30,
+    "chat_path": "/chat/completions",
+    "json_mode": false,
+    "temperature": 0.1,
+    "max_tokens_classify": 2400,
+    "max_tokens_daily": 2600,
+    "max_tokens_weekly": 3200,
+    "max_tokens_split": 1600,
+    "max_tokens_split_action": 1000,
+    "max_tokens_split_chain": 1200,
+    "split_action_max_threads": 3,
+    "split_action_max_units": 8,
+    "split_chain_max_threads": 3,
+    "split_chain_max_units": 8,
+    "split_chain_suppress_actions": false,
+    "context_window": 0,
+    "context_margin_tokens": 0,
+    "context_probe": true,
+    "context_probe_max_tokens": 32768,
+    "classify_batch_size": 0,
+    "max_excerpt_chars": 1200,
+    "chat_template_kwargs": {},
+    "no_think": false,
+    "profile_ttl_days": 7,
+    "send_subject": true,
+    "send_excerpt": true,
+    "retry": 1
+  },
+  "workflow": {
+    "ticket_system": "redmine",
+    "ticket_id_format": "prefixed",
+    "ticket_ref_prefix": "REDMINE",
+    "subject_prefix": true,
+    "body_header": true,
+    "auto_link_explicit_ids": true,
+    "auto_link_similarity": false,
+    "chain_split_suggest": true,
+    "chain_split_auto_apply": false,
+    "draft_enabled": false,
+    "draft_default_output": "copy",
+    "outlook_draft_enabled": false,
+    "reply_all_default": false,
+    "calendar_compare": true,
+    "categories": [
+      { "id": "act", "label": "動く", "role": "act", "builtin": true },
+      { "id": "wait", "label": "待つ", "role": "wait", "builtin": true },
+      { "id": "read", "label": "読む", "role": "read", "builtin": true },
+      { "id": "unknown", "label": "不明", "role": "unknown", "builtin": true }
+    ],
+    "effort_models": [
+      {"id": "reply", "label": "返信だけ", "minutes": 15},
+      {"id": "review", "label": "確認・判断", "minutes": 30},
+      {"id": "consult", "label": "相談・調整", "minutes": 60},
+      {"id": "admin", "label": "管理作業・調査", "minutes": 90}
+    ],
+    "default_effort_model": "review",
+    "default_effort_minutes": 30,
+    "work_item_retention_days": 0,
+    "draft_retention_days": 90
+  },
+  "update": {
+    "enabled": false,
+    "manifest": "\\\\fileserver.example.invalid\\share\\situation-board\\latest.json",
+    "channel": "stable",
+    "check_interval_hours": 24,
+    "auto_apply": "next_launch"
+  },
+  "logging": {
+    "enabled": true,
+    "dir": "",
+    "retention_days": 30,
+    "bundle_on_first_run": true,
+    "redact_paths": true
+  },
+  "privacy": {
+    "log_subjects": false,
+    "log_senders": false,
+    "log_work_item_titles": false,
+    "log_drafts": false,
+    "store_body": false,
+    "store_attachments": false,
+    "store_attachment_names": false
+  },
+  "ui": {
+    "panels": [
+      "today",
+      "classify",
+      "split",
+      "daily",
+      "weekly",
+      "tickets",
+      "source"
+    ],
+    "max_items_per_panel": 20,
+    "show_ai_confidence": true
+  },
+  "identity": {
+    "me_emails": [],
+    "me_names": [
+      "自分"
+    ],
+    "team_names": [
+      "部下B",
+      "上長C"
+    ],
+    "team_emails": [],
+    "customer_names": [
+      "顧客A"
+    ],
+    "customer_domains": [],
+    "partner_names": [],
+    "partner_domains": [],
+    "internal_names": [
+      "他部門D"
+    ],
+    "internal_domains": [],
+    "internal_domain": ""
+  },
+  "environment": {
+    "edgeai_home": "%LOCALAPPDATA%\\EdgeAI",
+    "python": "%LOCALAPPDATA%\\EdgeAI\\bin\\python\\python\\python.exe",
+    "mcp_config": "%LOCALAPPDATA%\\EdgeAI\\mcp.json",
+    "workspace": "%USERPROFILE%\\Documents\\EdgeAI",
+    "outlook_exe": "C:\\Program Files (x86)\\Microsoft Office\\Root\\Office16\\OUTLOOK.EXE"
+  },
+  "mcp": {
+    "enabled": true,
+    "probe_servers": [
+      "outlook",
+      "redmine",
+      "gitlab"
+    ]
+  }
+}

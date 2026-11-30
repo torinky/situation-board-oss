@@ -1,0 +1,4 @@
+# Windows で実行するファイルの改行を固定する。
+# .cmd は CRLF でないと配布先で動かない。Linux や macOS の checkout でも CRLF にする。
+*.cmd text eol=crlf
+scripts/build.ps1 text eol=lf

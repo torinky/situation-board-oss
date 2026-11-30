@@ -1,0 +1,86 @@
+name: 不具合
+description: 再現できる不具合を報告する
+title: "[bug] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        実データを書かないでください。
+        件名、本文、宛先、会社名、実パス、秘密は載せないでください。
+        再現には匿名の fixture を使ってください。
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: 何が起きたか
+      description: 1つか2つの文で書いてください。
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 再現手順
+      placeholder: |
+        1. ...
+        2. ...
+        3. ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期待した動作
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: 実際の動作
+    validations:
+      required: true
+
+  - type: dropdown
+    id: profile
+    attributes:
+      label: 導入方法
+      options:
+        - client-setup 版
+        - standalone 版
+        - ソースから起動
+        - モック
+        - 不明
+
+  - type: input
+    id: version
+    attributes:
+      label: 版数
+      placeholder: 0.1.46
+
+  - type: input
+    id: environment
+    attributes:
+      label: 環境
+      description: OS、Python の版、ブラウザを書いてください。
+      placeholder: Windows 11 / Python 3.14 / Edge 131
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: ログ
+      description: |
+        `logs --bundle` の出力から、件名、本文、宛先、実パスを除いた範囲を貼ってください。
+        秘密やトークンも除いてください。
+      render: text
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 確認
+      options:
+        - label: 同じ内容の issue がないか探した。
+          required: true
+        - label: 実データ、秘密、会社固有の値を含めていない。
+          required: true

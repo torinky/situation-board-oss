@@ -1,0 +1,60 @@
+name: 機能の提案
+description: 新しい機能や改善を提案する
+title: "[feature] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        実データを書かないでください。
+        会社名、件名、本文、宛先、実パス、秘密は載せないでください。
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: 何に困っているか
+      description: 利用者の行動と、今の代替手段を書いてください。
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 提案
+      description: 画面、操作、データの流れが分かる範囲で書いてください。
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: 代案
+      description: 検討した別の方法と、採用しなかった理由を書いてください。
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: 領域
+      options:
+        - メールの取得と分類
+        - 要約と分割候補
+        - 画面と操作
+        - 設定
+        - 外部チケット
+        - 予定
+        - 配布と更新
+        - 文書と開発環境
+        - その他
+
+  - type: checkboxes
+    id: constraints
+    attributes:
+      label: 制約の確認
+      options:
+        - label: 情報源を読み取り専用に保つ。
+          required: true
+        - label: 外部システムへ書き込まない。
+          required: true
+        - label: AI に取得、保存、状態の確定、実行をさせない。
+          required: true
+        - label: 実データ、秘密、会社固有の値を含めていない。
+          required: true

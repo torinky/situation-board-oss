@@ -1,0 +1,1187 @@
+#!/usr/bin/env python3
+"""SituationBoard のエアギャップ導入スクリプト。
+
+管理者権限を使わない。
+配布 zip の manifest.json を検証してから、
+%LOCALAPPDATA%\\SituationBoard\\releases\\<version>\\app に複写する。
+site/config.json と data は上書きしない。
+
+このファイルは配布 zip の直下に入り、setup.cmd から呼ばれる。
+導入後は tools/install.py に写り、rollback と verify に使う。
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import traceback
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+APP_NAME = "SituationBoard"
+MANIFEST_NAME = "manifest.json"
+PROFILE_NAME = "profile.json"
+RUNTIME_DIR = "runtime"
+RUNTIME_META = "runtime-meta.json"
+VERSION_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z._-]*$")
+
+
+class InstallError(RuntimeError):
+    """導入を続けられない状態。"""
+
+
+class ManifestError(InstallError):
+    """manifest の照合で見つかった問題を、まとめて持つ。
+
+    1件目で止めると、展開が不完全なのか、1ファイルだけ壊れたのかを
+    利用者が判断できない。欠落と不一致を集めてから失敗にする。
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        total: int,
+        found: int,
+        missing: list[str],
+        mismatch: list[str],
+        not_listed: list[str],
+    ) -> None:
+        super().__init__(message)
+        self.total = total
+        self.found = found
+        self.missing = missing
+        self.mismatch = mismatch
+        self.not_listed = not_listed
+
+
+def now_iso() -> str:
+    return datetime.now().astimezone().replace(microsecond=0).isoformat()
+
+
+def stamp() -> str:
+    return datetime.now().strftime("%Y%m%d-%H%M%S")
+
+
+def redact(value: Any, roots: tuple[str, ...] = ()) -> Any:
+    """ログに書く前に、利用者のホームと実パスを伏せる。"""
+    if isinstance(value, dict):
+        return {str(key): redact(item, roots) for key, item in value.items()}
+    if isinstance(value, list):
+        return [redact(item, roots) for item in value[:50]]
+    if isinstance(value, str):
+        text = value
+        for root in roots:
+            if root:
+                text = text.replace(root, "%SB_HOME%")
+        text = text.replace(str(Path.home()), "%USERPROFILE%")
+        for env in ("LOCALAPPDATA", "USERPROFILE", "APPDATA"):
+            path = os.environ.get(env)
+            if path:
+                text = text.replace(path, f"%{env}%")
+        text = re.sub(r"(?i)([A-Z]:\\Users\\)[^\\\s]+", r"\1%USERNAME%", text)
+        return text[:500]
+    if isinstance(value, (int, float, bool)) or value is None:
+        return value
+    return redact(str(value), roots)
+
+
+def default_home() -> Path:
+    local = os.environ.get("LOCALAPPDATA")
+    if local:
+        return Path(local) / APP_NAME
+    return Path.home() / "AppData" / "Local" / APP_NAME
+
+
+def default_edgeai_home() -> Path:
+    """client-setup と共有する Python のルート。"""
+    raw = os.environ.get("EDGEAI_HOME", "").strip()
+    if raw:
+        return Path(os.path.expandvars(raw)).expanduser()
+    local = os.environ.get("LOCALAPPDATA")
+    if local:
+        return Path(local) / "EdgeAI"
+    return Path.home() / "AppData" / "Local" / "EdgeAI"
+
+
+def shared_python(edgeai_home: Path) -> Path:
+    return edgeai_home / "bin" / "python" / "python" / "python.exe"
+
+
+def normalize_path_arg(value: str) -> str:
+    """cmd から渡されたパスの前後の引用符を落とす。
+
+    `--home "C:\\...\\SituationBoard\\"` のように引用符の直前が `\\` だと、
+    Windows の引数解析が引用符を値の一部として渡すことがある。
+    """
+    return value.strip().strip('"')
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def safe_relative(value: str) -> Path:
+    path = Path(value)
+    if path.is_absolute() or ".." in path.parts:
+        raise InstallError(f"manifest のパスが不正です: {value}")
+    return path
+
+
+def load_manifest(source: Path) -> dict[str, Any]:
+    path = source / MANIFEST_NAME
+    if not path.is_file():
+        raise InstallError(f"manifest.json がありません: {path}")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise InstallError(f"manifest.json を読めません: {exc}") from exc
+    if not isinstance(data, dict) or not isinstance(data.get("files"), list):
+        raise InstallError("manifest.json の形式が不正です")
+    version = str(data.get("version") or "")
+    if not version:
+        raise InstallError("manifest.json に version がありません")
+    return data
+
+
+def load_profile(source: Path) -> dict[str, Any]:
+    """配布物の profile を読む。古い配布物は client-setup とみなす。"""
+    path = source / PROFILE_NAME
+    if not path.is_file():
+        return {"schema_version": 1, "profile": "client-setup", "runtime": None}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise InstallError(f"profile.json を読めません: {exc}") from exc
+    if not isinstance(data, dict):
+        raise InstallError("profile.json の形式が不正です")
+    kind = str(data.get("profile") or "")
+    if kind not in {"client-setup", "standalone"}:
+        raise InstallError(f"profile.json の profile が不正です: {kind}")
+    if kind == "standalone" and not isinstance(data.get("runtime"), dict):
+        raise InstallError("standalone の profile に runtime がありません")
+    return data
+
+
+def verify_manifest(source: Path, manifest: dict[str, Any]) -> int:
+    """manifest に載っている全ファイルの SHA-256 を照合する。
+
+    欠落と不一致は最後まで集める。展開が不完全なときに、
+    どのファイルが足りないかを一度に示すため。
+    """
+    seen: set[str] = set()
+    declared: set[str] = set()
+    missing: list[str] = []
+    mismatch: list[str] = []
+    found = 0
+    for item in manifest["files"]:
+        if not isinstance(item, dict):
+            raise InstallError("manifest の files 要素が不正です")
+        rel = safe_relative(str(item.get("path") or ""))
+        rel_text = rel.as_posix()
+        if rel_text in declared:
+            raise InstallError(f"manifest に重複があります: {rel_text}")
+        declared.add(rel_text)
+        expected = str(item.get("sha256") or "").lower()
+        if len(expected) != 64:
+            raise InstallError(f"SHA-256 が不正です: {rel_text}")
+        path = source / rel
+        if not path.is_file():
+            missing.append(rel_text)
+            continue
+        found += 1
+        actual = sha256_file(path)
+        if actual.lower() != expected:
+            mismatch.append(rel_text)
+            continue
+        seen.add(rel_text)
+
+    required = {
+        "profile.json",
+        "install.py",
+        "install.cmd",
+        "setup.cmd",
+        "configure.py",
+        "configure.cmd",
+        "README.md",
+        "app/run.py",
+        "app/src/situation_board/__main__.py",
+    }
+    not_listed = sorted(required - declared)
+    # 列挙の順はファイルシステムに依存する。表示と記録を再現できるよう並べる。
+    missing.sort()
+    mismatch.sort()
+    if missing or mismatch or not_listed:
+        parts: list[str] = []
+        if missing:
+            parts.append(f"manifest のファイルがありません: {missing[0]}")
+        if mismatch:
+            parts.append(f"SHA-256 が一致しません: {mismatch[0]}")
+        if not_listed:
+            parts.append("manifest に必須ファイルがありません: " + ", ".join(not_listed))
+        message = "、".join(parts)
+        rest = len(missing) + len(mismatch) + len(not_listed) - 1
+        if rest > 0:
+            message += f"（ほか {rest} 件）"
+        raise ManifestError(
+            message,
+            total=len(manifest["files"]),
+            found=found,
+            missing=missing,
+            mismatch=mismatch,
+            not_listed=not_listed,
+        )
+    return len(seen)
+
+
+def verify_runtime(source: Path, profile: dict[str, Any]) -> int:
+    """standalone の runtime を、runtime-manifest.json で照合する。"""
+    if str(profile.get("profile") or "client-setup") == "client-setup":
+        return 0
+    runtime = profile.get("runtime") if isinstance(profile.get("runtime"), dict) else {}
+    root = source / str(runtime.get("path") or RUNTIME_DIR)
+    manifest_rel = str(runtime.get("manifest") or f"{RUNTIME_DIR}/runtime-manifest.json")
+    manifest_path = source / manifest_rel
+    if not manifest_path.is_file():
+        raise InstallError(f"runtime manifest がありません: {manifest_path}")
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise InstallError(f"runtime manifest を読めません: {exc}") from exc
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("files"), list):
+        raise InstallError("runtime manifest の形式が不正です")
+    if str(manifest.get("runtime_id") or "") != str(runtime.get("id") or ""):
+        raise InstallError("runtime の識別子が profile.json と一致しません")
+
+    declared: set[str] = set()
+    missing: list[str] = []
+    mismatch: list[str] = []
+    found = 0
+    for item in manifest["files"]:
+        if not isinstance(item, dict):
+            raise InstallError("runtime manifest の files 要素が不正です")
+        rel = safe_relative(str(item.get("path") or ""))
+        rel_text = rel.as_posix()
+        if rel_text in declared:
+            raise InstallError(f"runtime manifest に重複があります: {rel_text}")
+        declared.add(rel_text)
+        expected = str(item.get("sha256") or "").lower()
+        if len(expected) != 64:
+            raise InstallError(f"runtime の SHA-256 が不正です: {rel_text}")
+        path = root / rel
+        if not path.is_file():
+            missing.append(rel_text)
+            continue
+        found += 1
+        if sha256_file(path).lower() != expected:
+            mismatch.append(rel_text)
+    python_rel = str(runtime.get("python") or "bin/python/python/python.exe")
+    not_listed = [] if python_rel in declared else [python_rel]
+    missing.sort()
+    mismatch.sort()
+    if missing or mismatch or not_listed:
+        parts: list[str] = []
+        if missing:
+            parts.append(f"runtime のファイルがありません: {missing[0]}")
+        if mismatch:
+            parts.append(f"runtime の SHA-256 が一致しません: {mismatch[0]}")
+        if not_listed:
+            parts.append("runtime manifest に Python の記載がありません: " + ", ".join(not_listed))
+        message = "、".join(parts)
+        rest = len(missing) + len(mismatch) + len(not_listed) - 1
+        if rest > 0:
+            message += f"（ほか {rest} 件）"
+        raise ManifestError(
+            message,
+            total=len(manifest["files"]),
+            found=found,
+            missing=missing,
+            mismatch=mismatch,
+            not_listed=not_listed,
+        )
+    return len(declared)
+
+
+def describe_verify_failure(exc: ManifestError) -> list[str]:
+    """照合に失敗した理由と、利用者が次に行うことを短く返す。"""
+    lines: list[str] = []
+    if exc.missing:
+        lines.append("展開が不完全です。配布 zip の一部が展開されていません。")
+    if exc.mismatch:
+        lines.append("配布物のファイルが変更されています。zip をコピーし直してください。")
+        lines.append("  対処: 前回のフォルダへ重ねて展開すると、古いファイルが残って一致しません。")
+        lines.append("        新しいフォルダへ展開し直してください。")
+    if exc.not_listed:
+        lines.append("manifest に必須ファイルの記載がありません。配布元の zip を確認してください。")
+    lines.append(f"  期待 {exc.total} ファイル / 見つかった {exc.found} ファイル")
+    for label, paths in (("不足", exc.missing), ("不一致", exc.mismatch)):
+        if not paths:
+            continue
+        preview = ", ".join(sorted(paths)[:5])
+        suffix = f"、ほか {len(paths) - 5} 件" if len(paths) > 5 else ""
+        lines.append(f"  {label} {len(paths)} 件: {preview}{suffix}")
+    if exc.missing:
+        lines.append("  対処: 展開したフォルダを削除する。")
+        lines.append("        zip を右クリック →「すべて展開」で C:\\Temp のような短いパスへ展開し直す。")
+        lines.append("        前回のフォルダへ重ねて展開しない。")
+    return lines
+
+
+def write_failure_log(home: Path, source: Path, version: str, exc: ManifestError, *, stage: str = "verify") -> Path | None:
+    """導入前の失敗も logs に残す。件名、本文、site、data は書かない。"""
+    record = {
+        "failed_at": now_iso(),
+        "stage": stage,
+        "version": version,
+        "reason": str(exc),
+        "expected_files": exc.total,
+        "found_files": exc.found,
+        "missing_count": len(exc.missing),
+        "missing": exc.missing[:100],
+        "mismatch_count": len(exc.mismatch),
+        "mismatch": exc.mismatch[:100],
+        "not_listed": exc.not_listed,
+        "source": str(source),
+    }
+    record = redact(record, (str(home), str(source)))
+    try:
+        logs = home / "logs"
+        logs.mkdir(parents=True, exist_ok=True)
+        path = logs / f"install-failed-{stamp()}.json"
+        write_text(path, json.dumps(record, ensure_ascii=False, indent=2) + "\n")
+    except OSError:
+        return None
+    return path
+
+
+def write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8", newline="\n")
+
+
+def write_cmd(path: Path, lines: list[str]) -> None:
+    """Write a cmd file that is safe under CP932 and UTF-8.
+
+    ASCII-only, CRLF, no BOM. Japanese belongs in README.md, not in .cmd.
+    """
+    for line in lines:
+        if any(ord(ch) > 127 for ch in line):
+            raise InstallError(f"non-ASCII character in generated {path.name}: {line!r}")
+    text = "@echo off\r\n" + "\r\n".join(lines) + "\r\n"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(text.encode("ascii"))
+
+
+def write_current(home: Path, version: str) -> None:
+    (home / "current.txt").write_text(version + "\n", encoding="utf-8", newline="\n")
+
+
+def python_setup_lines(runtime: dict[str, Any]) -> list[str]:
+    """Set process-local Python settings. Never write user or machine env.
+
+    Both profiles use the same path.  This is the path client-setup uses.
+    Keeping one path avoids a second Python/pywin32 after client-setup is
+    installed later.
+    """
+    lines = [
+        'if not defined EDGEAI_HOME set "EDGEAI_HOME=%LOCALAPPDATA%\\EdgeAI"',
+        'set "PY=%EDGEAI_HOME%\\bin\\python\\python\\python.exe"',
+        'set "PYW=%EDGEAI_HOME%\\bin\\python\\python\\pythonw.exe"',
+        'set "PYTHONUTF8=1"',
+        'set "PYTHONIOENCODING=utf-8"',
+        'set "PYTHONUNBUFFERED=1"',
+        'set "PYTHONNOUSERSITE=1"',
+        'set "PYTHONPATH="',
+    ]
+    if runtime.get("source") == "bundled":
+        lines.append('set "SB_RUNTIME_SOURCE=standalone"')
+    else:
+        lines.append('set "SB_RUNTIME_SOURCE=client-setup"')
+    return lines
+
+
+def write_launcher(home: Path, runtime: dict[str, Any]) -> None:
+    write_cmd(
+        home / "launcher.cmd",
+        [
+            "rem SituationBoard launcher. Python is pinned by setup.",
+            "rem Progress is shown in this console. Set SB_QUIET=1 to hide it.",
+            "setlocal",
+            'set "SB_HOME=%~dp0"',
+            *python_setup_lines(runtime),
+            'set "SB_VERSION="',
+            'if exist "%SB_HOME%current.txt" set /p SB_VERSION=<"%SB_HOME%current.txt"',
+            'if not defined SB_VERSION (echo current.txt is missing. Run setup.cmd. & pause & exit /b 1)',
+            'set "APP=%SB_HOME%releases\\%SB_VERSION%\\app"',
+            'if not exist "%APP%\\run.py" (echo release not found: %APP% & pause & exit /b 1)',
+            'set "PYTHONPATH=%APP%\\src"',
+            'set "LAUNCH=%PY%"',
+            'if defined SB_QUIET if exist "%PYW%" set "LAUNCH=%PYW%"',
+            'pushd "%APP%"',
+            '"%LAUNCH%" -m situation_board serve --config "%SB_HOME%site\\config.json" %*',
+            'set "RC=%ERRORLEVEL%"',
+            "popd",
+            "exit /b %RC%",
+        ],
+    )
+
+
+def write_rollback(home: Path, runtime: dict[str, Any]) -> None:
+    write_cmd(
+        home / "rollback.cmd",
+        [
+            "rem Switch to the previous release. site and data are kept.",
+            "setlocal",
+            'set "SB_HOME=%~dp0"',
+            'if "%SB_HOME:~-1%"=="\\" set "SB_HOME=%SB_HOME:~0,-1%"',
+            *python_setup_lines(runtime),
+            '"%PY%" "%SB_HOME%\\tools\\install.py" --home "%SB_HOME%" --rollback',
+            "pause",
+        ],
+    )
+
+
+def write_verify(home: Path, runtime: dict[str, Any]) -> None:
+    write_cmd(
+        home / "verify.cmd",
+        [
+            "rem Run doctor, dummy build, and log bundle.",
+            "setlocal",
+            'set "SB_HOME=%~dp0"',
+            *python_setup_lines(runtime),
+            'set "SB_VERSION="',
+            'if exist "%SB_HOME%current.txt" set /p SB_VERSION=<"%SB_HOME%current.txt"',
+            'set "APP=%SB_HOME%releases\\%SB_VERSION%\\app"',
+            'set "PYTHONPATH=%APP%\\src"',
+            'if not exist "%SB_HOME%logs" mkdir "%SB_HOME%logs"',
+            '"%PY%" -m situation_board doctor --json --config "%SB_HOME%site\\config.json" > "%SB_HOME%logs\\doctor.json" 2>nul',
+            '"%PY%" -m situation_board build --dummy --config "%SB_HOME%site\\config.json"',
+            '"%PY%" -m situation_board logs --bundle --config "%SB_HOME%site\\config.json"',
+            "pause",
+        ],
+    )
+
+
+def write_configure(home: Path, runtime: dict[str, Any]) -> None:
+    write_cmd(
+        home / "configure.cmd",
+        [
+            "rem Interactive settings. Keeps a backup of site\\config.json.",
+            "setlocal",
+            'set "SB_HOME=%~dp0"',
+            'if "%SB_HOME:~-1%"=="\\" set "SB_HOME=%SB_HOME:~0,-1%"',
+            *python_setup_lines(runtime),
+            '"%PY%" "%SB_HOME%\\tools\\configure.py" --home "%SB_HOME%" %*',
+            "pause",
+        ],
+    )
+
+
+def _safe_text(value: Any) -> str:
+    """None でも落ちない文字列化。中身は保存せず、長さだけ記録する。"""
+    try:
+        return value if isinstance(value, str) else str(value or "")
+    except Exception:
+        return ""
+
+
+def _exception_detail(exc: BaseException, roots: tuple[str, ...] = ()) -> dict[str, Any]:
+    """例外の種類と位置だけを残す。本文やスタック全体は残さない。"""
+    detail: dict[str, Any] = {
+        "type": type(exc).__name__,
+        "message": _safe_text(exc)[:200],
+    }
+    frames = traceback.extract_tb(exc.__traceback__)
+    if frames:
+        frame = frames[-1]
+        detail["file"] = Path(frame.filename).name
+        detail["line"] = frame.lineno
+        detail["function"] = frame.name
+    return redact(detail, roots)
+
+
+def _selftest_warnings(result: dict[str, Any]) -> list[str]:
+    """自己点検の疑わしい状態を、短いコードで返す。"""
+    warnings: list[str] = []
+    doctor = result.get("doctor")
+    if result.get("doctor_error"):
+        warnings.append("doctor_error")
+    elif not isinstance(doctor, dict):
+        warnings.append("doctor_invalid_json" if result.get("doctor_json_error") else "doctor_missing")
+    if result.get("doctor_exit") not in (0, None):
+        warnings.append("doctor_nonzero")
+    if result.get("doctor_stderr"):
+        warnings.append("doctor_stderr")
+    if isinstance(doctor, dict) and doctor.get("ok") is False:
+        warnings.append("doctor_not_ok")
+    build = result.get("build")
+    if result.get("build_error"):
+        warnings.append("build_error")
+    elif not isinstance(build, dict):
+        warnings.append("build_invalid_json" if result.get("build_json_error") else "build_missing")
+    if result.get("build_exit") not in (0, None):
+        warnings.append("build_nonzero")
+    if result.get("build_stderr"):
+        warnings.append("build_stderr")
+    if isinstance(build, dict) and build.get("ok") is False:
+        warnings.append("build_not_ok")
+    if not result.get("ok"):
+        warnings.append("selftest_failed")
+    return warnings
+
+
+def run_command(args: list[str], cwd: Path, env: dict[str, str], timeout: int = 120) -> subprocess.CompletedProcess[str]:
+    # 子プロセスは PYTHONIOENCODING=utf-8 で動く。Windows の既定コードページ
+    # (cp932) で読むと、日本語を含む出力で読み取りスレッドが UnicodeDecodeError
+    # になり、stdout が None になって自己点検が doctor_missing になる。
+    return subprocess.run(
+        args,
+        cwd=str(cwd),
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        check=False,
+    )
+
+
+def selftest(home: Path, version: str, *, python_exe: str | None = None) -> dict[str, Any]:
+    app = home / "releases" / version / "app"
+    site = home / "site" / "config.json"
+    exe = python_exe or sys.executable
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(app / "src")
+    env["PYTHONNOUSERSITE"] = "1"
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUNBUFFERED"] = "1"
+    result: dict[str, Any] = {"doctor": None, "build": None, "ok": False}
+
+    # 自己点検では実メールも AI も呼ばない。設定のコピーを作り、
+    # ネットワーク待ちで setup が止まらないようにする。
+    safe_site = home / "logs" / "selftest-config.json"
+    try:
+        data = json.loads(site.read_text(encoding="utf-8")) if site.is_file() else {}
+        if not isinstance(data, dict):
+            data = {}
+        ai_cfg = data.setdefault("ai", {})
+        if isinstance(ai_cfg, dict):
+            ai_cfg["enabled"] = False
+        sources = data.setdefault("sources", {})
+        if isinstance(sources, dict):
+            outlook = sources.setdefault("outlook", {})
+            if isinstance(outlook, dict):
+                outlook["mode"] = "dummy"
+        safe_site.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    except (OSError, json.JSONDecodeError):
+        safe_site = site
+
+    try:
+        print("  自己点検: 環境確認（簡易）", flush=True)
+        try:
+            doctor = run_command(
+                [
+                    exe,
+                    "-m",
+                    "situation_board",
+                    "doctor",
+                    "--json",
+                    "--quick",
+                    "--config",
+                    str(safe_site),
+                ],
+                app,
+                env,
+                timeout=30,
+            )
+            result["doctor_exit"] = doctor.returncode
+            stdout = _safe_text(doctor.stdout)
+            stderr = _safe_text(doctor.stderr)
+            result["doctor_stdout_len"] = len(stdout)
+            result["doctor_stderr_len"] = len(stderr)
+            result["doctor_stderr"] = bool(stderr.strip())
+            try:
+                result["doctor"] = json.loads(stdout) if stdout.strip() else None
+            except json.JSONDecodeError:
+                result["doctor"] = None
+                result["doctor_json_error"] = True
+        except subprocess.TimeoutExpired:
+            result["doctor_error"] = "timeout"
+            print("  自己点検: 環境確認は時間切れのため省略", flush=True)
+        except Exception as exc:  # noqa: BLE001
+            result["doctor_error"] = type(exc).__name__
+            result["doctor_error_detail"] = _exception_detail(exc, (str(home), str(app)))
+            print(f"  自己点検: 環境確認を省略（{type(exc).__name__}）", flush=True)
+
+        print("  自己点検: ダミーデータで表示を作成", flush=True)
+        try:
+            build = run_command(
+                [
+                    exe,
+                    "-m",
+                    "situation_board",
+                    "build",
+                    "--dummy",
+                    "--config",
+                    str(safe_site),
+                ],
+                app,
+                env,
+                timeout=90,
+            )
+            stdout = _safe_text(build.stdout)
+            stderr = _safe_text(build.stderr)
+            result["build_exit"] = build.returncode
+            result["build_stdout_len"] = len(stdout)
+            result["build_stderr_len"] = len(stderr)
+            result["build_stderr"] = bool(stderr.strip())
+            try:
+                result["build"] = json.loads(stdout) if stdout.strip() else None
+            except json.JSONDecodeError:
+                result["build"] = None
+                result["build_json_error"] = True
+            result["ok"] = build.returncode == 0
+        except subprocess.TimeoutExpired:
+            result["build_error"] = "timeout"
+            print("  自己点検: 表示作成が時間切れ", flush=True)
+            result["ok"] = False
+        except Exception as exc:  # noqa: BLE001
+            result["build_error"] = type(exc).__name__
+            result["build_error_detail"] = _exception_detail(exc, (str(home), str(app)))
+            print(f"  自己点検: 表示作成に失敗（{type(exc).__name__}）", flush=True)
+            result["ok"] = False
+    finally:
+        if safe_site != site:
+            safe_site.unlink(missing_ok=True)
+    result["doctor_ok"] = (
+        result.get("doctor_exit") == 0
+        and isinstance(result.get("doctor"), dict)
+        and result["doctor"].get("ok") is not False
+        and not result.get("doctor_error")
+        and not result.get("doctor_stderr")
+    )
+    result["build_ok"] = (
+        result.get("build_exit") == 0
+        and isinstance(result.get("build"), dict)
+        and result["build"].get("ok") is not False
+        and not result.get("build_error")
+        and not result.get("build_stderr")
+    )
+    result["warnings"] = _selftest_warnings(result)
+    return result
+
+
+def _app_version(app_dir: Path) -> str:
+    """複写済みの app の版数を、初期化ファイルから読む。"""
+    try:
+        text = (app_dir / "src" / "situation_board" / "__init__.py").read_text(encoding="utf-8")
+    except OSError:
+        return ""
+    found = re.search(r'__version__\s*=\s*"([^"]+)"', text)
+    return found.group(1) if found else ""
+
+
+def _version_tuple(value: str) -> tuple[int, ...]:
+    """版数を数値の並びにする。比べられないときは空にする。"""
+    parts = re.findall(r"\d+", str(value or ""))
+    return tuple(int(part) for part in parts) if parts else ()
+
+
+def copy_app(
+    source: Path, target: Path, *, force: bool, reuse: bool, retry: bool = False
+) -> bool:
+    """app を複写する。reuse が真なら既存の版をそのまま使う。"""
+    src = source / "app"
+    if not src.is_dir():
+        raise InstallError(f"app ディレクトリがありません: {src}")
+    if target.exists():
+        if force:
+            shutil.rmtree(target)
+        elif reuse:
+            print(f"       {target.name} は導入済みです。複写を飛ばします", flush=True)
+            return False
+        elif retry and _app_version(target / "app") and _app_version(target / "app") == _app_version(src):
+            # 前回の導入が複写の後で失敗した場合。同じ版なら作り直さず続ける。
+            # 古い版へ戻すときは使わない（retry は新版のときだけ）。
+            print(
+                f"       {target.name} は前回の複写が残っています。複写を飛ばして続けます",
+                flush=True,
+            )
+            return False
+        else:
+            raise InstallError(
+                f"{target.name} はすでに導入されています。現在の版ではありません。"
+                "この版に切り替えるには --force を付けてください。"
+            )
+    tmp = target.with_name(target.name + ".tmp")
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp.mkdir(parents=True)
+    shutil.copytree(src, tmp / "app")
+    tmp.rename(target)
+    return True
+
+
+def ensure_runtime(home: Path, app: Path) -> bool:
+    """site と data を作る。site が無ければ example をコピーする。"""
+    (home / "data").mkdir(parents=True, exist_ok=True)
+    (home / "logs").mkdir(parents=True, exist_ok=True)
+    (home / "site").mkdir(parents=True, exist_ok=True)
+    site = home / "site" / "config.json"
+    created = False
+    if not site.exists():
+        example = app / "config" / "site.example.json"
+        data: dict[str, Any] = {}
+        if example.is_file():
+            try:
+                data = json.loads(example.read_text(encoding="utf-8"))
+            except json.JSONDecodeError:
+                data = {}
+        app_cfg = data.setdefault("app", {})
+        if isinstance(app_cfg, dict):
+            # 導入先の data を必ずこの home の下に固定する。
+            # Windows の %LOCALAPPDATA%\SituationBoard\data と同じ場所になる。
+            app_cfg["data_dir"] = str(home / "data")
+        logging_cfg = data.setdefault("logging", {})
+        if isinstance(logging_cfg, dict):
+            logging_cfg["dir"] = str(home / "logs")
+        site.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        created = True
+    return created
+
+
+def probe_python(exe: Path) -> dict[str, str]:
+    """Read the Python and pywin32 versions from the actual interpreter.
+
+    Windows only.  WSL cannot load Windows pywin32 DLLs, so tests skip it.
+    A failure is fatal: the app cannot read Outlook without win32com.
+    """
+    if os.name != "nt" or os.environ.get("SB_SKIP_PYTHON_PROBE") == "1":
+        return {}
+    env = os.environ.copy()
+    env.update(
+        {
+            "PYTHONNOUSERSITE": "1",
+            "PYTHONUTF8": "1",
+            "PYTHONIOENCODING": "utf-8",
+            "PYTHONPATH": "",
+        }
+    )
+    code = (
+        "import json, sys\n"
+        "out = {'python': sys.version.split()[0]}\n"
+        "try:\n"
+        "    import pythoncom, win32com.client\n"
+        "    try:\n"
+        "        from importlib.metadata import version\n"
+        "        out['pywin32'] = version('pywin32')\n"
+        "    except Exception:\n"
+        "        out['pywin32'] = ''\n"
+        "except Exception as exc:\n"
+        "    print(json.dumps({'error': type(exc).__name__ + ': ' + str(exc)}))\n"
+        "    raise SystemExit(1)\n"
+        "print(json.dumps(out))\n"
+    )
+    try:
+        proc = subprocess.run(
+            [str(exe), "-c", code],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=20,
+            check=False,
+            env=env,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise InstallError(f"Python の確認に失敗しました: {exe} ({type(exc).__name__})") from exc
+    if proc.returncode != 0:
+        detail = (proc.stdout or proc.stderr or "").strip()[-300:]
+        raise InstallError(
+            f"Python で win32com を読み込めません: {exe}。"
+            "client-setup を修復するか、standalone を --force で入れ直してください。"
+            + (f" ({detail})" if detail else "")
+        )
+    try:
+        value = json.loads((proc.stdout or "").strip().splitlines()[-1])
+    except (json.JSONDecodeError, IndexError):
+        return {}
+    return {str(k): str(v) for k, v in value.items() if isinstance(v, (str, int, float))}
+
+
+def pin_site_environment(home: Path, runtime: dict[str, Any]) -> None:
+    """Point environment.* at the Python that setup actually pinned."""
+    site = home / "site" / "config.json"
+    if not site.is_file():
+        return
+    try:
+        data = json.loads(site.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return
+    if not isinstance(data, dict):
+        return
+    env = data.setdefault("environment", {})
+    if not isinstance(env, dict):
+        env = {}
+        data["environment"] = env
+    env["edgeai_home"] = str(runtime.get("edgeai_home") or "")
+    env["python"] = str(runtime.get("python_abs") or "")
+    write_text(site, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+
+
+def prepare_runtime(
+    source: Path,
+    home: Path,
+    profile: dict[str, Any],
+    *,
+    force: bool,
+    python_override: str | None = None,
+    edgeai_home: Path | None = None,
+) -> dict[str, Any]:
+    """Choose and place the shared Python runtime.
+
+    Both profiles use ``%EDGEAI_HOME%\\bin\\python\\python``.  No user or
+    machine environment variable is changed.
+    """
+    kind = str(profile.get("profile") or "client-setup")
+    shared_home = Path(os.path.expandvars(str(edgeai_home or default_edgeai_home()))).expanduser()
+    if kind == "client-setup":
+        raw = python_override or str(shared_python(shared_home))
+        exe = Path(raw).expanduser().resolve()
+        if not exe.is_file():
+            # Direct invocation without install.cmd.  Keep the convenience,
+            # but the distribution always passes the shared Python.
+            raw = sys.executable
+            exe = Path(raw).expanduser().resolve()
+        if not exe.is_file():
+            raise InstallError(f"client-setup の Python が見つかりません: {exe}")
+        probe = probe_python(exe)
+        return {
+            "profile": kind,
+            "source": "client-setup",
+            "runtime_id": None,
+            "python_abs": str(exe),
+            "python_rel": None,
+            "edgeai_home": str(shared_home),
+            "python_version": probe.get("python") or sys.version.split()[0],
+            "pywin32_version": probe.get("pywin32") or "",
+        }
+
+    runtime = profile.get("runtime") if isinstance(profile.get("runtime"), dict) else {}
+    rid = str(runtime.get("id") or "")
+    if not VERSION_RE.match(rid):
+        raise InstallError(f"runtime の識別子が不正です: {rid}")
+    src = source / str(runtime.get("path") or RUNTIME_DIR)
+    if not src.is_dir():
+        raise InstallError(f"runtime がありません: {src}")
+    manifest_path = source / str(runtime.get("manifest") or f"{RUNTIME_DIR}/runtime-manifest.json")
+    if not manifest_path.is_file():
+        raise InstallError(f"runtime manifest がありません: {manifest_path}")
+    py_rel = str(runtime.get("python") or "bin/python/python/python.exe")
+    safe_relative(py_rel)
+
+    target = shared_home / "bin" / "python"
+    exe = shared_python(shared_home)
+    if exe.is_file() and not force:
+        print(f"       既存の EdgeAI Python を使います: {exe}", flush=True)
+    else:
+        src_python = src / "bin" / "python"
+        if not src_python.is_dir():
+            raise InstallError(f"runtime の Python ディレクトリがありません: {src_python}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_name("python.tmp")
+        if tmp.exists():
+            shutil.rmtree(tmp)
+        shutil.copytree(src_python, tmp)
+        if target.exists():
+            shutil.rmtree(target)
+        tmp.rename(target)
+        print(f"       runtime を {target} へ複写しました: {rid}", flush=True)
+        exe = shared_python(shared_home)
+
+    if not exe.is_file():
+        raise InstallError(f"runtime の Python がありません: {exe}")
+    meta_path = src / RUNTIME_META
+    meta: dict[str, Any] = {}
+    if meta_path.is_file():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            meta = {}
+    probe = probe_python(exe)
+    return {
+        "profile": kind,
+        "source": "bundled",
+        "runtime_id": rid,
+        "python_abs": str(exe),
+        "python_rel": "bin/python/python/python.exe",
+        "edgeai_home": str(shared_home),
+        "python_version": probe.get("python") or str(meta.get("python_version") or ""),
+        "pywin32_version": probe.get("pywin32") or str(meta.get("pywin32_version") or ""),
+    }
+
+
+def write_runtime_record(home: Path, runtime: dict[str, Any]) -> Path:
+    """Write the local runtime record. It contains paths, not mail content."""
+    record = {
+        "schema_version": 2,
+        "profile": runtime.get("profile"),
+        "source": runtime.get("source"),
+        "runtime_id": runtime.get("runtime_id"),
+        "python": str(runtime.get("python_abs") or ""),
+        "edgeai_home": str(runtime.get("edgeai_home") or ""),
+        "python_version": runtime.get("python_version"),
+        "pywin32_version": runtime.get("pywin32_version"),
+        "installed_at": now_iso(),
+    }
+    path = home / "runtime.json"
+    write_text(path, json.dumps(record, ensure_ascii=False, indent=2) + "\n")
+    return path
+
+
+def install(
+    source: Path,
+    home: Path,
+    *,
+    version: str | None = None,
+    force: bool = False,
+    do_selftest: bool = True,
+    python_override: str | None = None,
+    edgeai_home: Path | None = None,
+) -> dict[str, Any]:
+    source = source.resolve()
+    home = home.resolve()
+    print(f"[1/5] 配布物を確認しています: {source}", flush=True)
+    manifest = load_manifest(source)
+    profile = load_profile(source)
+    chosen = version or str(manifest.get("version"))
+    if not VERSION_RE.match(chosen):
+        raise InstallError(f"版数の形式が不正です: {chosen}")
+    try:
+        checked = verify_manifest(source, manifest)
+    except ManifestError as exc:
+        for line in describe_verify_failure(exc):
+            print(line, flush=True)
+        log_path = write_failure_log(home, source, chosen, exc)
+        if log_path is not None:
+            print(f"  ログ: {log_path}", flush=True)
+        raise
+    print(f"       {checked} ファイルの SHA-256 を確認しました", flush=True)
+    try:
+        runtime_files = verify_runtime(source, profile)
+    except ManifestError as exc:
+        for line in describe_verify_failure(exc):
+            print(line, flush=True)
+        log_path = write_failure_log(home, source, chosen, exc, stage="runtime")
+        if log_path is not None:
+            print(f"  ログ: {log_path}", flush=True)
+        raise
+    if runtime_files:
+        print(f"       runtime {runtime_files} ファイルの SHA-256 を確認しました", flush=True)
+    home.mkdir(parents=True, exist_ok=True)
+    releases = home / "releases"
+    releases.mkdir(parents=True, exist_ok=True)
+    target = releases / chosen
+    previous = (home / "current.txt").read_text(encoding="utf-8").strip() if (home / "current.txt").is_file() else None
+    print(f"[2/5] アプリとランタイムを複写しています: {target}", flush=True)
+    copied = copy_app(
+        source,
+        target,
+        force=force,
+        reuse=previous == chosen,
+        retry=previous is None or _version_tuple(chosen) > _version_tuple(previous),
+    )
+    app = target / "app"
+    print("[3/5] 設定とデータの場所を用意しています", flush=True)
+    site_created = ensure_runtime(home, app)
+    runtime = prepare_runtime(
+        source,
+        home,
+        profile,
+        force=force,
+        python_override=python_override,
+        edgeai_home=edgeai_home,
+    )
+    write_runtime_record(home, runtime)
+    pin_site_environment(home, runtime)
+
+    test_result: dict[str, Any] | None = None
+    if do_selftest and copied:
+        print("[4/5] 自己点検をしています（実メールとAIは呼びません）", flush=True)
+        test_result = selftest(home, chosen, python_exe=runtime["python_abs"])
+        if not test_result.get("ok"):
+            raise InstallError(f"自己点検に失敗しました: {test_result}")
+    elif copied:
+        print("[4/5] 自己点検を省略しました", flush=True)
+    else:
+        print("[4/5] 自己点検を省略しました（導入済みの版を使います）", flush=True)
+
+    print("[5/5] 起動用ファイルを書いています", flush=True)
+    write_current(home, chosen)
+    write_launcher(home, runtime)
+    write_rollback(home, runtime)
+    write_verify(home, runtime)
+    write_configure(home, runtime)
+    tools = home / "tools"
+    tools.mkdir(parents=True, exist_ok=True)
+    self_path = Path(__file__).resolve()
+    if self_path != (tools / "install.py").resolve():
+        shutil.copy2(self_path, tools / "install.py")
+    configure_source = self_path.parent / "configure.py"
+    if configure_source.is_file() and configure_source != (tools / "configure.py").resolve():
+        shutil.copy2(configure_source, tools / "configure.py")
+
+    record = {
+        "installed_at": now_iso(),
+        "version": chosen,
+        "previous_version": previous,
+        "home": str(home),
+        "release": str(target),
+        "profile": profile.get("profile"),
+        "runtime": {
+            "source": runtime.get("source"),
+            "runtime_id": runtime.get("runtime_id"),
+            "python_version": runtime.get("python_version"),
+            "pywin32_version": runtime.get("pywin32_version"),
+        },
+        "manifest_verified": True,
+        "manifest_files": checked,
+        "runtime_files": runtime_files,
+        "reused": not copied,
+        "site_config_created": site_created,
+        "selftest": test_result,
+        "source": str(source),
+    }
+    record = redact(record, (str(home), str(source), str(target)))
+    log_path = home / "logs" / f"install-{stamp()}.json"
+    write_text(log_path, json.dumps(record, ensure_ascii=False, indent=2) + "\n")
+    history = home / "logs" / "install-history.jsonl"
+    with history.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
+    return record
+
+
+def release_names(home: Path) -> list[str]:
+    root = home / "releases"
+    if not root.is_dir():
+        return []
+    return sorted([p.name for p in root.iterdir() if p.is_dir() and not p.name.endswith(".tmp")])
+
+
+def rollback(home: Path) -> dict[str, Any]:
+    home = home.resolve()
+    names = release_names(home)
+    current_file = home / "current.txt"
+    current = current_file.read_text(encoding="utf-8").strip() if current_file.is_file() else None
+    if not names:
+        raise InstallError("release がありません")
+    if current in names:
+        index = names.index(current)
+        if index == 0:
+            raise InstallError("戻せる前の版がありません")
+        target = names[index - 1]
+    else:
+        target = names[-1]
+    write_current(home, target)
+    record = redact({"rolled_back_at": now_iso(), "from": current, "to": target, "home": str(home)}, (str(home),))
+    log_path = home / "logs" / f"rollback-{stamp()}.json"
+    write_text(log_path, json.dumps(record, ensure_ascii=False, indent=2) + "\n")
+    return record
+
+
+def verify(home: Path) -> dict[str, Any]:
+    home = home.resolve()
+    current_file = home / "current.txt"
+    if not current_file.is_file():
+        raise InstallError("current.txt がありません")
+    current = current_file.read_text(encoding="utf-8").strip()
+    runtime_path = home / "runtime.json"
+    python_exe = None
+    if runtime_path.is_file():
+        try:
+            record = json.loads(runtime_path.read_text(encoding="utf-8"))
+            raw = str(record.get("python") or "")
+            if raw:
+                path = Path(raw)
+                python_exe = str(path if path.is_absolute() else home / path)
+        except (OSError, json.JSONDecodeError):
+            python_exe = None
+    result = selftest(home, current, python_exe=python_exe)
+    result["version"] = current
+    result["home"] = str(home)
+    result = redact(result, (str(home),))
+    write_text(
+        home / "logs" / f"verify-{stamp()}.json",
+        json.dumps(result, ensure_ascii=False, indent=2) + "\n",
+    )
+    return result
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="SituationBoard airgap installer")
+    parser.add_argument("--source", default=".", help="展開した配布パッケージのフォルダ")
+    parser.add_argument("--home", default=str(default_home()), help="導入先。既定は %%LOCALAPPDATA%%\\SituationBoard")
+    parser.add_argument("--version", help="manifest の版数を上書きする（通常は不要）")
+    parser.add_argument("--python", help="client-setup 版で使う Python。通常は install.cmd が選ぶ")
+    parser.add_argument("--edgeai-home", default="", help="client-setup と共有する Python のルート。既定は %%LOCALAPPDATA%%\\EdgeAI")
+    parser.add_argument("--force", action="store_true", help="同じ版を置き換える")
+    parser.add_argument("--no-selftest", action="store_true", help="導入後の自己点検を省略する")
+    parser.add_argument("--rollback", action="store_true", help="直前の release に戻す")
+    parser.add_argument("--verify", action="store_true", help="現在の release を自己点検する")
+    parser.add_argument("--list", action="store_true", help="release の一覧を出す")
+    args = parser.parse_args(argv)
+
+    home = Path(normalize_path_arg(args.home))
+    try:
+        if args.list:
+            print(json.dumps({"home": str(home), "releases": release_names(home)}, ensure_ascii=False, indent=2))
+            return 0
+        if args.rollback:
+            record = rollback(home)
+            print(json.dumps(record, ensure_ascii=False, indent=2))
+            return 0
+        if args.verify:
+            result = verify(home)
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0 if result.get("ok") else 1
+        record = install(
+            Path(normalize_path_arg(args.source)),
+            home,
+            version=args.version,
+            force=args.force,
+            do_selftest=not args.no_selftest,
+            python_override=args.python,
+            edgeai_home=Path(normalize_path_arg(args.edgeai_home)) if args.edgeai_home else None,
+        )
+        print(json.dumps(record, ensure_ascii=False, indent=2))
+        print()
+        print(f"Installed: {home}")
+        print(f"Run:       {home / 'launcher.cmd'}")
+        print(f"Config:    {home / 'site' / 'config.json'}")
+        print(f"Logs:      {home / 'logs'}")
+        return 0
+    except InstallError as exc:
+        print(f"NG: {exc}", file=sys.stderr)
+        return 1
+    except Exception as exc:  # noqa: BLE001
+        print(f"NG: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

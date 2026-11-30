@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: セキュリティの報告
+    url: https://github.com/torinky/situation-board-oss/security/policy
+    about: 脆弱性は公開 issue に書かず、非公開で報告してください。
+  - name: 使い方と設計
+    url: https://github.com/torinky/situation-board-oss/blob/main/docs/design-decisions.md
+    about: 仕様と設計判断の要旨を先に確認してください。

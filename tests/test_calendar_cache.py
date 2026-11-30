@@ -1,0 +1,175 @@
+"""予定キャッシュの保存と、失敗時に前回を残すことのテスト。"""
+
+from __future__ import annotations
+
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "src"))
+
+from situation_board import calendar_cache, sources  # noqa: E402
+from situation_board.build import build_view  # noqa: E402
+from situation_board.config import load_config  # noqa: E402
+from situation_board.models import CalendarEvent, CalendarLoadResult  # noqa: E402
+
+
+class CalendarCacheTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.config = load_config()
+        self.config["app"]["data_dir"] = self.tmp.name
+        self.config["sources"]["outlook"]["mode"] = "dummy"
+        self.config["sources"]["outlook_calendar"] = {
+            "enabled": True,
+            "days_ahead": 7,
+            "max_items": 200,
+            "retention_days": 30,
+            "workday": {"start": "09:00", "end": "18:00"},
+        }
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_refresh_reads_dummy_and_saves_without_private_details(self):
+        data = calendar_cache.refresh(self.config)
+        self.assertEqual(data["status"], "ok")
+        self.assertEqual(len(data["events"]), 20)
+        private = [e for e in data["events"] if e.private]
+        self.assertEqual(len(private), 1)
+        self.assertEqual(private[0].subject, "予定あり")
+        self.assertIsNone(private[0].location)
+        self.assertTrue(calendar_cache.cache_path(self.config).exists())
+        again = calendar_cache.load(self.config)
+        self.assertEqual(len(again["events"]), 20)
+        self.assertEqual(again["as_of"], data["as_of"])
+
+    def test_build_refreshes_calendar_when_enabled(self):
+        view = build_view(self.config, force_dummy=True, skip_ai=True, summaries=False)
+        self.assertEqual(view["counts"]["threads"], 30)
+        data = calendar_cache.load(self.config)
+        self.assertEqual(len(data["events"]), 20)
+        self.assertEqual(data["status"], "ok")
+
+    def test_empty_calendar_is_reported_as_empty(self):
+        self.config["sources"]["outlook"]["dummy_fixture"] = str(
+            ROOT / "fixtures" / "mock" / "calendar_empty.json"
+        )
+        data = calendar_cache.refresh(self.config)
+        self.assertEqual(data["status"], "empty")
+        self.assertEqual(data["events"], [])
+
+    def test_failure_keeps_previous_snapshot(self):
+        first = calendar_cache.refresh(self.config)
+        self.assertEqual(first["status"], "ok")
+        with mock.patch.object(
+            sources, "load_calendar", side_effect=sources.SourceError("com_timeout")
+        ):
+            data = calendar_cache.refresh(self.config)
+        self.assertEqual(data["status"], "failed")
+        self.assertEqual(data["error"], "com_timeout")
+        self.assertTrue(data["stale"])
+        self.assertEqual(len(data["events"]), 20)
+        self.assertEqual(data["as_of"], first["as_of"])
+
+    def test_disabled_does_not_read_or_save(self):
+        self.config["sources"]["outlook_calendar"]["enabled"] = False
+        data = calendar_cache.refresh(self.config)
+        self.assertEqual(data["status"], "disabled")
+        self.assertFalse(calendar_cache.cache_path(self.config).exists())
+
+    def test_teams_url_and_ticket_refs_round_trip(self):
+        result = CalendarLoadResult(
+            events=[
+                CalendarEvent(
+                    id="ev-1",
+                    start_at="2026-11-11T09:00:00+09:00",
+                    end_at="2026-11-11T09:30:00+09:00",
+                    subject="A案件 定例 REDMINE-10001",
+                    ticket_refs=["REDMINE-10001"],
+                    online_meeting={
+                        "provider": "teams",
+                        "url": "https://teams.microsoft.com/l/meetup-join/mock-a",
+                    },
+                )
+            ],
+            as_of="2026-11-11T09:10:00+09:00",
+        )
+        calendar_cache.save(self.config, result)
+        data = calendar_cache.load(self.config)
+        event = data["events"][0]
+        self.assertEqual(event.ticket_refs, ["REDMINE-10001"])
+        self.assertEqual(
+            event.online_meeting,
+            {
+                "provider": "teams",
+                "url": "https://teams.microsoft.com/l/meetup-join/mock-a",
+            },
+        )
+
+    def test_private_event_cache_has_no_links_or_refs(self):
+        result = CalendarLoadResult(
+            events=[
+                CalendarEvent(
+                    id="ev-private",
+                    start_at="2026-11-11T09:00:00+09:00",
+                    end_at="2026-11-11T09:30:00+09:00",
+                    subject="予定あり",
+                    private=True,
+                    ticket_refs=["REDMINE-10001"],
+                    online_meeting={
+                        "provider": "teams",
+                        "url": "https://teams.microsoft.com/l/meetup-join/mock-a",
+                    },
+                )
+            ],
+            as_of="2026-11-11T09:10:00+09:00",
+        )
+        calendar_cache.save(self.config, result)
+        data = calendar_cache.load(self.config)
+        event = data["events"][0]
+        self.assertEqual(event.ticket_refs, [])
+        self.assertIsNone(event.online_meeting)
+
+    def test_old_cache_without_links_reads_as_null(self):
+        path = calendar_cache.cache_path(self.config)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            '{"version":2,"as_of":"2026-11-11T09:10:00+09:00","events":'
+            '[{"id":"old","start_at":"2026-11-11T09:00:00+09:00",'
+            '"subject":"古い","private":false}]}',
+            encoding="utf-8",
+        )
+        data = calendar_cache.load(self.config)
+        event = data["events"][0]
+        self.assertEqual(event.ticket_refs, [])
+        self.assertIsNone(event.online_meeting)
+
+    def test_duplicate_events_are_collapsed(self):
+        result = CalendarLoadResult(
+            events=[
+                CalendarEvent(id="same", start_at="2026-11-11T09:00:00+09:00", end_at=None, subject="A"),
+                CalendarEvent(id="same", start_at="2026-11-11T09:00:00+09:00", end_at=None, subject="A"),
+            ],
+            as_of="2026-11-11T09:10:00+09:00",
+        )
+        data = calendar_cache.save(self.config, result)
+        self.assertEqual(len(data["events"]), 1)
+
+    def test_retention_drops_old_events(self):
+        result = CalendarLoadResult(
+            events=[
+                CalendarEvent(id="old", start_at="2026-01-01T09:00:00+09:00", end_at=None, subject="古い"),
+                CalendarEvent(id="new", start_at="2026-11-11T09:00:00+09:00", end_at=None, subject="新しい"),
+            ],
+            as_of="2026-11-11T09:10:00+09:00",
+        )
+        data = calendar_cache.save(self.config, result)
+        self.assertEqual([e["id"] for e in data["events"]], ["new"])
+
+
+if __name__ == "__main__":
+    unittest.main()

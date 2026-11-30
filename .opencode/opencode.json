@@ -1,0 +1,114 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+
+  "//": "このプロジェクト専用の設定。グローバル設定に依存しない。",
+
+  "plugins": [
+    "@tarquinen/opencode-dcp@3.2.0"
+  ],
+
+  "formatter": false,
+  "lsp": false,
+
+  "watcher": {
+    "ignore": [
+      ".git/**",
+      "dist/**",
+      "build/**",
+      "mock/dist/**",
+      "site/**",
+      "data/**",
+      "logs/**",
+      "backups/**",
+      "releases/**",
+      "update/**",
+      "**/.venv/**"
+    ]
+  },
+
+  "permissions": [
+    { "action": "external_directory", "resource": "*", "effect": "ask" },
+    { "action": "shell", "resource": "*", "effect": "ask" },
+
+    { "action": "read", "resource": "site/**", "effect": "deny" },
+    { "action": "read", "resource": "data/**", "effect": "deny" },
+    { "action": "read", "resource": "logs/**", "effect": "deny" },
+    { "action": "read", "resource": "backups/**", "effect": "deny" },
+    { "action": "read", "resource": "releases/**", "effect": "deny" },
+    { "action": "read", "resource": "update/**", "effect": "deny" },
+
+    { "action": "read", "resource": "*.env", "effect": "deny" },
+    { "action": "read", "resource": "*.env.*", "effect": "deny" },
+    { "action": "read", "resource": "*.env.example", "effect": "allow" },
+    { "action": "read", "resource": "*.pem", "effect": "deny" },
+    { "action": "read", "resource": "*.key", "effect": "deny" },
+    { "action": "read", "resource": "*.pfx", "effect": "deny" },
+    { "action": "read", "resource": "*.db", "effect": "deny" },
+    { "action": "read", "resource": "*.sqlite", "effect": "deny" },
+    { "action": "read", "resource": "*.sqlite3", "effect": "deny" },
+    { "action": "read", "resource": "*.exe", "effect": "deny" },
+    { "action": "read", "resource": "*.msi", "effect": "deny" },
+
+    { "action": "edit", "resource": "site/**", "effect": "deny" },
+    { "action": "edit", "resource": "data/**", "effect": "deny" },
+    { "action": "edit", "resource": "logs/**", "effect": "deny" },
+    { "action": "edit", "resource": "backups/**", "effect": "deny" },
+    { "action": "edit", "resource": "releases/**", "effect": "deny" },
+    { "action": "edit", "resource": "update/**", "effect": "deny" },
+    { "action": "edit", "resource": ".git/**", "effect": "deny" },
+    { "action": "edit", "resource": "*.env", "effect": "deny" },
+    { "action": "edit", "resource": "*.env.*", "effect": "deny" },
+    { "action": "edit", "resource": "*.env.example", "effect": "allow" },
+
+    { "action": "shell", "resource": "PYTHONPATH=src python3 -m unittest *", "effect": "allow" },
+    { "action": "shell", "resource": "python3 -m unittest *", "effect": "allow" },
+    { "action": "shell", "resource": "python3 scripts/check_mock.py *", "effect": "allow" },
+    { "action": "shell", "resource": "python3 scripts/docs_check.py *", "effect": "allow" },
+    { "action": "shell", "resource": "python3 scripts/build_mock.py *", "effect": "allow" },
+    { "action": "shell", "resource": "python3 scripts/retro_evidence.py *", "effect": "allow" },
+    { "action": "shell", "resource": "scripts/check.cmd *", "effect": "allow" },
+    { "action": "shell", "resource": "scripts\\check.cmd *", "effect": "allow" },
+    { "action": "shell", "resource": "cmd /c scripts\\check.cmd *", "effect": "allow" },
+    { "action": "shell", "resource": "cmd /c chcp * && scripts\\check.cmd *", "effect": "allow" },
+    { "action": "shell", "resource": "python -m unittest *", "effect": "allow" },
+    { "action": "shell", "resource": "*.venv/Scripts/python.exe -m unittest *", "effect": "allow" },
+    { "action": "shell", "resource": ".venv\\Scripts\\python.exe -m unittest *", "effect": "allow" },
+    { "action": "shell", "resource": "python scripts/check_mock.py *", "effect": "allow" },
+    { "action": "shell", "resource": "python scripts/docs_check.py *", "effect": "allow" },
+    { "action": "shell", "resource": "python scripts/build_mock.py *", "effect": "allow" },
+    { "action": "shell", "resource": "python scripts/retro_evidence.py *", "effect": "allow" },
+    { "action": "shell", "resource": "python scripts/check_windows_constraints.py *", "effect": "allow" },
+    { "action": "shell", "resource": "python scripts/check_harness.py *", "effect": "allow" },
+    { "action": "shell", "resource": "python scripts/check_public_scope.py *", "effect": "allow" },
+    { "action": "shell", "resource": ".venv\\Scripts\\python.exe scripts\\check_mock.py *", "effect": "allow" },
+    { "action": "shell", "resource": ".venv\\Scripts\\python.exe scripts\\docs_check.py *", "effect": "allow" },
+    { "action": "shell", "resource": ".venv\\Scripts\\python.exe scripts\\build_mock.py *", "effect": "allow" },
+    { "action": "shell", "resource": ".venv\\Scripts\\python.exe scripts\\retro_evidence.py *", "effect": "allow" },
+    { "action": "shell", "resource": ".venv\\Scripts\\python.exe scripts\\check_windows_constraints.py *", "effect": "allow" },
+    { "action": "shell", "resource": ".venv\\Scripts\\python.exe scripts\\check_harness.py *", "effect": "allow" },
+    { "action": "shell", "resource": ".venv\\Scripts\\python.exe scripts\\check_public_scope.py *", "effect": "allow" },
+    { "action": "shell", "resource": "git status *", "effect": "allow" },
+    { "action": "shell", "resource": "git diff *", "effect": "allow" },
+    { "action": "shell", "resource": "git log *", "effect": "allow" },
+    { "action": "shell", "resource": "git show *", "effect": "allow" },
+    { "action": "shell", "resource": "git branch *", "effect": "allow" }
+  ],
+
+  "mcp": {
+    "servers": {
+      "playwright": {
+        "type": "local",
+        "command": [
+          "npx", "-y", "@playwright/mcp@0.0.83",
+          "--browser", "chrome",
+          "--isolated"
+        ]
+      },
+      "context7": {
+        "type": "remote",
+        "url": "https://mcp.context7.com/mcp",
+        "oauth": false
+      }
+    }
+  }
+}

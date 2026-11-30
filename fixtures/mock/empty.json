@@ -1,0 +1,85 @@
+{
+  "schema_version": 3,
+  "generated_at": "2026-11-11T09:12:00+09:00",
+  "as_of": "2026-11-11T09:10:00+09:00",
+  "period": {
+    "start": "2026-11-10T09:00:00+09:00",
+    "end": "2026-11-11T09:10:00+09:00"
+  },
+  "sources": [
+    {
+      "name": "mail",
+      "status": "go",
+      "as_of": "2026-11-11T09:10:00+09:00",
+      "error_code": null
+    },
+    {
+      "name": "ai",
+      "status": "go",
+      "as_of": "2026-11-11T09:11:00+09:00",
+      "error_code": null
+    },
+    {
+      "name": "embed",
+      "status": "go",
+      "as_of": "2026-11-11T09:11:00+09:00",
+      "error_code": null
+    },
+    {
+      "name": "ticket",
+      "status": "na",
+      "as_of": null,
+      "error_code": null
+    }
+  ],
+  "brief": {
+    "status": "ok",
+    "headline": null,
+    "bullets": [],
+    "unknowns": [],
+    "notice": null
+  },
+  "counts": {
+    "threads": 0,
+    "new": 0,
+    "act": 0,
+    "wait": 0,
+    "read": 0,
+    "unknown": 0
+  },
+  "categories": [
+    {
+      "id": "act",
+      "label": "動く",
+      "role": "act",
+      "builtin": true
+    },
+    {
+      "id": "wait",
+      "label": "待つ",
+      "role": "wait",
+      "builtin": true
+    },
+    {
+      "id": "read",
+      "label": "読む",
+      "role": "read",
+      "builtin": true
+    },
+    {
+      "id": "unknown",
+      "label": "不明",
+      "role": "unknown",
+      "builtin": true
+    }
+  ],
+  "threads": [],
+  "splits": [],
+  "meta": {
+    "model": "local-model",
+    "embed_model": "local-embedding",
+    "prompt_version": "daily-v1",
+    "classify_mode": "rule+knn+llm",
+    "coverage_note": "メールだけを見ています。会議と口頭は含みません。"
+  }
+}

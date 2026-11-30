@@ -1,0 +1,309 @@
+{
+  "schema_version": 2,
+  "generated_at": "2026-11-11T09:12:00+09:00",
+  "as_of": "2026-11-11T09:10:00+09:00",
+  "ticket_system": "redmine",
+  "sources": [
+    {
+      "name": "outlook",
+      "status": "ok",
+      "last_success": "2026-11-11T09:10:00+09:00",
+      "last_attempt": "2026-11-11T09:10:00+09:00",
+      "error_code": null
+    },
+    {
+      "name": "redmine",
+      "status": "ok",
+      "last_success": "2026-11-11T09:09:00+09:00",
+      "last_attempt": "2026-11-11T09:09:00+09:00",
+      "error_code": null
+    },
+    {
+      "name": "ai",
+      "status": "ok",
+      "last_success": "2026-11-11T09:11:00+09:00",
+      "last_attempt": "2026-11-11T09:11:00+09:00",
+      "error_code": null
+    }
+  ],
+  "stats": {
+    "records": 3,
+    "diffs": 2,
+    "needs_reply": 1,
+    "waiting": 1,
+    "overdue": 0,
+    "ticket_candidates": 2,
+    "linked_tickets": 1
+  },
+  "panels": {
+    "today": ["digest-daily-2026-11-11"],
+    "daily": ["digest-daily-2026-11-11"],
+    "weekly": ["digest-weekly-2026-11-04"],
+    "classify": [
+      "outlook:mail_thread:sample-thread-001",
+      "outlook:mail_thread:sample-thread-002",
+      "redmine:issue:12345"
+    ],
+    "split": ["split-1"],
+    "tickets": [1],
+    "source": ["outlook", "redmine", "ai"]
+  },
+  "digests": {
+    "daily": {
+      "kind": "daily",
+      "period_start": "2026-11-10T09:00:00+09:00",
+      "period_end": "2026-11-11T09:00:00+09:00",
+      "generated_at": "2026-11-11T09:12:00+09:00",
+      "status": "ok",
+      "model": "sample-model",
+      "prompt_version": "daily-v1",
+      "headline": "見積の回答と、レビュー依頼の切り分けが今日の中心。",
+      "bullets": [
+        {
+          "kind": "decision",
+          "text": "見積の回答期限が今日。金額の確認が1件残っている。",
+          "source_ids": ["outlook:mail_thread:sample-thread-001"],
+          "confidence": 0.86
+        },
+        {
+          "kind": "change",
+          "text": "レビュー依頼のメールに、別件の調査依頼が混ざっている。",
+          "source_ids": ["outlook:mail_thread:sample-thread-002"],
+          "confidence": 0.78
+        }
+      ],
+      "top_actions": [
+        {
+          "text": "見積の金額を確認して返信する",
+          "source_id": "outlook:mail_thread:sample-thread-001",
+          "due_at": "2026-11-11",
+          "ticket_ref": "REDMINE-12345"
+        }
+      ],
+      "counts": {
+        "new": 2,
+        "updated": 1,
+        "needs_reply": 1,
+        "waiting": 1,
+        "overdue": 0
+      },
+      "unknowns": ["レビュー依頼の期限はメールに明記されていない"]
+    },
+    "weekly": {
+      "kind": "weekly",
+      "period_start": "2026-11-04T09:00:00+09:00",
+      "period_end": "2026-11-11T09:00:00+09:00",
+      "generated_at": "2026-11-11T09:12:00+09:00",
+      "status": "ok",
+      "model": "sample-model",
+      "prompt_version": "weekly-v1",
+      "headline": "今週は見積とレビューが中心。停滞は1件。",
+      "bullets": [
+        {
+          "kind": "done",
+          "text": "定例資料の更新は完了した。",
+          "source_ids": ["outlook:mail_thread:sample-thread-002"],
+          "confidence": 0.8
+        },
+        {
+          "kind": "stalled",
+          "text": "レビュー依頼の返信が3日止まっている。",
+          "source_ids": ["outlook:mail_thread:sample-thread-002"],
+          "confidence": 0.82
+        }
+      ],
+      "top_risks": [
+        {
+          "text": "見積の回答が遅れると、関連案件の判断が止まる。",
+          "source_ids": ["outlook:mail_thread:sample-thread-001"],
+          "confidence": 0.84
+        }
+      ],
+      "counts": {
+        "done": 1,
+        "stalled": 1,
+        "recurring": 1,
+        "upcoming": 1
+      },
+      "unknowns": []
+    }
+  },
+  "records": [
+    {
+      "id": "outlook:mail_thread:sample-thread-001",
+      "source": "outlook",
+      "kind": "mail_thread",
+      "source_id": "sample-thread-001",
+      "thread_id": "sample-conversation-001",
+      "title": "見積の回答について",
+      "status": "needs_reply",
+      "priority": 100,
+      "updated_at": "2026-11-11T08:40:00+09:00",
+      "received_at": "2026-11-11T08:40:00+09:00",
+      "due_at": "2026-11-11",
+      "next_action": "金額を確認して返信する",
+      "people": ["担当A", "担当B"],
+      "tags": ["見積", "要返信"],
+      "url": null,
+      "local_action": {
+        "type": "open_mail",
+        "store_id": "sample-store",
+        "entry_id": "sample-entry-001"
+      },
+      "ticket_refs": ["REDMINE-12345"],
+      "excerpt": "金額の再提示があり、今日までの回答を求められている。",
+      "metadata": {
+        "message_count": 3,
+        "unread": 1,
+        "has_attachments": 0
+      },
+      "primary_category": "needs_reply",
+      "confidence": 0.91,
+      "classification_reason": "最後の送信者が相手で、本文に回答期限がある。"
+    },
+    {
+      "id": "outlook:mail_thread:sample-thread-002",
+      "source": "outlook",
+      "kind": "mail_thread",
+      "source_id": "sample-thread-002",
+      "thread_id": "sample-conversation-002",
+      "title": "レビュー依頼と別件の調査",
+      "status": "waiting",
+      "priority": 70,
+      "updated_at": "2026-11-08T17:20:00+09:00",
+      "received_at": "2026-11-08T17:20:00+09:00",
+      "due_at": null,
+      "next_action": "依頼を2つに分け、期限を確認する",
+      "people": ["担当A", "担当C"],
+      "tags": ["レビュー", "分割候補"],
+      "url": null,
+      "local_action": {
+        "type": "open_mail",
+        "store_id": "sample-store",
+        "entry_id": "sample-entry-002"
+      },
+      "ticket_refs": [],
+      "excerpt": "設計メモのレビュー依頼のあとに、別件の調査依頼が続いている。",
+      "metadata": {
+        "message_count": 2,
+        "unread": 0,
+        "has_attachments": 1
+      },
+      "primary_category": "ticket_candidate",
+      "confidence": 0.74,
+      "classification_reason": "依頼が2つ含まれ、期限が明記されていない。"
+    },
+    {
+      "id": "redmine:issue:12345",
+      "source": "redmine",
+      "kind": "issue",
+      "source_id": "12345",
+      "thread_id": null,
+      "title": "見積回答の承認",
+      "status": "open",
+      "priority": 90,
+      "updated_at": "2026-11-11T08:00:00+09:00",
+      "received_at": null,
+      "due_at": "2026-11-11",
+      "next_action": "承認可否を判断する",
+      "people": ["担当A"],
+      "tags": ["見積", "承認"],
+      "url": "https://redmine.example.invalid/issues/12345",
+      "local_action": null,
+      "ticket_refs": ["REDMINE-12345"],
+      "excerpt": "見積の回答について、承認待ちの状態。",
+      "metadata": {
+        "project": "sample-project",
+        "tracker": "task",
+        "status_name": "進行中"
+      },
+      "primary_category": "due_soon",
+      "confidence": 0.88,
+      "classification_reason": "期限が今日で、状態が進行中のまま。"
+    }
+  ],
+  "diffs": [
+    {
+      "record_id": "outlook:mail_thread:sample-thread-001",
+      "change_type": "needs_reply",
+      "changed_at": "2026-11-11T08:40:00+09:00",
+      "previous_state": {
+        "status": "waiting"
+      },
+      "current_state": {
+        "status": "needs_reply"
+      },
+      "ai": {
+        "what_changed": "見積の再提示が届いた。前回より金額が下がっている。",
+        "why_it_matters": "回答期限が今日。関連する案件の判断が止まっている。",
+        "next_action": "内容を確認し、承認可否を返す。",
+        "deadline": "2026-11-11",
+        "confidence": "high",
+        "quotes": ["本日中にご回答をお願いします。"]
+      },
+      "model": "sample-model",
+      "prompt_version": "annotate-v1"
+    },
+    {
+      "record_id": "redmine:issue:12345",
+      "change_type": "classified",
+      "changed_at": "2026-11-11T09:09:00+09:00",
+      "previous_state": null,
+      "current_state": {
+        "primary_category": "due_soon"
+      },
+      "ai": null,
+      "model": null,
+      "prompt_version": null
+    }
+  ],
+  "work_items": [
+    {
+      "id": 1,
+      "external_system": "redmine",
+      "external_id": "12345",
+      "external_url": "https://redmine.example.invalid/issues/12345",
+      "title": "見積回答の承認",
+      "local_status": "open",
+      "next_action": "承認可否を判断する",
+      "due_at": "2026-11-11",
+      "priority": 90,
+      "effort_minutes": 30,
+      "source_excerpt": "見積の回答について、承認待ちの状態。",
+      "tags": ["見積", "承認"],
+      "created_at": "2026-11-10T10:00:00+09:00",
+      "updated_at": "2026-11-11T08:00:00+09:00",
+      "closed_at": null
+    }
+  ],
+  "split_suggestions": [
+    {
+      "id": "split-1",
+      "source_record_id": "outlook:mail_thread:sample-thread-002",
+      "source_message_id": "sample-entry-002",
+      "topics": [
+        {
+          "title": "設計メモのレビュー",
+          "excerpt": "設計メモのレビューをお願いします。",
+          "kind": "review",
+          "who_acts": "自分",
+          "due_hint": null,
+          "existing_ticket_candidates": [],
+          "confidence": 0.83
+        },
+        {
+          "title": "別件の調査依頼",
+          "excerpt": "あわせて、別件の調査もお願いできますか。",
+          "kind": "request",
+          "who_acts": "自分",
+          "due_hint": null,
+          "existing_ticket_candidates": [],
+          "confidence": 0.79
+        }
+      ],
+      "status": "suggested"
+    }
+  ],
+  "drafts": [],
+  "calendar": []
+}
