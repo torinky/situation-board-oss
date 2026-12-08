@@ -2,8 +2,8 @@
 status: active
 type: guide
 owner: torinky
-updated: 2026-11-30
-applies_to: v0.1.45
+updated: 2026-12-09
+applies_to: v0.1.54
 supersedes: []
 superseded_by: null
 ---
@@ -17,7 +17,7 @@ superseded_by: null
 ## 1. 前提
 
 - Outlook Classic が起動している。
-- アプリは 0.1.38 以降である。C1 は取得、保存、診断まで。画面表示は C2 で、まだ無い。
+- アプリは 0.1.54 以降である。取得、保存、診断に加え、`SCHEDULE` パネルで今日の空きと作業時間の見積りを表示する。
 - 設定は起動時に 1 回だけ読む。変更したら `launcher.cmd` で再起動する。
 - 秘密は `site/config.json` に置かない。環境変数に置く。
 

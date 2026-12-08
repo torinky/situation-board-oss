@@ -2,8 +2,8 @@
 status: active
 type: guide
 owner: torinky
-updated: 2026-12-06
-applies_to: v0.1.50
+updated: 2026-12-09
+applies_to: v0.1.54
 supersedes: []
 superseded_by: null
 ---
@@ -354,6 +354,14 @@ PYTHONPATH=src python3 -m unittest discover -s tests
 - client-setup が無いビルド機でも standalone を作れること
 
 ## 15. 出荷前の最短手順
+
+版を上げる前に、公開する文書を読み直す。
+README（日本語と英語）の実装状況、`docs/guides/features.md`、`docs/guides/getting-started.md`、`docs/reference/implementation.md` が、いまの実装と合っているか確認する。
+CHANGELOG は、前回の公開版との差分だけを書く。最初の公開版より前の内部の修正は書かない。
+
+```bash
+python3 scripts/check_release_notes.py <版数>
+```
 
 Windows のビルド機では `scripts\build.cmd` を1回実行する。既定で client-setup と standalone の両方を作る。
 片方だけ要るときは `-Profile client-setup` または `-Profile standalone` を付ける。

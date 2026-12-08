@@ -2,8 +2,8 @@
 status: active
 type: architecture
 owner: torinky
-updated: 2026-12-04
-applies_to: v0.1.46
+updated: 2026-12-09
+applies_to: v0.1.54
 supersedes: []
 superseded_by: null
 ---
@@ -88,6 +88,7 @@ Outlook の COM は、プロファイルの再構築、アドインの競合、O
 - ルート:
   - `GET /` : 画面
   - `GET /api/view` : 表示データ
+  - `GET /api/search` : 検索。種別、期間、フィールド、並び順を受け取る
   - `GET /api/doctor` : 環境確認
   - `POST /api/refresh` : 再取得と再ビルド
   - `POST /api/refresh/start` : 非同期の更新ジョブを開始
@@ -95,6 +96,7 @@ Outlook の COM は、プロファイルの再構築、アドインの競合、O
   - `POST /api/open-mail` : Outlook でメールを開く。応答は `ok` と、失敗時の理由コード・短文
   - `POST /api/open-event` : Outlook で予定を開く。理由コードと短文はメールと同じで、予定表には書かない
   - `GET /api/logs` / `POST /api/logs/bundle` : ログの一覧と zip 作成
+  - `GET` / `POST /api/settings` : 設定の読み書き。ほかにトリアージ、スレッドの分割と統合、表示データの退避がある
   - `GET /api/first-run` : 初回起動の情報
   - `GET /healthz` : 死活確認
 - 起動ごとにランダムなトークンを作り、最初の URL に付ける。`GET /` はトークンを `HttpOnly`、`SameSite=Strict` の Cookie に移して `/` へ戻す。API は Cookie か `X-SituationBoard-Token` を要求する。
@@ -189,7 +191,7 @@ AI が無効、失敗、スキーマ不正のときは `status=fallback`、ヘ�
 
 ## 5. データ契約
 
-- 表示用データは `view.json` の schema_version 19。正本は [reference/view-schema.md](reference/view-schema.md)。
+- 表示用データは `view.json` の schema_version 20。正本は [reference/view-schema.md](reference/view-schema.md)。
 - 長期の DB モデルと保持期間は [reference/data-model.md](reference/data-model.md)。
 - 設定のキーは [reference/config.md](reference/config.md)。
 - ログファイルの形は [reference/log-schema.md](reference/log-schema.md)。
@@ -314,7 +316,7 @@ situation-board/
 4. **カレンダー**。今日の予定と、作業単位の期限の照合。
 5. **組織の AI 基盤**。組織の知識、文書、会議へのリンク。API 連携は必要になってから。
 6. **別の業務アプリ**。台帳、承認待ち、関連案件。
-7. **検索**。ローカルのメタデータ検索。必要なら FTS5。
+7. **検索**。ローカルのメタデータ検索。SQLite の FTS5 を使い、使えない環境では LIKE で代替する。
 
 各段階で、前の段階の成功基準を満たしてから次に進む。
 情報源を増やすほど、保守と権限の交渉が増える。

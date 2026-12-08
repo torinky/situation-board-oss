@@ -2,8 +2,8 @@
 status: active
 type: architecture
 owner: torinky
-updated: 2026-12-05
-applies_to: v0.1.50
+updated: 2026-12-09
+applies_to: v0.1.54
 supersedes: []
 superseded_by: null
 ---
@@ -294,10 +294,10 @@ SituationBoard は個人の入口と作業台、組織の AI 基盤は組織の�
 
 ## 11. 画面
 
-最初のデモは読み取り専用で、Today（1日要約、変化、次の1手、件数）、
-Classify（自動分類）、Split（分割候補）、Weekly（1週間要約）、Source（情報源の状態）の5つに絞る。
-各項目に元メールまたは Redmine へのリンク、確信度、根拠の短い引用を付け、
-分からないものは `—` とする。Tickets、Waiting、Drafts、Schedule はデモの反応を見てから足す。
+画面は読み取り専用で、上から Schedule、Today、BRIEF、検索、3分類の列（ACT / WAIT / READ）、
+Split、Week、完了・非表示を置く。
+各項目に元メールを開く手段、確信度、根拠の短い引用を付け、分からないものは `—` とする。
+外部チケットの紐づけ、返信の下書き、追跡は、MVP の反応を見てから足す。
 
 ### 11.3 要約と仕分けの再設計（実装済み）
 

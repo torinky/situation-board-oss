@@ -260,7 +260,7 @@ PYTHONPATH=src python3 -m situation_board doctor
 - `thread_decisions_summary` は `visible`、`emitted`、`categories`、`reason_codes`、
   `cache_hits`、`ai_applied`、`ai_enabled`、`window_days` と、取得できたときの
   `source_status`、`source_error_code` を持つ。
-- #63 の取得件数（走査数、上限切れ、フォルダ総数）は、このイベントに含めない。
+- 取得件数（走査数、上限切れ、フォルダ総数）は、このイベントに含めない。
   まだ数えていない値を 0 として偽らない。
 
 ## 7.5 起動と更新のログ

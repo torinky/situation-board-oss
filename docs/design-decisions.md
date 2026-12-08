@@ -2,8 +2,8 @@
 status: active
 type: reference
 owner: torinky
-updated: 2026-11-28
-applies_to: v0.1.47
+updated: 2026-12-09
+applies_to: v0.1.54
 supersedes: []
 superseded_by: null
 ---
@@ -18,7 +18,8 @@ superseded_by: null
 
 SituationBoard は、個人の仕事の状況を1画面で見るための道具である。
 組織の AI 基盤が組織全体の深い分析を担い、SituationBoard は個人の入口と追跡を担う。
-最初はメールだけを扱い、外部チケット、返信の下書き、予定対比へ段階的に広げる。
+最初にメールと予定を扱い、外部チケットへの紐づけ、返信の下書き、追跡へ段階的に広げる。
+予定との対比は、空き時間と作業時間の見積りまで実装した。
 
 ## 2. 情報源は読み取り専用
 

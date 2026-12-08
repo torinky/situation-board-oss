@@ -12,7 +12,7 @@ It indexes mail locally and uses AI for classification, splitting, and summaries
 Reading Redmine and GitLab is planned.
 External systems remain the source of truth for tickets; SituationBoard stays a personal entry point and workbench.
 
-- Status: v0.1, working preview. It starts with anonymous data and includes AI classification, summaries, split candidates, environment checks, MCP / COM checks, and take-home logs.
+- Status: v0.1.54 is public. It is the first public release, and the main flows were checked on an air-gapped Windows machine.
 - Target: air-gapped Windows clients (standard user, Office Classic, no Copilot).
 - Primary user: a technical project manager who reviews several projects in five minutes each morning. The trial covers P1 to P3.
 - Non-goals: a general AI agent, a chat UI, writes to external systems, local ticket numbers, a resident service.
@@ -21,12 +21,12 @@ External systems remain the source of truth for tickets; SituationBoard stays a 
 
 | Area | Items |
 |---|---|
-| Implemented | Anonymous fixtures; Outlook COM in a separate process; three-way classification; daily and weekly summaries; split candidates; one-screen UI; settings; logs; startup token; CI workflow definition; public-scope checks for release |
-| Design only | Redmine / GitLab reads; migration to SQLite as the source of truth; full-text and semantic search; self-update |
-| Unverified | COM body reading and Object Model Guard on a Windows machine; a real AI endpoint; a real MCP server; shared folders; a Windows CI run |
+| Implemented | Anonymous fixtures; Outlook COM in a separate process; three-way classification; daily and weekly summaries; split candidates; full-text search with sorting; free time against estimated effort; one-screen UI; settings; logs; startup token; CI on Linux, macOS, and Windows; public-scope checks; distribution and manual update |
+| Design only | Redmine / GitLab reads; migration to SQLite as the source of truth; semantic search; self-update from the app |
+| Unverified | COM body reading and Object Model Guard on a Windows machine; JSON stability with a real AI model; a real MCP server; shared folders |
 
-"Implemented" means verified by tests on Linux.
-Anything that requires a Windows machine is listed as unverified.
+"Implemented" means checked by the CI tests and, for the main flows, on an air-gapped Windows machine.
+Anything that can only be checked on a Windows machine is listed as unverified.
 
 ## Why
 
@@ -35,7 +35,7 @@ Mail, Redmine, and GitLab sit in separate windows, and the user has to work out 
 SituationBoard takes over that comparison and sorting with AI.
 
 The MVP does not build the whole workflow.
-It handles mail only and shows the following on one screen.
+It reads mail and the calendar and shows the following on one screen.
 
 1. Three-way mail classification and counterpart type. Filter from the bars at the top.
 2. Today's three moves, project bundles, and a three-line weekly report. Rules still produce them when AI is unavailable.
@@ -51,10 +51,12 @@ It handles mail only and shows the following on one screen.
 12. Split candidates for chain mail. Action items are shown as text; topics and excerpts are collapsed.
 13. Mark the whole thread of a split candidate as done.
 14. Sources, AI progress, and environment status.
+15. Search across mail, summaries, split candidates, calendar, and the done / hidden tray. Sort by relevance, newest, or due date.
 
-Before implementation, the project uses an anonymous mock-up and a zero-development trial.
+The implementation was built through an anonymous mock-up and a zero-development trial.
 
-It shows how AI sees the user's work first. If that lands, the project moves on to ticket links, reply drafts, tracking, and schedule comparison.
+It shows how AI sees the user's work first. From there the project moves on to ticket links, reply drafts, and tracking.
+Schedule comparison is implemented through free time against estimated effort.
 
 ## Getting started
 

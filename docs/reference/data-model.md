@@ -2,8 +2,8 @@
 status: active
 type: reference
 owner: torinky
-updated: 2026-12-06
-applies_to: v0.1.50
+updated: 2026-12-09
+applies_to: v0.1.54
 supersedes: []
 superseded_by: null
 ---
@@ -11,7 +11,7 @@ superseded_by: null
 # データモデル
 
 > 状態: この文書は SQLite を正本にする方針に沿う。
-> v0.1.45 の実装は JSON で保存しており、移行は段階的に行う。
+> v0.1.54 の実装は JSON で保存しており、移行は段階的に行う。
 
 ## 1. 方針
 
@@ -188,7 +188,7 @@ StoreID、チケット番号、`List-Id`、転送を検査する。
 `reference` は返信ヘッダでつないだスレッド、`manual` は利用者が分割・統合したスレッドである。
 `merge_guard` はまとめたときの検査名だけを持ち、件名や本文を持たない。
 `merged_from_count` はまとめる前の単位の数である。
-`In-Reply-To`、`References` などは #75 でコード上は取得し、生値は保存しない。Windows 実機でのプロパティタグの確認は未確認である。
+`In-Reply-To`、`References` などはコード上で取得し、生値は保存しない。Windows 実機でのプロパティタグの確認は未確認である。
 
 ### 3.5.1 手動の分割・統合と別アドレス
 
@@ -339,7 +339,7 @@ v0.1 の画面が読む表示データは `view.json` の schema_version 20 で�
 住所は `mail-cache.json` にある `to` / `cc` から作り、小文字にそろえる。取れない要素は空文字にし、表示名だけの登録は残す。
 学習した住所を別のファイルにためる案は、ADR-0140 で今は採らない。
 
-v0.1.7 では、SQLite の `digest` テーブルをまだ作っていない。
+いまは SQLite の `digest` テーブルをまだ作っていない。
 日次要約は `data/digests.json` に日付ごとに保存し、週次はその7日分から作る。
 保存するのは要約、4状態の仕事、件数、短い根拠だけである。14日分を残す。
 SQLite を入れるときは、このファイルから `digest` テーブルへ移す。
