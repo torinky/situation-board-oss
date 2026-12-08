@@ -149,9 +149,17 @@ class AppControlTests(unittest.TestCase):
     def test_start_uses_hidden_launcher(self):
         launcher = self.home / "SituationBoard.cmd"
         launcher.write_text("@echo off\r\n", encoding="ascii")
-        with mock.patch.object(app_control.os, "name", "nt"), mock.patch.object(
-            app_control.subprocess, "Popen"
-        ) as popen:
+        with (
+            mock.patch.object(app_control.os, "name", "nt"),
+            # Windows 以外では定数が無い。旗が渡ることだけを見る。
+            mock.patch.object(
+                app_control.subprocess, "CREATE_NO_WINDOW", 0x08000000, create=True
+            ),
+            mock.patch.object(
+                app_control.subprocess, "DETACHED_PROCESS", 0x00000008, create=True
+            ),
+            mock.patch.object(app_control.subprocess, "Popen") as popen,
+        ):
             result = app_control.start(self.home)
         self.assertTrue(result["ok"])
         command = popen.call_args.args[0]

@@ -113,6 +113,8 @@ class BrowserTest(unittest.TestCase):
     def test_open_app_window_returns_process_and_mode(self):
         with tempfile.TemporaryDirectory() as tmp:
             with (
+                # アプリウィンドウを使うのは Windows だけ。判定を通すため platform も差し替える。
+                mock.patch.object(browser.sys, "platform", "win32"),
                 mock.patch.object(browser, "launch_app_window", return_value=mock.sentinel.process) as launch,
                 mock.patch.object(browser, "open_default_window") as fallback,
             ):
