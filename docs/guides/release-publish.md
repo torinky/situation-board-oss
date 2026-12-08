@@ -2,8 +2,8 @@
 status: active
 type: guide
 owner: torinky
-updated: 2026-12-06
-applies_to: v0.1.50
+updated: 2026-12-08
+applies_to: v0.1.54
 supersedes: []
 superseded_by: null
 ---
@@ -42,6 +42,10 @@ superseded_by: null
 7. 同期に失敗したときは、タグを打ち直さず、原因を直して
    `workflow_dispatch` の `apply=true` で回復する。
 
+`sync` ジョブは `secrets.PUBLIC_REPO_TOKEN` を使う。未設定なら `Check token` で止まる。
+トークンは公開リポジトリの `contents: write` だけを持つものを置く。
+値は表示しない。作成者と作成日は開発側の記録に残す。
+
 private のタグは公開リポジトリへ push しない。
 公開側のタグと Release は、同期後の公開 `main` から別に作る。
 同じ版数のタグを打ち直さない。
@@ -69,6 +73,56 @@ Release は自動で公開しない。添付物を確認してから公開する
 私有リポジトリのタグでは何もしない。
 Release の作成に `contents: write` を使う。
 公開リポジトリの Actions の権限が読み取りだけなら、Release の作成で止まる。
+
+## 3. Actions で同期できないとき
+
+公開リポジトリの Actions が課金や権限で動かない間は、手元から同じ形で同期する。
+`PUBLIC_SYNC_ENABLED` は `false` のままにする。
+
+1. 公開リポジトリを浅く clone する。
+
+   ```bash
+   gh repo clone torinky/situation-board-oss /tmp/public
+   ```
+
+2. 私有リポジトリで、公開スコープを適用する。`--private-ref` は同期元の commit にする。
+
+   ```bash
+   python scripts/public_sync.py --apply --public-dir /tmp/public --private-ref <SHA>
+   ```
+
+3. 追加・更新・削除の件数が `--check` の分類と合うことを確認してから、公開 clone でコミットする。
+   作者は `github-actions[bot]` にそろえる。
+
+   ```bash
+   cd /tmp/public
+   git add -A
+   git -c user.name='github-actions[bot]' \
+       -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+       commit -m "chore(sync): mirror private main [private-ref: <SHA>]"
+   git push origin HEAD:main
+   ```
+
+4. 公開 `main` のコミットにタグを作り、Release を作る（2 章と同じ）。
+
+この経路は Actions の記録を残さない。実行した日時、件数、`[private-ref:]` を開発側の記録に書く。
+
+## 4. 配布 zip の置き場所
+
+配布 zip は Release の添付に置き、公開ツリーには入れない。
+添付は client-setup と standalone の zip、それぞれの `.sha256` の 4 つにする。
+Release の Actions が動かない間は、手元の `gh` で作る。
+
+```bash
+gh release create v0.1.54 --repo torinky/situation-board-oss \
+  --title 0.1.54 --notes-file <ノート> --latest \
+  dist/situation-board-0.1.54-client-setup.zip \
+  dist/situation-board-0.1.54-client-setup.sha256 \
+  dist/situation-board-0.1.54-standalone.zip \
+  dist/situation-board-0.1.54-standalone.sha256
+```
+
+ツリーに置かない理由は、履歴が版ごとに約 20MB 増えることと、zip の差分をレビューできないことである。
 
 manifest の署名はまだ付けない。
 SHA-256 は改変の検出に使うが、配布元のなりすましは防がない。
