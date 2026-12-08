@@ -22,6 +22,8 @@ if errorlevel 1 goto :ng
 if errorlevel 1 goto :ng
 "%SB_PY%" scripts\docs_check.py
 if errorlevel 1 goto :ng
+"%SB_PY%" scripts\check_release_notes.py
+if errorlevel 1 goto :ng
 "%SB_PY%" scripts\check_retrospective.py --latest
 if errorlevel 1 goto :ng
 "%SB_PY%" scripts\check_harness.py
@@ -29,7 +31,7 @@ if errorlevel 1 goto :ng
 "%SB_PY%" scripts\check_windows_constraints.py
 if errorlevel 1 goto :ng
 popd
-echo OK: unittest, check_mock, check_ui_text, check_ui_state, docs_check, check_retrospective, check_harness, check_windows_constraints
+echo OK: unittest, check_mock, check_ui_text, check_ui_state, docs_check, check_release_notes, check_retrospective, check_harness, check_windows_constraints
 exit /b 0
 
 :ng

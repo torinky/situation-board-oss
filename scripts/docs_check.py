@@ -28,6 +28,7 @@ TYPE_VALUES = {
     "research",
     "plan",
     "retrospective",
+    "release",
 }
 REQUIRED_KEYS = (
     "status",

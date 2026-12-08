@@ -3,7 +3,7 @@ status: active
 type: reference
 owner: torinky
 updated: 2026-12-08
-applies_to: v0.1.52
+applies_to: v0.1.54
 supersedes: []
 superseded_by: null
 ---
@@ -109,7 +109,13 @@ superseded_by: null
 | [guides/logging.md](guides/logging.md) | ログの確認と持ち帰り zip |
 | [guides/troubleshooting.md](guides/troubleshooting.md) | 導入、取得、AI、更新の切り分け |
 
-## 5. AI ハーネス
+## 5. リリースノート
+
+| 文書 | 内容 |
+|---|---|
+| [releases/v0.1.54.md](releases/v0.1.54.md) | 0.1.54 の変更、添付、導入手順 |
+
+## 6. AI ハーネス
 
 コードを同じルールで拡張できるよう、AI ハーネスも公開する。
 Windows とエアギャップの制約は `windows-airgap-dev` スキルと `windows-constraints-auditor` で模擬する。
@@ -123,11 +129,11 @@ Windows とエアギャップの制約は `windows-airgap-dev` スキルと `win
 | `.agents/` | 外部スキル（取得元と commit は `skills-lock.json` で固定） |
 | [.mcp.json](../.mcp.json) | MCP サーバの設定 |
 
-## 6. 公開範囲
+## 7. 公開範囲
 
 公開するもの:
 
-- `docs/reference/` と `docs/guides/` の最新断面。
+- `docs/reference/`、`docs/guides/`、`docs/releases/` の最新断面。
 - `docs/overview.md`、`docs/architecture.md`、`docs/workflow.md`、`docs/design-decisions.md`。
 - `src/`、`tests/`、`fixtures/`、`mock/`、`packaging/`、`scripts/`、`config/`。
 - `AGENTS.md`、`CLAUDE.md`、`.claude/`、`.opencode/`、`.agents/`、`skills-lock.json`、`.mcp.json`。

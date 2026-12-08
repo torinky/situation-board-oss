@@ -63,6 +63,9 @@ jobs:
       - name: Check docs
         run: python scripts/docs_check.py
 
+      - name: Check release notes
+        run: python scripts/check_release_notes.py
+
       - name: Check retrospective
         run: python scripts/check_retrospective.py --latest
 

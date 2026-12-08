@@ -4,6 +4,8 @@ site/
 logs/
 backups/
 releases/
+# 配布物は無視するが、公開するリリースノートは追跡する。
+!docs/releases/
 update/
 current.txt
 launcher.cmd
