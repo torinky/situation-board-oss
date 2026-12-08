@@ -145,6 +145,61 @@ class LoggingTest(unittest.TestCase):
             self.assertFalse(manifest["privacy"]["content_included"])
             self.assertTrue(manifest["files"])
 
+    def test_bundle_summary_drops_folder_paths_but_keeps_counts(self):
+        raw_path = "C:\\fixture\\mail-roots\\alpha"
+        folder_name = "受信箱の実名"
+        view = {
+            "schema_version": 3,
+            "counts": {"threads": 1},
+            "sources": [
+                {
+                    "name": "mail",
+                    "status": "go",
+                    "audit": {
+                        "window_days": 7,
+                        "folders": [
+                            {
+                                "role": "inbox",
+                                "name": folder_name,
+                                "path": raw_path,
+                                "path_hash": "hash-1234",
+                                "total": 9,
+                                "kept": 7,
+                                "window_out": 2,
+                                "cap_hit": False,
+                            }
+                        ],
+                    },
+                }
+            ],
+            "meta": {"source": "dummy"},
+        }
+        write_view(self.config, view)
+        info = bundle_logs(self.config)
+        with zipfile.ZipFile(info["path"]) as zf:
+            summary_text = zf.read("view-summary.json").decode("utf-8")
+            summary = json.loads(summary_text)
+            folder = summary["sources"][0]["audit"]["folders"][0]
+            self.assertNotIn("path", folder)
+            self.assertNotIn("folder_path", folder)
+            self.assertNotIn("folder_name", folder)
+            self.assertNotIn("name", folder)
+            self.assertEqual(folder["path_hash"], "hash-1234")
+            self.assertEqual(folder["role"], "inbox")
+            self.assertEqual(folder["kept"], 7)
+            self.assertEqual(folder["total"], 9)
+            self.assertNotIn(folder_name, summary_text)
+            self.assertNotIn(json.dumps(raw_path)[1:-1], summary_text)
+            # バンドル全体でも、実パスとフォルダ名が残らない。
+            for name in zf.namelist():
+                if name == "manifest.json":
+                    continue
+                data = zf.read(name).decode("utf-8", errors="replace")
+                self.assertNotIn(folder_name, data, name)
+                self.assertNotIn(json.dumps(raw_path)[1:-1], data, name)
+            manifest = json.loads(zf.read("manifest.json"))
+            self.assertFalse(manifest["privacy"]["content_included"])
+
     def test_first_run_info_and_list(self):
         info = bundle_logs(self.config, first_run=True)
         result = complete_first_run(self.config, info, {"summary": {"go": 0}})

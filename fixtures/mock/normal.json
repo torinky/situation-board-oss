@@ -1,5 +1,8 @@
 {
   "schema_version": 3,
+  "missing_keys": [
+    "ai.context_window"
+  ],
   "generated_at": "2026-11-11T09:12:00+09:00",
   "as_of": "2026-11-11T09:10:00+09:00",
   "period": {
@@ -11,7 +14,66 @@
       "name": "mail",
       "status": "go",
       "as_of": "2026-11-11T09:10:00+09:00",
-      "error_code": null
+      "error_code": null,
+      "audit": {
+        "window_days": 7,
+        "max_items_per_folder": 500,
+        "folders": [
+          {
+            "role": "inbox",
+            "name": "受信トレイ",
+            "path": "\\受信トレイ",
+            "total": 123,
+            "restricted": 80,
+            "window_out": 43,
+            "scanned": 80,
+            "kept": 75,
+            "cap_hit": false,
+            "non_mail": 2,
+            "sensitivity": 1,
+            "item_error": 0,
+            "missing_entry_id": 0,
+            "missing_conversation_id": 5,
+            "missing_body": 0,
+            "duplicates": 0,
+            "sort_skipped": false
+          },
+          {
+            "role": "sent",
+            "name": "送信済み",
+            "path": "\\送信済み",
+            "total": 90,
+            "restricted": 50,
+            "window_out": 40,
+            "scanned": 50,
+            "kept": 48,
+            "cap_hit": false,
+            "non_mail": 0,
+            "sensitivity": 0,
+            "item_error": 0,
+            "missing_entry_id": 0,
+            "missing_conversation_id": 2,
+            "missing_body": 0,
+            "duplicates": 0,
+            "sort_skipped": false
+          }
+        ],
+        "totals": {
+          "total": 213,
+          "restricted": 130,
+          "window_out": 83,
+          "scanned": 130,
+          "kept": 123,
+          "cap_hit": false,
+          "non_mail": 2,
+          "sensitivity": 1,
+          "item_error": 0,
+          "missing_entry_id": 0,
+          "missing_conversation_id": 7,
+          "missing_body": 0,
+          "duplicates": 0
+        }
+      }
     },
     {
       "name": "ai",
@@ -51,11 +113,11 @@
         "confidence": "high"
       },
       {
-        "kind": "waiting",
-        "text": "部下Bの試験環境が2日遅れ、11月14日までに方針の判断が要る。",
-        "thread_id": "mail:thread:004",
-        "evidence": "11月14日までに方針をいただけると助かります。",
-        "confidence": "mid"
+        "kind": "result",
+        "text": "A案件の試験項目は、2件追加する方向で揃った。",
+        "thread_id": "mail:thread:001",
+        "evidence": "試験項目を2件追加したく、今週金曜までに可否をご回答ください。",
+        "confidence": "high"
       },
       {
         "kind": "risk",
@@ -83,6 +145,56 @@
       "A案件の納期への影響は、メールからは分からない。",
       "会議と口頭で決まったことは、このデータに含まれない。"
     ],
+    "notice": null
+  },
+  "weekly": {
+    "status": "ok",
+    "headline": "今週は、A案件の合意とB案件の整理が進んだ。",
+    "bullets": [
+      {
+        "kind": "result",
+        "text": "A案件の試験項目は、2件追加する方向で揃った。",
+        "thread_id": "mail:thread:001",
+        "evidence": "試験項目を2件追加したく、今週金曜までに可否をご回答ください。",
+        "confidence": "high"
+      },
+      {
+        "kind": "decision",
+        "text": "検収日程は、1週間前倒しで進める。",
+        "thread_id": "mail:thread:001",
+        "evidence": "検収の日程も1週間前倒しできないかご検討をお願いします。",
+        "confidence": "mid"
+      },
+      {
+        "kind": "risk",
+        "text": "B案件の追加費用は、上長Cの回答待ちで止まっている。",
+        "thread_id": "mail:thread:015",
+        "evidence": "今日中に可否を教えていただけると助かります。",
+        "confidence": "mid"
+      },
+      {
+        "kind": "waiting",
+        "text": "顧客Aへ送った検収日程の案に、5日間回答がない。",
+        "thread_id": "mail:thread:009",
+        "evidence": "日程案への回答を、お待ちしております。",
+        "confidence": "mid"
+      },
+      {
+        "kind": "change",
+        "text": "B案件の温度条件の変更案が届いた。",
+        "thread_id": "mail:thread:002",
+        "evidence": "温度条件の変更は明日の午前までに一度ご確認ください。",
+        "confidence": "high"
+      },
+      {
+        "kind": "done",
+        "text": "A案件のテスト結果は、部下Eが取りまとめた。",
+        "thread_id": "mail:thread:005",
+        "evidence": "結果の確認をお願いします。",
+        "confidence": "mid"
+      }
+    ],
+    "unknowns": [],
     "notice": null
   },
   "counts": {
@@ -127,6 +239,8 @@
       "addressed": "to",
       "subject": "A案件 試験項目の追加と検収日程について",
       "last_from": "顧客A",
+      "folder_path": "\\受信トレイ",
+      "folder_name": "受信トレイ",
       "sender_email": "customer-a.example.invalid",
       "message_count": 8,
       "unread": true,
@@ -152,6 +266,8 @@
       "addressed": "to",
       "subject": "B案件 仕様変更の確認（温度条件）",
       "last_from": "顧客B",
+      "folder_path": "\\受信トレイ",
+      "folder_name": "受信トレイ",
       "message_count": 3,
       "unread": true,
       "changed": true,
@@ -176,6 +292,8 @@
       "addressed": "cc",
       "subject": "C案件 検収条件の確認依頼",
       "last_from": "顧客C",
+      "folder_path": "\\共有/案件C/設計と検討の資料",
+      "folder_name": "設計と検討の資料",
       "message_count": 5,
       "unread": true,
       "changed": false,
@@ -198,6 +316,8 @@
       "addressed": "to",
       "subject": "B案件 試験環境の遅れと方針の相談",
       "last_from": "部下B",
+      "folder_path": "\\受信トレイ",
+      "folder_name": "受信トレイ",
       "sender_email": "member-b.example.invalid",
       "message_count": 6,
       "unread": true,
@@ -223,6 +343,8 @@
       "addressed": "to",
       "subject": "A案件 テスト結果の報告と確認",
       "last_from": "部下E",
+      "folder_path": "\\受信トレイ",
+      "folder_name": "受信トレイ",
       "message_count": 2,
       "unread": false,
       "changed": false,
@@ -250,6 +372,8 @@
       "addressed": "to",
       "subject": "C案件 見積の前提条件の承認",
       "last_from": "部下F",
+      "folder_path": "\\受信トレイ",
+      "folder_name": "受信トレイ",
       "message_count": 1,
       "unread": true,
       "changed": true,
@@ -272,6 +396,8 @@
       "addressed": "to",
       "subject": "上長C 四半期資料の数字の確認",
       "last_from": "上長C",
+      "folder_path": "\\受信トレイ",
+      "folder_name": "受信トレイ",
       "message_count": 4,
       "unread": true,
       "changed": true,
@@ -294,6 +420,8 @@
       "addressed": "cc",
       "subject": "他部門D 設備点検の停止時間の調整",
       "last_from": "他部門D",
+      "folder_path": "\\共有/設備",
+      "folder_name": "設備",
       "message_count": 3,
       "unread": true,
       "changed": true,
@@ -318,6 +446,8 @@
       "addressed": "to",
       "subject": "A案件 検収日程の回答の待ち",
       "last_from": "自分",
+      "folder_path": "\\送信済み",
+      "folder_name": "送信済み",
       "message_count": 6,
       "unread": false,
       "changed": true,
@@ -330,7 +460,17 @@
       "confidence": "high",
       "reason": "自分が日程案を送り、顧客の返信が5日ない。",
       "evidence": "日程案への回答を、お待ちしております。",
-      "excerpt": "検収日程の案を先週お送りしました。ご都合を教えていただけますか。日程案への回答を、お待ちしております。"
+      "excerpt": "検収日程の案を先週お送りしました。ご都合を教えていただけますか。日程案への回答を、お待ちしております。",
+      "last_to": [
+        "顧客A"
+      ],
+      "last_to_emails": [
+        "customer-a@example.invalid"
+      ],
+      "last_cc": [],
+      "latest_received_excerpt": "日程案は確認しました。来週の火曜で調整します。",
+      "latest_received_at": "2026-11-07T10:15:00+09:00",
+      "latest_received_from": "顧客A"
     },
     {
       "id": "mail:thread:010",
@@ -339,6 +479,8 @@
       "addressed": "to",
       "subject": "B案件 見積の根拠資料",
       "last_from": "自分",
+      "folder_path": "\\送信済み",
+      "folder_name": "送信済み",
       "message_count": 2,
       "unread": false,
       "changed": false,
@@ -349,7 +491,23 @@
       "confidence": null,
       "reason": "最後の送信者が自分で、相手の返信がない。",
       "evidence": "根拠資料を送ってもらえますか。",
-      "excerpt": "部下Bさん、B案件の見積の根拠資料を送ってもらえますか。工数の内訳が分かれば十分です。"
+      "excerpt": "部下Bさん、B案件の見積の根拠資料を送ってもらえますか。工数の内訳が分かれば十分です。",
+      "last_to": [
+        "部下B",
+        "上司C",
+        "他部門D"
+      ],
+      "last_to_emails": [
+        "team-b@example.invalid",
+        "manager-c@example.invalid",
+        "dept-d@example.invalid"
+      ],
+      "last_cc": [
+        "他部門E"
+      ],
+      "latest_received_excerpt": "見積の根拠資料は、先週の打ち合わせで決めた作業項目ごとに分けて作っています。まず、設計の確認にかかる時間、次に、現地での動作確認にかかる時間、最後に、報告書の作成にかかる時間の3つです。現地の日程がまだ確定していないため、動作確認の時間は仮の数字です。日程が決まり次第、その部分だけ差し替えて送ります。工数の考え方について、追加のご指示があれば、明日の午前中までに教えてください。あわせて、単価の根拠も資料に添えます。確認後の修正が発生した場合は、別途見積もりを出します。作業範囲が変わらない場合は、今の条件で進められます。現地の調整が必要になった場合は、日程と人数を分けて記載します。",
+      "latest_received_at": "2026-11-08T17:40:00+09:00",
+      "latest_received_from": "部下B"
     },
     {
       "id": "mail:thread:011",
@@ -358,6 +516,8 @@
       "addressed": "cc",
       "subject": "C案件 納品物の受領確認",
       "last_from": "自分",
+      "folder_path": "\\送信済み",
+      "folder_name": "送信済み",
       "message_count": 3,
       "unread": false,
       "changed": false,
@@ -368,7 +528,21 @@
       "confidence": null,
       "reason": "最後の送信者が自分で、相手の受領の返信がない。",
       "evidence": "受領の確認を一言いただけると助かります。",
-      "excerpt": "納品物を先週お送りしました。受領の確認を一言いただけると助かります。"
+      "excerpt": "納品物を先週お送りしました。受領の確認を一言いただけると助かります。",
+      "last_to": [
+        "顧客C"
+      ],
+      "last_to_emails": [
+        "customer-c@example.invalid"
+      ],
+      "last_cc": [
+        "顧客A",
+        "顧客B",
+        "顧客H"
+      ],
+      "latest_received_excerpt": "受領しました。中身は明日確認します。",
+      "latest_received_at": "2026-11-08T09:05:00+09:00",
+      "latest_received_from": "顧客C"
     },
     {
       "id": "mail:thread:012",
@@ -377,6 +551,8 @@
       "addressed": "to",
       "subject": "A案件 仕様書の版数について",
       "last_from": "自分",
+      "folder_path": "\\送信済み",
+      "folder_name": "送信済み",
       "message_count": 3,
       "unread": false,
       "changed": true,
@@ -398,6 +574,8 @@
       "addressed": "to",
       "subject": "C案件 レビュー指摘の対応状況",
       "last_from": "自分",
+      "folder_path": "\\送信済み",
+      "folder_name": "送信済み",
       "message_count": 4,
       "unread": false,
       "changed": true,
@@ -417,6 +595,8 @@
       "addressed": "to",
       "subject": "A案件 結合試験の日程の確認",
       "last_from": "自分",
+      "folder_path": "\\送信済み",
+      "folder_name": "送信済み",
       "message_count": 2,
       "unread": false,
       "changed": false,
@@ -436,6 +616,8 @@
       "addressed": "to",
       "subject": "上長C 稟議の回答待ち（B案件の追加費用）",
       "last_from": "自分",
+      "folder_path": "\\送信済み",
+      "folder_name": "送信済み",
       "message_count": 2,
       "unread": false,
       "changed": true,
@@ -457,6 +639,8 @@
       "addressed": "cc",
       "subject": "備品の棚卸しの結果",
       "last_from": "他部門E",
+      "folder_path": "\\受信トレイ",
+      "folder_name": "受信トレイ",
       "message_count": 2,
       "unread": false,
       "changed": false,
@@ -479,6 +663,8 @@
       "addressed": "cc",
       "subject": "B案件 仕様書の改版のお知らせ",
       "last_from": "顧客B",
+      "folder_path": "\\受信トレイ",
+      "folder_name": "受信トレイ",
       "message_count": 1,
       "unread": true,
       "changed": true,
@@ -498,6 +684,8 @@
       "addressed": "cc",
       "subject": "C案件 打ち合わせの議事録",
       "last_from": "顧客C",
+      "folder_path": "\\受信トレイ",
+      "folder_name": "受信トレイ",
       "message_count": 4,
       "unread": false,
       "changed": false,
@@ -517,6 +705,8 @@
       "addressed": "cc",
       "subject": "A案件 月次の進捗（送付のみ）",
       "last_from": "顧客A",
+      "folder_path": "\\受信トレイ",
+      "folder_name": "受信トレイ",
       "message_count": 1,
       "unread": true,
       "changed": true,
@@ -536,6 +726,8 @@
       "addressed": "cc",
       "subject": "顧客H 製品の問い合わせの写し",
       "last_from": "顧客H",
+      "folder_path": "\\アーカイブ/問い合わせ",
+      "folder_name": "問い合わせ",
       "message_count": 2,
       "unread": false,
       "changed": false,
@@ -555,6 +747,8 @@
       "addressed": "cc",
       "subject": "B案件 週次の作業メモ",
       "last_from": "部下B",
+      "folder_path": "\\受信トレイ",
+      "folder_name": "受信トレイ",
       "message_count": 1,
       "unread": true,
       "changed": true,
@@ -574,6 +768,8 @@
       "addressed": "cc",
       "subject": "C案件 定例の出欠連絡",
       "last_from": "部下F",
+      "folder_path": "\\受信トレイ",
+      "folder_name": "受信トレイ",
       "message_count": 1,
       "unread": false,
       "changed": false,
@@ -593,6 +789,8 @@
       "addressed": "cc",
       "subject": "上長C 年度計画の全体版",
       "last_from": "上長C",
+      "folder_path": "\\受信トレイ",
+      "folder_name": "受信トレイ",
       "message_count": 1,
       "unread": true,
       "changed": true,
@@ -612,6 +810,8 @@
       "addressed": "cc",
       "subject": "他部門D 来月の機器点検の予定",
       "last_from": "他部門D",
+      "folder_path": "\\受信トレイ",
+      "folder_name": "受信トレイ",
       "message_count": 1,
       "unread": true,
       "changed": true,
@@ -631,6 +831,8 @@
       "addressed": "cc",
       "subject": "社内の勉強会の案内",
       "last_from": "他部門F",
+      "folder_path": "\\共有/社内",
+      "folder_name": "社内",
       "message_count": 1,
       "unread": false,
       "changed": false,
@@ -650,6 +852,8 @@
       "addressed": "to",
       "subject": "経費精算の締め日の連絡",
       "last_from": "上長C",
+      "folder_path": "\\受信トレイ",
+      "folder_name": "受信トレイ",
       "message_count": 1,
       "unread": true,
       "changed": true,
@@ -669,6 +873,8 @@
       "addressed": "cc",
       "subject": "社内の制度変更のお知らせ",
       "last_from": "他部門D",
+      "folder_path": "\\受信トレイ",
+      "folder_name": "受信トレイ",
       "message_count": 1,
       "unread": false,
       "changed": false,
@@ -688,6 +894,8 @@
       "addressed": "cc",
       "subject": "A案件 打ち合わせの議事録の写し",
       "last_from": "上長C",
+      "folder_path": "\\受信トレイ",
+      "folder_name": "受信トレイ",
       "message_count": 3,
       "unread": false,
       "changed": false,
@@ -707,6 +915,8 @@
       "addressed": "to",
       "subject": "自動配信 週次の利用状況",
       "last_from": "自動配信",
+      "folder_path": "\\受信トレイ/通知",
+      "folder_name": "通知",
       "message_count": 1,
       "unread": true,
       "changed": true,
@@ -864,6 +1074,11 @@
           "start_at": "2026-11-11T00:00:00+09:00",
           "end_at": "2026-11-12T00:00:00+09:00",
           "subject": "D案件 終日立会い",
+          "local_action": {
+            "kind": "open_event",
+            "entry_id": "mock-event-001",
+            "store_id": "mock-store"
+          },
           "all_day": true,
           "private": false,
           "tentative": false,
@@ -875,6 +1090,11 @@
           "start_at": "2026-11-11T09:30:00+09:00",
           "end_at": "2026-11-11T11:00:00+09:00",
           "subject": "A案件 定例 REDMINE-10001",
+          "local_action": {
+            "kind": "open_event",
+            "entry_id": "mock-event-002",
+            "store_id": "mock-store"
+          },
           "all_day": false,
           "private": false,
           "tentative": false,
@@ -892,6 +1112,11 @@
           "start_at": "2026-11-11T10:00:00+09:00",
           "end_at": "2026-11-11T10:45:00+09:00",
           "subject": "C案件 例外レビュー REDMINE-10031",
+          "local_action": {
+            "kind": "open_event",
+            "entry_id": "mock-event-003",
+            "store_id": "mock-store"
+          },
           "all_day": false,
           "private": false,
           "tentative": true,
@@ -906,6 +1131,11 @@
           "start_at": "2026-11-11T11:15:00+09:00",
           "end_at": "2026-11-11T12:30:00+09:00",
           "subject": "B案件 検収打合せ REDMINE-10014",
+          "local_action": {
+            "kind": "open_event",
+            "entry_id": "mock-event-004",
+            "store_id": "mock-store"
+          },
           "all_day": false,
           "private": false,
           "tentative": true,
@@ -934,6 +1164,11 @@
           "start_at": "2026-11-11T15:15:00+09:00",
           "end_at": "2026-11-11T16:30:00+09:00",
           "subject": "C案件 週次 REDMINE-10023",
+          "local_action": {
+            "kind": "open_event",
+            "entry_id": "mock-event-005",
+            "store_id": "mock-store"
+          },
           "all_day": false,
           "private": false,
           "tentative": false,
@@ -995,6 +1230,11 @@
             "start_at": "2026-11-12T09:30:00+09:00",
             "end_at": "2026-11-12T11:30:00+09:00",
             "subject": "F案件 進捗確認",
+            "local_action": {
+              "kind": "open_event",
+              "entry_id": "mock-event-006",
+              "store_id": "mock-store"
+            },
             "all_day": false,
             "private": false,
             "tentative": false,
@@ -1007,6 +1247,11 @@
             "start_at": "2026-11-12T13:00:00+09:00",
             "end_at": "2026-11-12T15:00:00+09:00",
             "subject": "G案件 検収打合せ",
+            "local_action": {
+              "kind": "open_event",
+              "entry_id": "mock-event-007",
+              "store_id": "mock-store"
+            },
             "all_day": false,
             "private": false,
             "tentative": false,
@@ -1046,6 +1291,11 @@
             "start_at": "2026-11-13T09:00:00+09:00",
             "end_at": "2026-11-13T10:30:00+09:00",
             "subject": "A案件 定例",
+            "local_action": {
+              "kind": "open_event",
+              "entry_id": "mock-event-008",
+              "store_id": "mock-store"
+            },
             "all_day": false,
             "private": false,
             "tentative": false,
@@ -1058,6 +1308,11 @@
             "start_at": "2026-11-13T10:30:00+09:00",
             "end_at": "2026-11-13T12:30:00+09:00",
             "subject": "B案件 仕様確認",
+            "local_action": {
+              "kind": "open_event",
+              "entry_id": "mock-event-009",
+              "store_id": "mock-store"
+            },
             "all_day": false,
             "private": false,
             "tentative": false,
@@ -1070,6 +1325,11 @@
             "start_at": "2026-11-13T13:00:00+09:00",
             "end_at": "2026-11-13T15:30:00+09:00",
             "subject": "C案件 検収",
+            "local_action": {
+              "kind": "open_event",
+              "entry_id": "mock-event-010",
+              "store_id": "mock-store"
+            },
             "all_day": false,
             "private": false,
             "tentative": false,
@@ -1082,6 +1342,11 @@
             "start_at": "2026-11-13T15:45:00+09:00",
             "end_at": "2026-11-13T18:00:00+09:00",
             "subject": "D案件 課題整理",
+            "local_action": {
+              "kind": "open_event",
+              "entry_id": "mock-event-011",
+              "store_id": "mock-store"
+            },
             "all_day": false,
             "private": false,
             "tentative": false,
@@ -1116,6 +1381,11 @@
             "start_at": "2026-11-14T10:00:00+09:00",
             "end_at": "2026-11-14T15:00:00+09:00",
             "subject": "E案件 立会い",
+            "local_action": {
+              "kind": "open_event",
+              "entry_id": "mock-event-012",
+              "store_id": "mock-store"
+            },
             "all_day": false,
             "private": false,
             "tentative": false,
@@ -1166,6 +1436,11 @@
             "start_at": "2026-11-16T09:30:00+09:00",
             "end_at": "2026-11-16T11:30:00+09:00",
             "subject": "A案件 週次",
+            "local_action": {
+              "kind": "open_event",
+              "entry_id": "mock-event-013",
+              "store_id": "mock-store"
+            },
             "all_day": false,
             "private": false,
             "tentative": false,
@@ -1178,6 +1453,11 @@
             "start_at": "2026-11-16T13:00:00+09:00",
             "end_at": "2026-11-16T15:00:00+09:00",
             "subject": "B案件 検討",
+            "local_action": {
+              "kind": "open_event",
+              "entry_id": "mock-event-014",
+              "store_id": "mock-store"
+            },
             "all_day": false,
             "private": false,
             "tentative": false,
@@ -1190,6 +1470,11 @@
             "start_at": "2026-11-16T15:30:00+09:00",
             "end_at": "2026-11-16T17:30:00+09:00",
             "subject": "C案件 確認",
+            "local_action": {
+              "kind": "open_event",
+              "entry_id": "mock-event-015",
+              "store_id": "mock-store"
+            },
             "all_day": false,
             "private": false,
             "tentative": false,
@@ -1229,6 +1514,11 @@
             "start_at": "2026-11-17T10:00:00+09:00",
             "end_at": "2026-11-17T12:00:00+09:00",
             "subject": "C案件 打合せ",
+            "local_action": {
+              "kind": "open_event",
+              "entry_id": "mock-event-016",
+              "store_id": "mock-store"
+            },
             "all_day": false,
             "private": false,
             "tentative": false,
@@ -1241,6 +1531,11 @@
             "start_at": "2026-11-17T14:00:00+09:00",
             "end_at": "2026-11-17T16:00:00+09:00",
             "subject": "D案件 確認",
+            "local_action": {
+              "kind": "open_event",
+              "entry_id": "mock-event-017",
+              "store_id": "mock-store"
+            },
             "all_day": false,
             "private": false,
             "tentative": false,
@@ -1280,6 +1575,11 @@
             "start_at": "2026-11-18T10:00:00+09:00",
             "end_at": "2026-11-18T12:00:00+09:00",
             "subject": "F案件 定例",
+            "local_action": {
+              "kind": "open_event",
+              "entry_id": "mock-event-018",
+              "store_id": "mock-store"
+            },
             "all_day": false,
             "private": false,
             "tentative": false,

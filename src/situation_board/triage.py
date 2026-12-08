@@ -20,7 +20,7 @@ from .categories import category_defs, category_role
 from .models import parse_dt, to_iso, now_local
 
 STORE_NAME = "triage.json"
-STORE_VERSION = 1
+STORE_VERSION = 2
 STATUSES = {"active", "done", "spam"}
 EFFORT_MIN_MINUTES = 5
 EFFORT_MAX_MINUTES = 480
@@ -43,6 +43,17 @@ def empty() -> dict[str, Any]:
         "manual": {},
         "senders": {},
         "effort": {},
+        "thread_override": {"messages": {}, "aliases": {}},
+    }
+
+
+def _clean_map(value: Any) -> dict[str, str]:
+    if not isinstance(value, dict):
+        return {}
+    return {
+        str(key): str(item)
+        for key, item in value.items()
+        if str(key) and isinstance(item, str) and item
     }
 
 
@@ -59,6 +70,12 @@ def load(config: dict[str, Any]) -> dict[str, Any]:
     for key in ("cases", "threads", "manual", "senders", "effort"):
         value = data.get(key)
         out[key] = value if isinstance(value, dict) else {}
+    override = data.get("thread_override")
+    if isinstance(override, dict):
+        out["thread_override"] = {
+            "messages": _clean_map(override.get("messages")),
+            "aliases": _clean_map(override.get("aliases")),
+        }
     out["updated_at"] = data.get("updated_at")
     return out
 
@@ -257,8 +274,37 @@ def status_of(state: dict[str, Any], case_id: str) -> str:
     return value if value in STATUSES else "active"
 
 
+def thread_override(state: dict[str, Any]) -> dict[str, dict[str, str]]:
+    value = state.get("thread_override") if isinstance(state, dict) else None
+    if not isinstance(value, dict):
+        return {"messages": {}, "aliases": {}}
+    return {
+        "messages": _clean_map(value.get("messages")),
+        "aliases": _clean_map(value.get("aliases")),
+    }
+
+
+def message_thread_map(state: dict[str, Any]) -> dict[str, str]:
+    return dict(thread_override(state)["messages"])
+
+
+def thread_aliases(state: dict[str, Any]) -> dict[str, str]:
+    return dict(thread_override(state)["aliases"])
+
+
+def resolve_thread_id(state: dict[str, Any], thread_id: str) -> str:
+    """別名をたどり、現在のスレッド ID を返す。"""
+    current = str(thread_id or "")
+    aliases = thread_override(state)["aliases"]
+    seen: set[str] = set()
+    while current in aliases and current not in seen:
+        seen.add(current)
+        current = aliases[current]
+    return current
+
+
 def thread_status_of(state: dict[str, Any], thread_id: str) -> str:
-    item = (state.get("threads") or {}).get(str(thread_id))
+    item = (state.get("threads") or {}).get(resolve_thread_id(state, thread_id))
     value = item.get("status") if isinstance(item, dict) else ""
     return value if value in STATUSES else "active"
 
@@ -272,6 +318,7 @@ def set_thread_status(
         raise ValueError("thread_id")
     status = status if status in STATUSES else "active"
     state = load(config)
+    thread_id = resolve_thread_id(state, thread_id)
     threads = state.setdefault("threads", {})
     if status == "active":
         threads.pop(thread_id, None)
@@ -287,7 +334,7 @@ def set_thread_status(
 
 def effort_override(state: dict[str, Any], thread_id: str) -> dict[str, Any] | None:
     """そのスレッドに付けた人の工数。無ければ None。"""
-    item = (state.get("effort") or {}).get(str(thread_id))
+    item = (state.get("effort") or {}).get(resolve_thread_id(state, thread_id))
     return item if isinstance(item, dict) else None
 
 
@@ -310,6 +357,7 @@ def set_thread_effort(
     if not thread_id:
         raise ValueError("thread_id")
     state = load(config)
+    thread_id = resolve_thread_id(state, thread_id)
     effort = state.setdefault("effort", {})
     if reset:
         effort.pop(thread_id, None)
@@ -349,6 +397,91 @@ def set_thread_effort(
     effort[thread_id] = item
     save(config, state)
     return state
+
+
+def set_message_threads(
+    config: dict[str, Any], assignments: dict[str, str]
+) -> dict[str, Any]:
+    """分割で選んだメールを、指定したスレッドへ移す。"""
+    state = load(config)
+    overrides = state.setdefault("thread_override", {"messages": {}, "aliases": {}})
+    messages = overrides.setdefault("messages", {})
+    for message_id, thread_id in assignments.items():
+        message_id = str(message_id or "")
+        thread_id = str(thread_id or "")
+        if message_id and thread_id:
+            messages[message_id] = thread_id
+    save(config, state)
+    return state
+
+
+def clear_message_threads(
+    config: dict[str, Any], message_ids: list[str]
+) -> dict[str, Any]:
+    state = load(config)
+    messages = state.setdefault("thread_override", {}).setdefault("messages", {})
+    for message_id in message_ids:
+        messages.pop(str(message_id or ""), None)
+    save(config, state)
+    return state
+
+
+def _newer(left: Any, right: Any) -> bool:
+    return str((left or {}).get("updated_at") or "") >= str((right or {}).get("updated_at") or "")
+
+
+def merge_thread_records(
+    config: dict[str, Any],
+    source_ids: list[str],
+    target_id: str,
+    message_ids: list[str],
+) -> tuple[dict[str, Any], bool]:
+    """二つのスレッドの判断・工数・メール割当を統合し、別名を残す。
+
+    戻り値の真偽値は、判断が食い違って未判定に戻したかどうか。
+    """
+    target_id = str(target_id or "")
+    if not target_id:
+        raise ValueError("target_id")
+    state = load(config)
+    override = state.setdefault("thread_override", {"messages": {}, "aliases": {}})
+    aliases = override.setdefault("aliases", {})
+    messages = override.setdefault("messages", {})
+    threads = state.setdefault("threads", {})
+    effort = state.setdefault("effort", {})
+    conflict = False
+    for raw in source_ids:
+        source = str(raw or "")
+        if not source or source == target_id:
+            continue
+        aliases[source] = target_id
+        source_status = threads.get(source) if isinstance(threads.get(source), dict) else None
+        target_status = threads.get(target_id) if isinstance(threads.get(target_id), dict) else None
+        if source_status and target_status:
+            if source_status.get("status") != target_status.get("status"):
+                conflict = True
+                threads.pop(target_id, None)
+            elif _newer(source_status, target_status):
+                threads[target_id] = source_status
+        elif source_status:
+            threads[target_id] = source_status
+        threads.pop(source, None)
+
+        source_effort = effort.get(source) if isinstance(effort.get(source), dict) else None
+        target_effort = effort.get(target_id) if isinstance(effort.get(target_id), dict) else None
+        if source_effort and target_effort:
+            if _newer(source_effort, target_effort):
+                effort[target_id] = source_effort
+        elif source_effort:
+            effort[target_id] = source_effort
+        effort.pop(source, None)
+
+    for message_id in message_ids:
+        message_id = str(message_id or "")
+        if message_id:
+            messages[message_id] = target_id
+    save(config, state)
+    return state, conflict
 
 
 def apply_effort(
@@ -991,7 +1124,7 @@ def group_threads(
 def range_summaries(
     threads: list[dict[str, Any]], view: dict[str, Any], days_options: list[int]
 ) -> dict[str, Any]:
-    """各表示期間の決定的な要約。AI を使わない範囲の材料にする。"""
+    """各表示期間の AI を使わずに作った要約。AI を使わない範囲の材料にする。"""
     from .digest import build_brief, build_weekly
     from .models import Thread
 
@@ -1039,7 +1172,9 @@ def _content_summary(
     """件数ではなく、次の1手と報告の材料で要約を作る。"""
     out = dict(base)
     out["status"] = "fallback"
-    out["notice"] = "AI は未接続。案件と期限から作った。"
+    # 期間ごとの要約は、AI の有無にかかわらずルールで作る。
+    # 様式はヘッダの「AI を使わない要約」で示し、アラートは出さない。
+    out["notice"] = None
     top = actions[0] if actions else None
     if top:
         out["headline"] = f"{top.get('title')}: {top.get('reason')}"[:40]
@@ -1122,7 +1257,7 @@ def picked_as_dicts(threads: list[Any]) -> list[dict[str, Any]]:
 
 
 def _as_thread(item: dict[str, Any]) -> Any:
-    """digest の決定的な要約に渡す最小の Thread。メッセージ本文は使わない。"""
+    """digest の AI を使わずに作った要約に渡す最小の Thread。メッセージ本文は使わない。"""
     from .models import Thread
 
     return Thread(

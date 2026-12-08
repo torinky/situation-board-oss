@@ -33,7 +33,12 @@
         "sent"
       ],
       "max_items_per_folder": 500,
+      "inbox_max_items": 500,
+      "sent_max_items": 500,
+      "max_scanned_per_folder": 0,
       "overlap_days": 7,
+      "sent_overlap_days": 0,
+      "thread_merge_max_gap_days": 14,
       "cache_days": 30,
       "body_excerpt_chars": 2000,
       "timeout_seconds": 120,
@@ -99,7 +104,7 @@
     "persona": "pm",
     "prompt_overrides": {},
     "prompt_aux": {},
-    "classify_prompt_version": "classify-v6",
+    "classify_prompt_version": "classify-v7",
     "split_prompt_version": "split-v1",
     "split_action_prompt_version": "split-action-v1",
     "split_chain_prompt_version": "split-chain-v1",
@@ -214,22 +219,18 @@
     "me_names": [
       "自分"
     ],
-    "team_names": [
-      "部下B",
-      "上長C"
-    ],
+    "team_names": [],
     "team_emails": [],
-    "customer_names": [
-      "顧客A"
-    ],
-    "customer_domains": [],
+    "customer_names": [],
+    "customer_values": [],
+    "customer_match_mode": "domain",
     "partner_names": [],
-    "partner_domains": [],
-    "internal_names": [
-      "他部門D"
-    ],
-    "internal_domains": [],
-    "internal_domain": ""
+    "partner_values": [],
+    "partner_match_mode": "domain",
+    "internal_names": [],
+    "internal_values": [],
+    "internal_match_mode": "domain",
+    "address_aliases": {}
   },
   "environment": {
     "edgeai_home": "%LOCALAPPDATA%\\EdgeAI",

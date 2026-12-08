@@ -4,14 +4,15 @@
 #
 # ビルドはエアギャップ内では行わない。
 # エアギャップ外の Windows マシンで実行し、zip だけを持ち込む。
-# 既定は standalone（Python を同梱する）を作る。
+# 既定は client-setup と standalone（Python 同梱）の両方を作る。
+# 片方だけ作るときは -Profile client-setup か -Profile standalone を渡す。
 # client-setup が手元にあるときは -ClientSetupZip か -SourceDir で渡す。
 # 無いときはビルド機の Python から必要な部品を集めて runtime を作る。
 #
 # 使い方:
 #   powershell -ExecutionPolicy Bypass -File .\scripts\build.ps1
+#   powershell -ExecutionPolicy Bypass -File .\scripts\build.ps1 -Profile standalone
 #   powershell -ExecutionPolicy Bypass -File .\scripts\build.ps1 -ClientSetupZip C:\path\to\client-setup.zip
-#   powershell -ExecutionPolicy Bypass -File .\scripts\build.ps1 -Profile all -Version 0.1.47
 #
 # 参考: 別プロジェクトの配布スクリプト（pack-distribute.ps1）の構成に合わせる。
 # NOTE: このファイルは UTF-8 BOM 付きで保存すること。
@@ -20,7 +21,7 @@
 param(
     [ValidateSet("all", "client-setup", "standalone")]
     [Alias("Profile")]
-    [string]$PackageProfile = "standalone",
+    [string]$PackageProfile = "all",
 
     [string]$Version = "",
 

@@ -2,7 +2,7 @@
 status: active
 type: architecture
 owner: torinky
-updated: 2026-11-30
+updated: 2026-12-04
 applies_to: v0.1.46
 supersedes: []
 superseded_by: null
@@ -21,7 +21,7 @@ superseded_by: null
 3. **AI と SYS を混ぜない。** 取得、保存、順位の決定、外部チケット番号の解析、状態の確定、描画、更新は SYS。AI は分類、分割候補、要約、差分の注釈、返信の下書きだけ。
 4. **COM をサーバに置かない。** Outlook COM は別プロセスに隔離し、タイムアウトで切る。
 5. **最後のスナップショットを出す。** 取得に失敗しても、前回の `view.json` を出す。
-6. **契約は表示データ。** 画面は `view.json`（schema_version 16）だけを読む。契約は [reference/view-schema.md](reference/view-schema.md)。
+6. **契約は表示データ。** 画面は `view.json`（schema_version 19）だけを読む。契約は [reference/view-schema.md](reference/view-schema.md)。
 7. **実行中のリリースを消さない。** 更新は新しいディレクトリに展開し、`current.txt` を切り替える。
 
 ## 2. 全体図
@@ -42,7 +42,7 @@ classify_thread（ルール → 任意で LLM）
         └─ build_splits
         │
         ▼
-build_view（schema_version 16）
+build_view（schema_version 19）
         │
         ├─ view.json（ローカル保存）
         └─ ローカルサーバ（127.0.0.1）
@@ -92,7 +92,8 @@ Outlook の COM は、プロファイルの再構築、アドインの競合、O
   - `POST /api/refresh` : 再取得と再ビルド
   - `POST /api/refresh/start` : 非同期の更新ジョブを開始
   - `GET /api/refresh/status` : 更新ジョブの段階と件数
-  - `POST /api/open-mail` : Outlook でメールを開く
+  - `POST /api/open-mail` : Outlook でメールを開く。応答は `ok` と、失敗時の理由コード・短文
+  - `POST /api/open-event` : Outlook で予定を開く。理由コードと短文はメールと同じで、予定表には書かない
   - `GET /api/logs` / `POST /api/logs/bundle` : ログの一覧と zip 作成
   - `GET /api/first-run` : 初回起動の情報
   - `GET /healthz` : 死活確認
@@ -115,7 +116,11 @@ Outlook の COM は、プロファイルの再構築、アドインの競合、O
 
 ルールで初期分類し、AI が有効なら LLM で補正する。AI が失敗した項目はルールの値を使う。
 
-- 最後の送信者が自分: `wait`（返信待ち）
+- 最後の送信者が自分: 送信内容で分ける。約束は `act`、依頼は `wait`、
+  共有と相づちは `read`、判定できなければ `wait`。
+  完了・感謝が受信側にあり、自分の相づちだけが続く場合は `read`。
+- スレッド全体に未回答の受信依頼か自分の約束が残る: `act`（`open_inbound_request`、
+  `open_outbound_promise`、`open_commitment`）。
 - 自分が TO で依頼語がある: `act`（要返信）
 - 自分が TO で依頼語がない: `read`（共有）
 - 自分が CC で対応語がある: `act`
@@ -124,11 +129,18 @@ Outlook の COM は、プロファイルの再構築、アドインの競合、O
 - 自動配信、メルマガ、no-reply: `read`
 - 完了・感謝の返信で、依頼・質問・期限が残っていない: `read`（タグ `完了`）
 
-完了の返信は、引用を除いた最新の本文だけで判定する。
+完了の返信は、最新の受信メッセージと最新の送信メッセージを別々に判定する。
 「ありがとうございました」の後に「ご確認ください」などが続く場合は完了にしない。
+相手の完了の後に自分の短い相づちだけが続く場合は、受信側を根拠に完了を維持する。
+自分の送信が新しい依頼や実質的な内容なら、受信側の完了では閉じない。
 仲介者など自分以外の名前宛ての依頼は止めず、自分宛てまたは宛先なしの依頼だけを止める。
 条件付きの連絡先案内と、引用の後ろにある返信も完了の本文として扱う。
 AI や分類キャッシュが `act` / `wait` を返しても、ルールで完了と判定したスレッドは `read` を維持する。
+ただし開いた受信依頼や自分の約束が残るなら、完了・感謝が来ても `act` を優先する。
+最後が自分の送信なら、約束は `act`、依頼は `wait`、共有は `read`、判定不能は `wait` にする。
+`read` も、送信の意図が依頼か判定不能なら `wait` に変えてよい。
+CC で対応語がない共有は、本文に質問があっても `read` のままにする。
+自動返信・不在通知は、開いた依頼や約束を閉じない。
 機械の `completion_rule` を AI に渡し、AI が引用した `completion_basis` を検査して合成する。
 AI だけの完了は「AI 推定の完了」として `read` にし、`completion_source` を `ai` にする。
 新着と更新は、前回の起動時の基準との比較で分ける。基準になければ新着、最終日時かメッセージ数が進めば更新とする。
@@ -162,7 +174,7 @@ Outlook のフラグ期限は `IsMarkedAsTask` と `TaskDueDate` から読み、
 分割候補は、別件、もう一点、また、次に、2点、3点、追加で、などの語と依頼語から作る。最大3スレッド、各4話題まで。
 
 AI が有効なら、同じ形の JSON を LLM から受け取る。
-AI が無効、失敗、スキーマ不正のときは `status=fallback`、`AI: unavailable（ルール要約）` と表示する。
+AI が無効、失敗、スキーマ不正のときは `status=fallback`、ヘッダに `AI を使わない要約`、`notice` に理由を表示する。
 確定は人が行う。自動で分割しない。
 仕様は [reference/ai.md](reference/ai.md)、プロンプト設計は [reference/ai/](reference/ai/) を参照する。
 
@@ -177,7 +189,7 @@ AI が無効、失敗、スキーマ不正のときは `status=fallback`、`AI: 
 
 ## 5. データ契約
 
-- 表示用データは `view.json` の schema_version 16。正本は [reference/view-schema.md](reference/view-schema.md)。
+- 表示用データは `view.json` の schema_version 19。正本は [reference/view-schema.md](reference/view-schema.md)。
 - 長期の DB モデルと保持期間は [reference/data-model.md](reference/data-model.md)。
 - 設定のキーは [reference/config.md](reference/config.md)。
 - ログファイルの形は [reference/log-schema.md](reference/log-schema.md)。
@@ -198,7 +210,7 @@ AI が無効、失敗、スキーマ不正のときは `status=fallback`、`AI: 
 
 **出力の検証。** 分類、分割候補、要約、注釈、下書きは JSON スキーマを検証する。
 入力にない ID、部分文字列でない根拠、範囲外の確信度は捨てる。
-失敗したタスクだけルールへ戻す。画面に `AI: unavailable` を出す。
+失敗したタスクだけルールへ戻す。画面に `AI を使わない要約` と理由を出す。
 
 **送信しない。** AI の出力は提案であり、下書きは送信しない。`Send()` を呼ぶ経路を作らない。
 
@@ -209,7 +221,7 @@ AI が無効、失敗、スキーマ不正のときは `status=fallback`、`AI: 
 | Outlook が起動していない | `Outlook: 未起動`、最後の `as of` | エラーコードのみ | 利用者が Outlook を起動して再取得 |
 | COM がタイムアウト | `Outlook: 応答なし`、最後の `as of` | タイムアウト秒数 | 取得プロセスを殺し、次回再試行 |
 | Object Model Guard | `Outlook: 許可が必要` | 表示の有無 | 利用者が許可し、再取得 |
-| AI 不達 | `AI: unavailable`、決定的な差分は表示 | HTTP ステータス | 注釈なしで継続 |
+| AI 不達 | ヘッダに `AI を使わない要約`、`notice` に理由。決定的な差分は表示 | HTTP ステータス | 注釈なしで継続 |
 | AI の出力が不正 | `AI: —` | バリデーションエラー | 1回再試行し、駄目なら注釈なし |
 | DB ロック | 前回の `view.json` | ロック待ちの回数 | 取得を1回だけ再試行 |
 | 更新の検証失敗 | `更新: 失敗` | ハッシュ、理由 | 現在のリリースで継続 |
@@ -226,7 +238,7 @@ AI が無効、失敗、スキーマ不正のときは `status=fallback`、`AI: 
 - 添付を保存しない。`saveAttachments` を使わない。
 - API キーは環境変数か、ユーザーだけが読める設定ファイルに置く。
 - 更新 zip は SHA-256 を検証する。共有フォルダが信頼できない場合は署名を足す。
-- 任意の COM 操作を受け付けない。`open_mail` は `store_id` と `entry_id` の照合だけ。
+- 任意の COM 操作を受け付けない。`open_mail` と `open_event` は `store_id` と `entry_id` の照合だけ。
 
 ## 9. ディレクトリ構成
 

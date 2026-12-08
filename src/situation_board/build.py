@@ -1,6 +1,6 @@
 """表示用データの組み立て。
 
-v0.1 の契約は docs/reference/view-schema.md（schema_version 16）。
+v0.1 の契約は docs/reference/view-schema.md（schema_version 20）。
 AI が使えるときは分類、1日要約、1週間要約、分割候補を差し替える。
 AI が使えないときは決定的な処理へ戻す。
 """
@@ -9,11 +9,12 @@ from __future__ import annotations
 
 import json
 import time
+from copy import deepcopy
 from datetime import timedelta
 from pathlib import Path
 from typing import Any, Callable
 
-from . import calendar_cache, digest_store, mail_cache, outlook_diag, schedule, triage
+from . import calendar_cache, change_baseline as baseline_store, digest_store, mail_cache, outlook_diag, schedule, triage
 from .categories import category_defs
 from .classify import build_threads, counts_of
 from .config import app_data_dir
@@ -22,6 +23,7 @@ from .llm import LLMClient
 from .llm_tasks import (
     apply_classification_cache,
     assist_split_chain,
+    classification_context_fingerprint,
     classification_entry,
     classify_threads,
     daily_brief,
@@ -29,7 +31,7 @@ from .llm_tasks import (
     weekly_summary,
 )
 from .metrics import feature_flags, quality
-from .models import Thread, now_local, parse_dt, to_iso
+from .models import MailLoadResult, Thread, now_local, parse_dt, to_iso
 from .sources import load_dummy_view, load_mail
 from .split import build_splits
 from .view_range import RANGE_OPTIONS
@@ -67,6 +69,8 @@ def _sources(result: Any, ai_status: str) -> list[dict[str, Any]]:
             "as_of": result.as_of or None,
             "error_code": result.error_code,
             "detail": (result.detail or "")[:300] if result.detail else None,
+            # 抽出の監査。フォルダ名とパスは表示用で、ログには残さない。
+            "audit": getattr(result, "audit", None),
         },
         {"name": "ai", "status": ai_status, "as_of": result.as_of if ai_status == "go" else None, "error_code": None},
         {"name": "embed", "status": "na", "as_of": None, "error_code": None},
@@ -85,6 +89,16 @@ def _classify_error_text(reason: str) -> str:
         "timeout": "時間切れ",
         "http_5xx": "サーバが応答しなかった",
     }.get(reason, reason)
+
+
+def _stale_summary(panel: dict[str, Any] | None) -> dict[str, Any] | None:
+    """前回の要約を再利用するとき、様式を stale に変える。"""
+    if not isinstance(panel, dict):
+        return None
+    stale = deepcopy(panel)
+    stale["status"] = "stale"
+    stale["notice"] = None
+    return stale
 
 
 def _ai_status(client: LLMClient, used: bool) -> str:
@@ -111,6 +125,11 @@ def build_view(
     previous_view: dict[str, Any] | None = None,
     change_baseline: dict[str, Any] | None = None,
     organize_days: int | None = None,
+    mail_result: MailLoadResult | None = None,
+    reuse_calendar: bool = False,
+    mail_result_holder: dict[str, Any] | None = None,
+    preserve_summaries: bool = False,
+    preserve_summaries_on_failure: bool = False,
 ) -> dict[str, Any]:
     def report(stage: str, detail: str, status: str = "running") -> None:
         if progress:
@@ -125,46 +144,68 @@ def build_view(
     report("load", "メールを読み込み中")
     calendar_data: dict[str, Any] = {}
     with _stage(stages, "load"):
-        result = load_mail(config, force_dummy=force_dummy, overlap_days=organize_days)
         cache_days = _cache_days(config)
         cached_used = False
-        if not result.is_dummy:
-            if result.source_status == "go":
-                result.messages = mail_cache.update(
-                    config,
-                    result.messages,
-                    as_of=result.as_of,
-                    days=cache_days,
-                )
-            else:
-                # 取得に失敗しても、前回の実メールを as of 付きで出す。
-                saved_at = mail_cache.cache_saved_at(config)
-                cached = mail_cache.load_messages(
-                    config,
-                    as_of=saved_at or result.as_of,
-                    days=cache_days,
-                )
-                if cached and saved_at:
-                    result.messages = cached
-                    result.as_of = saved_at
-                    cached_used = True
+        if mail_result is not None:
+            # 保存時の作り直しでは、最後に成功した断面を使い、Outlook を読み直さない。
+            result = mail_result
+            cached_used = bool(result.source_status != "go" and result.messages)
+        else:
+            result = load_mail(config, force_dummy=force_dummy, overlap_days=organize_days)
+            if not result.is_dummy:
+                if result.source_status == "go":
+                    result.messages = mail_cache.update(
+                        config,
+                        result.messages,
+                        as_of=result.as_of,
+                        days=cache_days,
+                    )
                 else:
-                    # 前回が無いときに fixture を出すと、実メールと誤解される。
-                    result.messages = []
-                    result.as_of = None  # type: ignore[assignment]
-            start, end = mail_cache.span(result.messages, result.as_of or "")
-            result.period_start, result.period_end = start, end
+                    # 取得に失敗しても、前回の実メールを as of 付きで出す。
+                    saved_at = mail_cache.cache_saved_at(config)
+                    cached = mail_cache.load_messages(
+                        config,
+                        as_of=saved_at or result.as_of,
+                        days=cache_days,
+                    )
+                    if cached and saved_at:
+                        result.messages = cached
+                        result.as_of = saved_at
+                        cached_used = True
+                    else:
+                        # 前回が無いときに fixture を出すと、実メールと誤解される。
+                        result.messages = []
+                        result.as_of = None  # type: ignore[assignment]
+                start, end = mail_cache.span(result.messages, result.as_of or "")
+                result.period_start, result.period_end = start, end
+        if mail_result_holder is not None:
+            mail_result_holder["result"] = result
         # 予定は読むだけで、作成も変更もしない。
         # 取得に失敗しても、前回の予定と as of を残す。
         try:
-            calendar_data = calendar_cache.refresh(config, force_dummy=force_dummy)
+            if reuse_calendar:
+                # 保存時の作り直しでは、保存済みの予定だけを使う。
+                calendar_data = calendar_cache.load(config)
+            else:
+                calendar_data = calendar_cache.refresh(config, force_dummy=force_dummy)
         except Exception:  # noqa: BLE001 - 予定の失敗でメールの表示を止めない
             calendar_data = {}
     report("load", f"{len(result.messages)}通", "done")
     report("thread", "スレッドを組み立て中")
+    triage_state = triage.load(config)
     with _stage(stages, "thread"):
-        threads = build_threads(result.messages, config, result.as_of)
-        _apply_changes(threads, change_baseline)
+        threads = build_threads(
+            result.messages,
+            config,
+            result.as_of,
+            message_threads=triage.message_thread_map(triage_state),
+        )
+        _apply_changes(
+            threads,
+            baseline_store.apply_aliases(
+                deepcopy(change_baseline), triage.thread_aliases(triage_state)
+            ),
+        )
     report("thread", f"{len(threads)}スレッド", "done")
     counts = counts_of(threads, config)
 
@@ -177,7 +218,6 @@ def build_view(
 
     # 非表示のスレッドは、AI 分類にも使わない。
     # 完了・スパムの状態を先に読み、表示対象だけを AI に渡す。
-    triage_state = triage.load(config)
     triage.apply_thread_rules(threads, triage_state)
     triage_preview = {
         "threads": [thread.to_view() for thread in threads],
@@ -196,7 +236,8 @@ def build_view(
     client = llm_client or LLMClient(config)
     cache = ai_cache if isinstance(ai_cache, dict) else {}
     cached_ids: list[str] = []
-    if client.enabled() and not skip_ai:
+    # 保存時の再構築では AI を呼ばないが、前回の AI 分類はキャッシュから戻す。
+    if client.enabled() and (not skip_ai or preserve_summaries):
         cached_ids = apply_classification_cache(visible_threads, cache, config)
     counts = counts_of(visible_threads, config)
 
@@ -227,7 +268,7 @@ def build_view(
             thread = by_id.get(thread_id)
             if thread is not None:
                 cache[thread_id] = classification_entry(
-                    thread, client.prompt_version("classify")
+                    thread, client.prompt_version("classify"), config
                 )
         processed = len(set(cached_ids) | set(classified_ids))
         remaining = max(0, len(visible_threads) - processed)
@@ -256,10 +297,66 @@ def build_view(
     else:
         report("classify", "起動時はルールで表示" if skip_ai else "AIは無効", "skip")
 
+    days = int(organize_days or _cfg_days(config) or 7)
+    # 分類の判断材料を、内容を残さずに診断ログへ出す。表示対象だけを最大50件。
+    try:
+        salt = outlook_diag.get_salt(config)
+        cache_hit_ids = set(cached_ids)
+        ai_applied_ids = set(classified_ids)
+        prompt_version = client.prompt_version("classify")
+        emitted = 0
+        for thread in visible_threads[:50]:
+            thread_id = thread.id
+            if not client.enabled():
+                skip_reason = "disabled"
+            elif skip_ai:
+                skip_reason = "skip_ai"
+            elif thread_id in cache_hit_ids or thread_id in ai_applied_ids:
+                skip_reason = None
+            elif classify_error:
+                skip_reason = "error"
+            else:
+                skip_reason = "not_selected"
+            outlook_diag.append(
+                config,
+                "thread_decision",
+                outlook_diag.thread_decision_diag(
+                    thread,
+                    config,
+                    salt,
+                    as_of=result.as_of,
+                    ai_enabled=bool(client.enabled() and not skip_ai),
+                    ai_applied=thread_id in ai_applied_ids,
+                    ai_skip_reason=skip_reason,
+                    cache_hit=thread_id in cache_hit_ids,
+                    window_days=days,
+                    source_status=result.source_status,
+                    source_error_code=result.error_code,
+                    prompt_version=prompt_version,
+                ),
+            )
+            emitted += 1
+        outlook_diag.append(
+            config,
+            "thread_decisions_summary",
+            outlook_diag.thread_decisions_summary(
+                visible_threads,
+                ai_enabled=bool(client.enabled() and not skip_ai),
+                cache_hits=len(cache_hit_ids),
+                ai_applied=len(ai_applied_ids),
+                emitted=emitted,
+                window_days=days,
+                source_status=result.source_status,
+                source_error_code=result.error_code,
+                prompt_version=prompt_version,
+            ),
+        )
+    except Exception:  # noqa: BLE001 - 診断で表示を止めない
+        pass
+
     llm_brief = None
     llm_weekly = None
     split_ai = False
-    days = int(organize_days or _cfg_days(config) or 7)
     summary_threads = _recent_threads(visible_threads, result.as_of, days)
     summary_counts = counts_of(summary_threads, config)
     brief_threads = _recent_threads(visible_threads, result.as_of, 1)
@@ -267,6 +364,12 @@ def build_view(
     digest_days: list[dict[str, Any]] = []
     splits = build_splits(visible_threads, result.as_of, dummy_splits=dummy_splits, config=config)
     previous = previous_view if isinstance(previous_view, dict) else {}
+    preserved_summaries: dict[str, Any] = {}
+    if (preserve_summaries or preserve_summaries_on_failure) and previous:
+        # 後段の decorate が前回の dict を書き換える前に、残す要約を控える。
+        for key in ("brief", "weekly", "range_summaries", "report_lines"):
+            if key in previous and previous[key] is not None:
+                preserved_summaries[key] = deepcopy(previous[key])
     if client.enabled() and not skip_ai:
         if summaries:
             with _stage(stages, "digest"):
@@ -363,12 +466,12 @@ def build_view(
             old_versions = old_meta.get("prompt_versions") if isinstance(old_meta.get("prompt_versions"), dict) else {}
             old_brief = previous.get("brief")
             old_weekly = previous.get("weekly")
-            llm_brief = old_brief if (
+            llm_brief = _stale_summary(old_brief) if (
                 isinstance(old_brief, dict)
                 and old_brief.get("headline")
                 and old_versions.get("daily") == client.prompt_version("daily")
             ) else None
-            llm_weekly = old_weekly if (
+            llm_weekly = _stale_summary(old_weekly) if (
                 isinstance(old_weekly, dict)
                 and old_weekly.get("headline")
                 and old_versions.get("weekly") == client.prompt_version("weekly")
@@ -396,13 +499,13 @@ def build_view(
                 and old_brief.get("headline")
                 and old_versions.get("daily") == client.prompt_version("daily")
             ):
-                llm_brief = old_brief
+                llm_brief = _stale_summary(old_brief)
             if (
                 isinstance(old_weekly, dict)
                 and old_weekly.get("headline")
                 and old_versions.get("weekly") == client.prompt_version("weekly")
             ):
-                llm_weekly = old_weekly
+                llm_weekly = _stale_summary(old_weekly)
             old_splits = previous.get("splits")
             if (
                 isinstance(old_splits, list)
@@ -443,9 +546,20 @@ def build_view(
     organized = sum(1 for t in visible_threads if t.decided_by == "llm")
     remaining = max(0, len(visible_threads) - organized)
     ai_available = bool(organized or llm_brief or llm_weekly or split_ai)
+    if skip_ai:
+        fallback_cause = "startup"
+    elif not client.enabled():
+        fallback_cause = "disabled"
+    else:
+        fallback_cause = "unavailable"
     report("fallback", "表示を組み立て中")
     with _stage(stages, "digest_fallback"):
-        brief = llm_brief or build_brief(brief_threads, brief_counts, ai_available=llm_brief is not None)
+        brief = llm_brief or build_brief(
+            brief_threads,
+            brief_counts,
+            ai_available=llm_brief is not None,
+            fallback_cause=fallback_cause,
+        )
         fallback_schedule = schedule.build(
             config,
             calendar_data,
@@ -455,6 +569,7 @@ def build_view(
             summary_threads,
             summary_counts,
             ai_available=llm_weekly is not None,
+            fallback_cause=fallback_cause,
             schedule=fallback_schedule,
         )
     report("fallback", "表示を組み立てた", "done")
@@ -509,7 +624,7 @@ def build_view(
 
     report("done", "完了（AI分類は失敗）" if classify_error else "完了", "done")
     view = {
-        "schema_version": 16,
+        "schema_version": 20,
         "generated_at": generated,
         "as_of": result.as_of,
         "period": {"start": period_start, "end": period_end},
@@ -537,6 +652,7 @@ def build_view(
             "embed_model": None,
             "prompt_version": _prompt_label(client) if ai_available else "rules-v1",
             "prompt_versions": _prompt_versions(client),
+            "classification_context": classification_context_fingerprint(config),
             "classify_mode": "llm" if organized else "rule",
             "coverage_note": coverage,
             "organized": {
@@ -598,6 +714,20 @@ def build_view(
         "hidden_cases": len((view.get("hidden") or {}).get("cases") or []),
         "visible_cases": len(view.get("cases") or []),
     }
+    if preserve_summaries and preserved_summaries:
+        # 設定保存の作り直しでは、AI の要約をAI を使わずに作った要約で置き換えない。
+        # 分類と相手だけを更新し、要約は一時的に古いままにする。
+        view.update(preserved_summaries)
+    elif preserve_summaries_on_failure and preserved_summaries:
+        # AI の要約を作れなかったときは、前回の要約を残す。
+        if not llm_brief and "brief" in preserved_summaries:
+            view["brief"] = preserved_summaries["brief"]
+        if not llm_weekly and "weekly" in preserved_summaries:
+            view["weekly"] = preserved_summaries["weekly"]
+        if not llm_brief and not llm_weekly:
+            for key in ("range_summaries", "report_lines"):
+                if key in preserved_summaries:
+                    view[key] = preserved_summaries[key]
     return view
 
 

@@ -61,6 +61,7 @@ python3 run.py
 PYTHONPATH=src python3 -m unittest discover -s tests
 python3 scripts/package.py --version 0.1.1
 python3 scripts/check_mock.py
+python3 scripts/check_ui_text.py
 ```
 
 | コマンド | 役割 |
@@ -72,13 +73,14 @@ python3 scripts/check_mock.py
 | `scripts/package.py --version <version>` | 配布 zip、`latest.json`、`.sha256` を `dist/` に作る |
 | `scripts/package.py --skip-tests` | テストを省略する。開発中の確認だけに使う |
 | `scripts/check_mock.py` | `mock/` と `fixtures/mock/` の規則を検査する |
+| `scripts/check_ui_text.py` | 画面に出る日本語の UI テキストを検査する |
 | `python3 -m compileall -q src` | 構文を検査する |
 
 Windows のビルドはエアギャップ外で行う。
 `scripts\build.cmd` は `-PythonExe`、`.venv\Scripts\python.exe`、
 `%EDGEAI_HOME%\bin\python\python\python.exe`、`py -3`、`python` の順で
 ビルドに使う Python を探し、runtime と `package.py` を実行する。
-既定は standalone である。
+既定は client-setup と standalone の両方である。片方だけ要るときは `-Profile` を付ける。
 `-ClientSetupZip` を指定しない場合は、`%EDGEAI_HOME%\bin\python\python` を使う。
 どれも無ければ、ビルド機の Python から runtime を作る。
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import unicodedata
 from typing import Any, Callable
@@ -12,9 +13,11 @@ from .categories import category_defs, category_ids, category_order
 from .classify import (
     completion_evidence,
     completion_names,
+    enforce_direction_guard,
     extract_due,
     latest_body_text,
     reply_text,
+    rule_counterpart,
     strip_quoted,
 )
 from .digest import note_importance, overview_from_notes
@@ -31,6 +34,10 @@ IMPORTANCE = {"high", "normal"}
 BRIEF_KINDS = {"decision", "change", "waiting", "risk"}
 WEEKLY_KINDS = {"risk", "waiting", "change", "done"}
 SPLIT_KINDS = {"request", "question", "decision", "schedule", "fyi"}
+# ルールの判定を変えたら上げる。分類キャッシュはこの版と identity の指紋で無効になる。
+CLASSIFY_RULES_VERSION = "2026-12-04.2"
+# スレッドのまとめ方を変えたら上げる。分類キャッシュはこの版でも無効になる。
+THREAD_GROUPING_VERSION = "2026-12-05.2"
 KIND_ALIASES = {
     "waiting": ("wait", "waiting", "follow_up", "followup", "hold", "pending", "stalled"),
     "risk": ("risk", "action", "todo", "blocker", "problem", "issue", "request", "question"),
@@ -170,6 +177,22 @@ def _thread_payload(
         }
     else:
         item["latest_received"] = None
+    if sent_sorted:
+        latest_sent = sent_sorted[-1]
+        item["latest_outbound"] = {
+            "at": latest_sent.sent_at or latest_sent.received_at,
+            "excerpt": _short(latest_sent.body, min(300, excerpt_cap)),
+            "closed": bool(getattr(thread, "latest_outbound_closed", False)),
+            "intent": getattr(thread, "sent_last_intent", None),
+        }
+    else:
+        item["latest_outbound"] = None
+    item["open_items"] = {
+        "owner": str(getattr(thread, "unresolved_owner", "none") or "none"),
+        "inbound_requests": int(getattr(thread, "open_inbound_requests", 0) or 0),
+        "outbound_promises": int(getattr(thread, "open_outbound_promises", 0) or 0),
+        "outbound_requests": int(getattr(thread, "open_outbound_requests", 0) or 0),
+    }
     if last is not None:
         reply = reply_text(last, thread)
         me_names, other_names = completion_names(last, config or {})
@@ -200,12 +223,37 @@ def _counterpart_name(config: dict[str, Any], kind: str, current: str) -> str:
     return {"team": "チーム", "customer": "顧客", "internal": "社内"}.get(kind, "unknown")
 
 
+def _apply_counterpart(thread: Thread, value: str, config: dict[str, Any]) -> str:
+    """送信者ルールが決まっていれば、AI の値より優先する。"""
+    last = thread.last_message
+    rule = rule_counterpart(last, config) if last is not None else ""
+    if rule:
+        return rule
+    return value if value in COUNTERPARTS else "unknown"
+
+
 def _confidence_label(value: float) -> str:
     if value >= 0.75:
         return "high"
     if value >= 0.5:
         return "mid"
     return "low"
+
+
+def _retag_after_direction_guard(thread: Thread) -> None:
+    """向きの補正で分類が変わったとき、タグだけを分類に合わせ直す。"""
+    remove = {"要返信", "返信待ち", "共有"}
+    if thread.category != "read":
+        # 完了の印は READ のときだけ残す。
+        remove.add("完了")
+    thread.tags = [tag for tag in thread.tags if tag not in remove]
+    if thread.category == "act":
+        thread.tags.append("要返信")
+    elif thread.category == "wait":
+        thread.tags.append("返信待ち")
+    elif thread.category == "read":
+        thread.tags.append("共有")
+    thread.tags = list(dict.fromkeys(thread.tags))[:6]
 
 
 def _apply_classification(
@@ -252,6 +300,9 @@ def _apply_classification(
                 thread.closed_by_reply = True
                 thread.completion_source = "ai"
                 thread.completion_basis = basis.strip()[:120]
+                thread.completion_direction = (
+                    "outbound" if last is not None and last.is_from_me else "inbound"
+                )
                 thread.evidence = basis.strip()[:120]
         # 完了したスレッドは、AI が act / wait と言っても read を維持する。
         # 回答が届いたスレッドは、AI が read / wait と言っても ACT に戻す。
@@ -316,6 +367,8 @@ def _apply_classification(
         )
         thread.evidence = evidence if evidence is not None else thread.evidence
         thread.effort_model = valid_effort_model(config, item.get("effort_model"))
+        enforce_direction_guard(thread, config)
+        _retag_after_direction_guard(thread)
         applied.append(thread.id)
     return applied
 
@@ -579,15 +632,51 @@ def classify_threads(
     return result
 
 
-def thread_signature(thread: Thread) -> str:
-    """分類を再利用してよいかの目印。件名、本文、通数が変われば変わる。"""
-    raw = "\n".join([thread.id, thread.subject, str(thread.message_count), thread.excerpt])
+def _context_value(value: Any) -> Any:
+    """指紋を作るための安定した値。順序の違いを無視する。"""
+    if isinstance(value, dict):
+        return {str(key): _context_value(item) for key, item in sorted(value.items())}
+    if isinstance(value, (list, tuple, set)):
+        return sorted(str(_context_value(item)) for item in value)
+    return str(value)
+
+
+def classification_context_fingerprint(config: dict[str, Any]) -> str:
+    """identity、ルール版、スレッドのまとめ方の版から作る分類キャッシュの文脈指紋。"""
+    identity = config.get("identity", {}) if isinstance(config.get("identity"), dict) else {}
+    payload = {
+        "rules": CLASSIFY_RULES_VERSION,
+        "thread_grouping": THREAD_GROUPING_VERSION,
+        "identity": _context_value(identity),
+    }
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()
 
 
-def _view_signature(item: dict[str, Any]) -> str:
+def thread_signature(
+    thread: Thread,
+    config: dict[str, Any] | None = None,
+    *,
+    fingerprint: str | None = None,
+) -> str:
+    """分類を再利用してよいかの目印。文脈、件名、本文、通数が変われば変わる。"""
+    context = fingerprint if fingerprint is not None else classification_context_fingerprint(config or {})
+    raw = "\n".join(
+        [context, thread.id, thread.subject, str(thread.message_count), thread.excerpt]
+    )
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()
+
+
+def _view_signature(
+    item: dict[str, Any],
+    config: dict[str, Any] | None = None,
+    *,
+    fingerprint: str | None = None,
+) -> str:
+    context = fingerprint if fingerprint is not None else classification_context_fingerprint(config or {})
     raw = "\n".join(
         [
+            context,
             str(item.get("id") or ""),
             str(item.get("subject") or ""),
             str(item.get("message_count") or 0),
@@ -597,9 +686,13 @@ def _view_signature(item: dict[str, Any]) -> str:
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()
 
 
-def classification_entry(thread: Thread, prompt_version: str = "") -> dict[str, Any]:
+def classification_entry(
+    thread: Thread, prompt_version: str = "", config: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    fingerprint = classification_context_fingerprint(config or {})
     return {
-        "signature": thread_signature(thread),
+        "signature": thread_signature(thread, config, fingerprint=fingerprint),
+        "context_fingerprint": fingerprint,
         "prompt_version": prompt_version,
         "category": thread.category,
         "counterpart": thread.counterpart,
@@ -618,7 +711,9 @@ def classification_entry(thread: Thread, prompt_version: str = "") -> dict[str, 
     }
 
 
-def load_classification_cache(view: dict[str, Any] | None) -> dict[str, Any]:
+def load_classification_cache(
+    view: dict[str, Any] | None, config: dict[str, Any] | None = None
+) -> dict[str, Any]:
     """前回の view.json から、AI 分類の再利用分を取り出す。"""
     if not isinstance(view, dict):
         return {}
@@ -628,6 +723,11 @@ def load_classification_cache(view: dict[str, Any] | None) -> dict[str, Any]:
     meta = view.get("meta") if isinstance(view.get("meta"), dict) else {}
     versions = meta.get("prompt_versions") if isinstance(meta.get("prompt_versions"), dict) else {}
     version = str(versions.get("classify") or meta.get("prompt_version") or "")
+    fingerprint = str(meta.get("classification_context") or "")
+    if not fingerprint:
+        # 文脈指紋を持たない古い view は、identity が変わったかを判定できない。
+        # 古い分類を戻さず、一度だけ作り直す。
+        fingerprint = "legacy"
     cache: dict[str, Any] = {}
     for item in threads:
         if not isinstance(item, dict) or item.get("decided_by") != "llm":
@@ -636,7 +736,8 @@ def load_classification_cache(view: dict[str, Any] | None) -> dict[str, Any]:
         if not thread_id:
             continue
         cache[thread_id] = {
-            "signature": _view_signature(item),
+            "signature": _view_signature(item, fingerprint=fingerprint),
+            "context_fingerprint": fingerprint,
             "prompt_version": version,
             "category": item.get("category"),
             "counterpart": item.get("counterpart"),
@@ -669,6 +770,7 @@ def apply_classification_cache(
         current_version = LLMClient(config or {}).prompt_version("classify")
     except Exception:  # noqa: BLE001 - 版を読めないときは再利用しない
         current_version = ""
+    current_context = classification_context_fingerprint(config or {})
     applied: list[str] = []
     for thread in threads:
         entry = cache.get(thread.id)
@@ -677,7 +779,10 @@ def apply_classification_cache(
         saved_version = str(entry.get("prompt_version") or "")
         if not current_version or saved_version != current_version:
             continue
-        if entry.get("signature") != thread_signature(thread):
+        saved_context = entry.get("context_fingerprint")
+        if not saved_context or str(saved_context) != current_context:
+            continue
+        if entry.get("signature") != thread_signature(thread, config):
             continue
         category = str(entry.get("category") or "")
         if category not in category_ids(config):
@@ -708,9 +813,14 @@ def apply_classification_cache(
             and normalized_basis in _normalize_ai_quote(body)
             and not rule["blockers"]
         ):
+            was_closed = thread.closed_by_reply
             thread.closed_by_reply = True
             thread.completion_source = "ai"
             thread.completion_basis = completion_basis.strip()[:120]
+            if not was_closed:
+                thread.completion_direction = (
+                    "outbound" if last is not None and last.is_from_me else "inbound"
+                )
         elif thread.closed_by_reply and completion_source == "rule+ai":
             if (
                 len(normalized_basis) >= 2
@@ -724,7 +834,7 @@ def apply_classification_cache(
             category = "act"
         thread.category = category
         counterpart = str(entry.get("counterpart") or "unknown")
-        thread.counterpart = counterpart if counterpart in COUNTERPARTS else "unknown"
+        thread.counterpart = _apply_counterpart(thread, counterpart, config or {})
         importance = str(entry.get("importance") or "normal")
         thread.importance = importance if importance in IMPORTANCE else "normal"
         due = entry.get("due")
@@ -769,6 +879,8 @@ def apply_classification_cache(
         if isinstance(evidence, str) and evidence and evidence in thread.excerpt:
             thread.evidence = evidence
         thread.effort_model = valid_effort_model(config, entry.get("effort_model"))
+        enforce_direction_guard(thread, config)
+        _retag_after_direction_guard(thread)
         applied.append(thread.id)
     return applied
 

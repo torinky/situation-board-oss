@@ -82,6 +82,20 @@ class ServerTest(unittest.TestCase):
         connection.close()
         return result
 
+    def raw_post(self, path: str, headers: dict | None = None):
+        connection = http.client.HTTPConnection(
+            "127.0.0.1", self.httpd.server_address[1], timeout=5
+        )
+        connection.request("POST", path, body=b"", headers=headers or {})
+        response = connection.getresponse()
+        result = {
+            "status": response.status,
+            "headers": dict(response.getheaders()),
+            "body": response.read().decode("utf-8"),
+        }
+        connection.close()
+        return result
+
     def post(self, path: str):
         return self.post_json(path, {})
 
@@ -102,6 +116,12 @@ class ServerTest(unittest.TestCase):
         status, body = self.get("/healthz")
         self.assertEqual(status, 200)
         self.assertEqual(body, "ok")
+
+    def test_favicon_is_served_without_token(self):
+        with urllib.request.urlopen(self.base + "/favicon.ico", timeout=5) as response:
+            self.assertEqual(response.status, 200)
+            self.assertEqual(response.headers.get_content_type(), "image/x-icon")
+            self.assertTrue(response.read().startswith(b"\x00\x00\x01\x00"))
 
     def test_api_requires_token(self):
         response = self.raw_get("/api/view")
@@ -133,7 +153,7 @@ class ServerTest(unittest.TestCase):
     def test_cross_origin_post_is_forbidden(self):
         request = urllib.request.Request(
             self.base + "/api/refresh/start",
-            data=b"{}",
+            data=b"",
             headers={
                 "Content-Type": "application/json",
                 "Origin": "http://example.invalid",
@@ -148,7 +168,7 @@ class ServerTest(unittest.TestCase):
     def test_same_host_other_port_origin_is_forbidden(self):
         request = urllib.request.Request(
             self.base + "/api/refresh/start",
-            data=b"{}",
+            data=b"",
             headers={
                 "Content-Type": "application/json",
                 "Origin": "http://127.0.0.1:1",
@@ -159,6 +179,58 @@ class ServerTest(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError) as caught:
             urllib.request.urlopen(request, timeout=5)
         self.assertEqual(caught.exception.code, 403)
+
+    def test_shutdown_accepts_token_and_stops_server(self):
+        response = self.raw_post(
+            "/api/shutdown", headers={"X-SituationBoard-Token": "test-token"}
+        )
+        self.assertEqual(response["status"], 202)
+        self.assertEqual(json.loads(response["body"]), {"ok": True})
+        self.thread.join(timeout=2)
+        self.assertFalse(self.thread.is_alive())
+
+    def test_shutdown_requires_token(self):
+        response = self.raw_post("/api/shutdown")
+        self.assertEqual(response["status"], 401)
+        self.assertEqual(json.loads(response["body"])["error"], "unauthorized")
+
+    def test_shutdown_rejects_cross_origin(self):
+        response = self.raw_post(
+            "/api/shutdown",
+            headers={
+                "X-SituationBoard-Token": "test-token",
+                "Origin": "http://example.invalid",
+            },
+        )
+        self.assertEqual(response["status"], 403)
+        self.assertEqual(json.loads(response["body"])["error"], "origin")
+
+    def test_shutdown_unknown_path_is_404(self):
+        response = self.raw_post(
+            "/api/not-found", headers={"X-SituationBoard-Token": "test-token"}
+        )
+        self.assertEqual(response["status"], 404)
+
+    def test_heartbeat_accepts_token_and_client_id(self):
+        status, body = self.post_json("/api/heartbeat", {"id": "window-a"})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body), {"ok": True})
+
+    def test_heartbeat_requires_token(self):
+        response = self.raw_post("/api/heartbeat")
+        self.assertEqual(response["status"], 401)
+        self.assertEqual(json.loads(response["body"])["error"], "unauthorized")
+
+    def test_leave_accepts_token_and_client_id(self):
+        status, body = self.post_json("/api/leave", {"id": "window-a"})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body), {"ok": True})
+
+    def test_shutdown_get_is_not_accepted(self):
+        response = self.raw_get(
+            "/api/shutdown", headers={"X-SituationBoard-Token": "test-token"}
+        )
+        self.assertNotEqual(response["status"], 202)
 
     def test_security_headers(self):
         response = self.raw_get("/healthz")
@@ -185,7 +257,7 @@ class ServerTest(unittest.TestCase):
         status, body = self.get("/data.js")
         self.assertEqual(status, 200)
         self.assertIn("window.SB_DATA", body)
-        self.assertIn('"schema_version":16', body)
+        self.assertIn('"schema_version":20', body)
         self.assertIn('"schedule"', body)
         self.assertIn("window.SB_META", body)
 
@@ -202,6 +274,88 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(next_state.view["counts"]["new"], 0)
         self.assertEqual(next_state.view["counts"]["updated"], 0)
 
+    def test_airgap_view_records_mail_and_ai_without_paths(self):
+        config = {"_meta": {"config_path": str(Path(self.tmp.name) / "site" / "config.json")}}
+        view = {
+            "meta": {
+                "source": "dummy",
+                "metrics": {"ai": {"enabled": True, "calls": 2, "success": 2, "failure": 0}},
+            },
+            "counts": {"folders": 1},
+            "threads": [{"id": "a"}],
+            "sources": [{"name": "mail", "status": "go", "error_code": None}],
+            "as_of": "2026-12-02T00:00:00+09:00",
+        }
+        server._record_airgap_view(config, view)
+        latest = json.loads((Path(self.tmp.name) / "logs" / "airgap-latest.json").read_text(encoding="utf-8"))
+        self.assertEqual(latest["last_mail"]["result"], "ok")
+        self.assertEqual(latest["last_mail"]["details"]["item_count"], 1)
+        self.assertEqual(latest["last_ai"]["result"], "ok")
+        self.assertTrue(latest["checks"]["mail_ok"])
+        self.assertTrue(latest["checks"]["ai_ok"])
+        self.assertNotIn(str(self.tmp.name), json.dumps(latest, ensure_ascii=False))
+
+    def test_airgap_view_counts_messages_and_summarizes_audit(self):
+        config = {"_meta": {"config_path": str(Path(self.tmp.name) / "site" / "config.json")}}
+        raw_path = "C:\\fixture\\mail-roots\\alpha"
+        folder_name = "受信箱の実名"
+        view = {
+            "meta": {"source": "outlook", "metrics": {"ai": {"enabled": False}}},
+            "counts": {"folders": 2},
+            "threads": [
+                {"id": "a", "message_count": 3},
+                {"id": "b", "message_count": 1},
+            ],
+            "sources": [
+                {
+                    "name": "mail",
+                    "status": "go",
+                    "error_code": None,
+                    "audit": {
+                        "window_days": 7,
+                        "folders": [
+                            {"role": "inbox", "name": folder_name, "path": raw_path, "kept": 5},
+                            {
+                                "role": "sent",
+                                "name": "送信済みの実名",
+                                "path": raw_path + "\\sent",
+                                "kept": 2,
+                            },
+                        ],
+                        "totals": {
+                            "total": 12,
+                            "restricted": 3,
+                            "window_out": 4,
+                            "scanned": 8,
+                            "kept": 7,
+                            "cap_hit": False,
+                            "duplicates": 0,
+                        },
+                    },
+                }
+            ],
+            "as_of": "2026-12-02T00:00:00+09:00",
+        }
+        server._record_airgap_view(config, view)
+        logs = Path(self.tmp.name) / "logs"
+        latest_text = (logs / "airgap-latest.json").read_text(encoding="utf-8")
+        history_text = (logs / "airgap-history.jsonl").read_text(encoding="utf-8")
+        details = json.loads(latest_text)["last_mail"]["details"]
+        self.assertEqual(details["thread_count"], 2)
+        self.assertEqual(details["item_count"], 4)
+        self.assertEqual(details["message_count"], 4)
+        self.assertEqual(details["audit"]["window_days"], 7)
+        self.assertEqual(details["audit"]["folder_count"], 2)
+        totals = details["audit"]["totals"]
+        self.assertEqual(totals["total"], 12)
+        self.assertEqual(totals["kept"], 7)
+        self.assertEqual(totals["duplicates"], 0)
+        self.assertNotIn("path", totals)
+        latest_flat = json.dumps(json.loads(latest_text), ensure_ascii=False)
+        for text in (latest_flat, history_text):
+            self.assertNotIn(folder_name, text)
+            self.assertNotIn("mail-roots", text)
+
     def test_api_settings_returns_categories_and_workday(self):
         status, body = self.get("/api/settings")
         self.assertEqual(status, 200)
@@ -217,6 +371,66 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(view["counts"]["threads"], 30)
         self.assertTrue(view["weekly"]["bullets"])
         self.assertEqual(view["meta"]["display"]["days"], 7)
+
+    def test_set_address_alias_writes_only_user_config(self):
+        path = Path(self.tmp.name) / "site" / "config.json"
+        self.config.setdefault("_meta", {})["user_config_path"] = str(path)
+        with mock.patch.object(
+            self.state, "_manual_rebuild", lambda days: self.state.view
+        ):
+            result = self.state.set_address_alias(
+                "alias@example.invalid", "customer@example.invalid", days=30
+            )
+        self.assertTrue(result["ok"])
+        self.assertEqual(
+            self.config["identity"]["address_aliases"],
+            {"alias@example.invalid": "customer@example.invalid"},
+        )
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            saved["identity"]["address_aliases"],
+            {"alias@example.invalid": "customer@example.invalid"},
+        )
+
+    def test_manual_split_merge_and_undo(self):
+        threads = [
+            item for item in self.state.view.get("threads") or []
+            if isinstance(item, dict)
+        ]
+        self.assertTrue(threads)
+        source = threads[0]
+        source.setdefault("messages", []).append({"id": "mail:synthetic-split"})
+        message_id = "mail:synthetic-split"
+        with mock.patch.object(self.state, "_manual_rebuild", lambda days: None):
+            status, body = self.post_json(
+                "/api/thread/split",
+                {"thread_id": source["id"], "message_ids": [message_id], "days": 30},
+            )
+            self.assertEqual(status, 200)
+            split = json.loads(body)
+            self.assertTrue(split["ok"])
+            new_id = split["thread_id"]
+            self.assertTrue(new_id.startswith("mail:thread:"))
+            self.assertNotEqual(new_id, source["id"])
+
+            self.state.view["threads"].append({
+                "id": new_id,
+                "subject": "分割したスレッド",
+                "messages": [{"id": message_id}],
+            })
+            status, body = self.post_json(
+                "/api/thread/merge",
+                {"source_id": new_id, "target_id": source["id"], "days": 30},
+            )
+            self.assertEqual(status, 200)
+            merged = json.loads(body)
+            self.assertTrue(merged["ok"])
+            self.assertTrue(merged["undo"])
+
+            status, body = self.post_json("/api/thread/undo", {"days": 30})
+            self.assertEqual(status, 200)
+            undone = json.loads(body)
+            self.assertTrue(undone["ok"])
 
     def test_api_view_filters_by_days(self):
         status, body = self.get("/api/view?days=1")
@@ -541,6 +755,36 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(caught.exception.code, 400)
         body = caught.exception.read().decode("utf-8")
         self.assertEqual(json.loads(body)["error"], "no_suggestions")
+
+    def test_reset_display_requires_confirmation(self):
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            self.post_json("/api/settings/reset-display", {})
+        self.assertEqual(caught.exception.code, 400)
+        body = caught.exception.read().decode("utf-8")
+        self.assertEqual(json.loads(body)["error"], "confirm_required")
+
+    def test_reset_display_moves_files_and_starts_refresh(self):
+        data = Path(self.tmp.name)
+        (data / "view.json").write_text("{}", encoding="utf-8")
+        (data / "ai-cache.json").write_text("{}", encoding="utf-8")
+        with mock.patch.object(self.state, "start_refresh", return_value=7):
+            status, body = self.post_json(
+                "/api/settings/reset-display", {"confirm": True}
+            )
+        self.assertEqual(status, 200)
+        result = json.loads(body)
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["folder"].startswith("reset-"))
+        self.assertEqual(sorted(result["moved"]), ["ai-cache.json", "view.json"])
+        self.assertTrue(result["refresh_started"])
+
+    def test_account_detection_rejects_dummy_data(self):
+        with mock.patch.object(server, "is_windows", return_value=True):
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                self.post("/api/settings/account")
+        self.assertEqual(caught.exception.code, 400)
+        body = caught.exception.read().decode("utf-8")
+        self.assertEqual(json.loads(body)["error"], "dummy_data")
 
     def test_open_mail_is_unsupported_on_linux(self):
         if sys.platform.startswith("win"):

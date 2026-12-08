@@ -19,7 +19,7 @@ from .config import app_data_dir, source_config
 from .models import CalendarEvent, CalendarLoadResult, now_local, parse_dt, to_iso
 
 CACHE_NAME = "calendar-cache.json"
-CACHE_VERSION = 2
+CACHE_VERSION = 3
 
 
 def cache_path(config: dict[str, Any]) -> Path:
@@ -40,6 +40,8 @@ def _event_dict(event: CalendarEvent) -> dict[str, Any]:
         "ticket_refs": [] if event.private else list(event.ticket_refs),
         "online_meeting_provider": meeting["provider"] if meeting else None,
         "online_meeting_url": meeting["url"] if meeting else None,
+        "entry_id": event.entry_id,
+        "store_id": event.store_id,
     }
 
 
@@ -71,6 +73,8 @@ def _event_from(raw: dict[str, Any]) -> CalendarEvent | None:
         location=raw.get("location") if isinstance(raw.get("location"), str) else None,
         ticket_refs=calendar_links.clean_ticket_refs(raw.get("ticket_refs"), subject, private),
         online_meeting=meeting,
+        entry_id=raw.get("entry_id") if isinstance(raw.get("entry_id"), str) else None,
+        store_id=raw.get("store_id") if isinstance(raw.get("store_id"), str) else None,
     )
 
 
@@ -143,6 +147,9 @@ def save(config: dict[str, Any], result: CalendarLoadResult) -> dict[str, Any]:
 def load(config: dict[str, Any]) -> dict[str, Any]:
     """保存済みの予定を返す。無いときは status=na。"""
     data = _read(config)
+    if data and data.get("version") != CACHE_VERSION:
+        # 古い版の項目は、利用者に見せない。次の取得で作り直す。
+        data = {}
     events = _events(data)
     return {
         "status": str(data.get("status") or ("na" if not events else "ok")),

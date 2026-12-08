@@ -383,6 +383,17 @@ def _event_view(event: CalendarEvent) -> dict[str, Any]:
         "online_meeting": None
         if private
         else calendar_links.online_meeting_of(event.online_meeting),
+        **(
+            {
+                "local_action": {
+                    "kind": "open_event",
+                    "entry_id": event.entry_id,
+                    "store_id": event.store_id,
+                }
+            }
+            if event.entry_id
+            else {}
+        ),
     }
 
 

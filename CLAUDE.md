@@ -18,15 +18,27 @@ Linux と macOS では次を順に実行する。
 ```bash
 PYTHONPATH=src python3 -m unittest discover -s tests
 python3 scripts/check_mock.py
+python3 scripts/check_ui_text.py
+python3 scripts/check_ui_state.py
 python3 scripts/docs_check.py
+python3 scripts/check_harness.py
 python3 scripts/check_windows_constraints.py
 ```
 
-UI を変えたら `python3 scripts/build_mock.py` で `mock/dist/situation-board-mock.html` を作り、
-390 / 1440 / 1920 の幅を確認する。
+UI を変えたら `mock-review` スキルに従い、`mock/dist/situation-board-mock.html` を
+320 / 390 / 985 / 1440 / 1920 の幅で確認する。
+画面の文言を変えたら `python3 scripts/check_ui_text.py` を通し、`docs/reference/ui-text-guidelines.md` に従う。
+初回は `python3 scripts/install_git_hooks.py` を実行し、コミット前の検査を有効にする。
+配布前は `package.py` の事前検査で UI テキストを `--strict` で確認する。
 
-配布パッケージは Windows のビルド機で `scripts\build.cmd` を引数なしで実行する。既定は standalone。
+配布パッケージは Windows のビルド機で `scripts\build.cmd` を引数なしで実行する。既定は client-setup と standalone の両方。片方だけ要るときは `-Profile` を付ける。
 client-setup が既にある配布先には Python を置かない。詳細は `docs/reference/windows-dev.md`。
+
+## プッシュと CI
+
+- `git push` の前に、必ず利用者へ確認する。確認なしにプッシュしない。
+- CI はプッシュごとに走り、予算を消費する。作業中はローカルにコミットをまとめる。
+- エアギャップ検証用のパッケージには、従来どおりバージョンを含める。タグと Public sync は別に確認する。
 
 ## 守ること
 

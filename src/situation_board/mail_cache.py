@@ -16,7 +16,7 @@ from typing import Any
 from .config import app_data_dir
 from .models import MailMessage, parse_dt, to_iso
 
-CACHE_VERSION = 1
+CACHE_VERSION = 2
 MAX_BODY_CHARS = 4000
 
 
@@ -30,6 +30,7 @@ def _message_dict(message: MailMessage) -> dict[str, Any]:
         "subject": message.subject,
         "sender_name": message.sender_name,
         "sender_email": message.sender_email,
+        "sender_smtp_resolved": bool(message.sender_smtp_resolved),
         "to": list(message.to),
         "cc": list(message.cc),
         "received_at": message.received_at,
@@ -45,6 +46,13 @@ def _message_dict(message: MailMessage) -> dict[str, Any]:
         "is_from_me": message.is_from_me,
         "due_hint": message.due_hint,
         "internet_message_id_hash": message.internet_message_id_hash,
+        "in_reply_to_hash": message.in_reply_to_hash,
+        "references_hashes": list(message.references_hashes),
+        "conversation_index_hash": message.conversation_index_hash,
+        "list_id_hash": message.list_id_hash,
+        "auto_submitted": message.auto_submitted,
+        "precedence_bulk": message.precedence_bulk,
+        "forwarded": message.forwarded,
         "last_modified_at": message.last_modified_at,
         "ticket_refs": list(message.ticket_refs),
         "tags": list(message.tags),
@@ -61,6 +69,7 @@ def _message_from(raw: dict[str, Any]) -> MailMessage | None:
         subject=str(raw.get("subject") or ""),
         sender_name=str(raw.get("sender_name") or ""),
         sender_email=str(raw.get("sender_email") or ""),
+        sender_smtp_resolved=bool(raw.get("sender_smtp_resolved")),
         to=[str(x) for x in raw.get("to") or []],
         cc=[str(x) for x in raw.get("cc") or []],
         received_at=raw.get("received_at") if isinstance(raw.get("received_at"), str) else None,
@@ -80,6 +89,27 @@ def _message_from(raw: dict[str, Any]) -> MailMessage | None:
             if isinstance(raw.get("internet_message_id_hash"), str)
             else None
         ),
+        in_reply_to_hash=(
+            raw.get("in_reply_to_hash")
+            if isinstance(raw.get("in_reply_to_hash"), str)
+            else None
+        ),
+        references_hashes=[
+            str(value)
+            for value in raw.get("references_hashes") or []
+            if isinstance(value, str) and value
+        ],
+        conversation_index_hash=(
+            raw.get("conversation_index_hash")
+            if isinstance(raw.get("conversation_index_hash"), str)
+            else None
+        ),
+        list_id_hash=(
+            raw.get("list_id_hash") if isinstance(raw.get("list_id_hash"), str) else None
+        ),
+        auto_submitted=bool(raw.get("auto_submitted")),
+        precedence_bulk=bool(raw.get("precedence_bulk")),
+        forwarded=bool(raw.get("forwarded")),
         last_modified_at=(
             raw.get("last_modified_at") if isinstance(raw.get("last_modified_at"), str) else None
         ),
@@ -124,9 +154,18 @@ def _write(config: dict[str, Any], data: dict[str, Any]) -> None:
             pass
 
 
+def _version(data: dict[str, Any]) -> int:
+    try:
+        return int(data.get("version") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 def load_messages(config: dict[str, Any], *, as_of: str | None, days: int) -> list[MailMessage]:
     """保持期間内のキャッシュを読む。壊れていれば空にする。"""
     data = _read(config)
+    if _version(data) > CACHE_VERSION:
+        return []
     raw = data.get("messages")
     if not isinstance(raw, dict):
         return []
@@ -179,6 +218,12 @@ def update(
 ) -> list[MailMessage]:
     """取得結果をキャッシュへ足し、保持期間内の全メッセージを返す。"""
     data = _read(config)
+    if _version(data) > CACHE_VERSION:
+        # 新しい版で書かれたキャッシュは読まず、上書きもしない。
+        return sorted(
+            (message for message in messages if message.id),
+            key=lambda message: message.when or "",
+        )
     raw = data.get("messages")
     merged: dict[str, MailMessage] = {}
     if isinstance(raw, dict):
@@ -222,6 +267,8 @@ def span(messages: list[MailMessage], as_of: str) -> tuple[str | None, str | Non
 
 def cache_saved_at(config: dict[str, Any]) -> str | None:
     data = _read(config)
+    if _version(data) > CACHE_VERSION:
+        return None
     value = data.get("saved_at")
     return value if isinstance(value, str) else None
 

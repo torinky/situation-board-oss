@@ -35,6 +35,7 @@ description: "作業の節目で振り返り、次の作業を改善する。機
 python3 scripts/retro_evidence.py --since <開始点>
 PYTHONPATH=src python3 -m unittest discover -s tests
 python3 scripts/check_mock.py
+python3 scripts/check_harness.py
 python3 scripts/docs_check.py
 ```
 
@@ -44,12 +45,12 @@ python3 scripts/docs_check.py
 ## 手順
 
 1. **事実を固定する。** 変更、テスト結果、失敗、訂正、残った制約を並べる。解釈を混ぜない。
-2. **5問に答える。** 下の質問を、対象の作業に対して1つずつ答える。
+2. **5問と AI の問いに答える。** 下の質問を、対象の作業に対して1つずつ答える。
 3. **学びを分ける。** `local`、`reusable`、`retire` のどれかにする。
 4. **行き先を決める。** `reusable` は1か所だけ正本を決めて移す。`local` は振り返りに残す。
 5. **次の行動を決める。** 最大3つ。完了条件と期限を書く。無ければ理由を書く。
-6. **記録する。** 非公開リポジトリでは `docs/retrospectives/YYYY-MM-DD-<topic>.md` を [references/template.md](references/template.md) で作る。公開リポジトリでは記録を GitHub の issue に残す。
-7. **検証する。** リンク、`docs_check.py`、行動の完了条件を確認する。
+6. **記録する。** 非公開リポジトリでは `docs/retrospectives/YYYY-MM-DD-<topic>.md` を [references/template.md](references/template.md) で作る。公開リポジトリでは記録を GitHub の issue に残す。`covers_commit` にはコード変更の commit を書く。
+7. **検証する。** `python3 scripts/check_retrospective.py --latest`、リンク、`docs_check.py`、行動の完了条件を確認する。パッケージ前は `--require-covers` を付ける。
 
 ## 5問
 
@@ -60,6 +61,24 @@ python3 scripts/docs_check.py
 | 3 | ローカルの回避策か、再利用できる型か | 1回だけか、2回以上か、一般化できるか |
 | 4 | その学びを支える証拠は何か | コミット、テスト件数、ログ、利用者の訂正 |
 | 5 | 何が失敗し、どこで行き止まりだと分かったか | 失敗した試行、捨てた案、修正の理由 |
+## AI エージェントの摩擦
+AI が作業したセッションでは、次の問いも事実に対して答える。
+| # | 問い | 見るもの |
+|---|---|---|
+| 6 | 証拠なしに決めた前提は何か | 誰が、いつ、どの版で確認したか |
+| 7 | ツール出力や環境に騙された箇所は何か | 文字化け、キャッシュ、古い index、部分的な成功、大きな出力 |
+| 8 | どの検査が先に捕まえるべきだったか | `scripts/`、`tests/`、`docs_check.py` にできるか |
+| 9 | 次のセッションが失う文脈は何か | `AGENTS.md`、スキル、ADR、issue のどこへ移すか |
+| 10 | 「テストが通った」を「実機で確認した」と混同していないか | 未確認を残したか |
+| 11 | 利用者の訂正、停止、繰り返しはどこで起きたか | スキルの trigger、不足、誤り、過剰指定、過少指定のどれか |
+| 12 | 大きなツール出力や圧縮で失った文脈は何か | 再利用しなかった出力、読み直した回数 |
+スキルを使って手戻りが出たら、`trigger`、`missing guidance`、`wrong guidance`、`over-specification`、`under-specification`、`missing tool` のどれかに分類する。
+分類ごとに、`SKILL.md` の直す文を1つ書く。
+「気をつける」で終わらせない。
+
+## 摩擦記録
+摩擦は、証拠とコスト、原因ラベル1つ、チケット大の修正、書かない選択の4つで1件にする。
+人を特定せず、秘密、実データ、件名、本文、宛先、実パスを書かない。
 
 ## 学びの分類
 
@@ -92,9 +111,9 @@ python3 scripts/docs_check.py
 
 ## 完了条件
 
-- 5問すべてに答えている。
+- 5問と AI エージェントの問いに答えている。
 - 学びが `local`、`reusable`、`retire` のどれかに分かれている。
 - `reusable` の行き先が1か所に決まっている。
 - 次の行動に完了条件と期限がある。無い場合は理由がある。
-- `python3 scripts/docs_check.py` が通る。
+- `python3 scripts/check_retrospective.py --latest` と `docs_check.py` が通る。パッケージ前は `--require-covers` も通る。
 - 実データ、実パス、秘密が入っていない。

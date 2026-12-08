@@ -132,6 +132,37 @@ def deep_merge(base: dict[str, Any], extra: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+LEGACY_IDENTITY_DOMAIN_KEYS = {
+    "internal": ("internal_domains", "internal_domain"),
+    "customer": ("customer_domains",),
+    "partner": ("partner_domains",),
+}
+
+
+def migrate_legacy_identity(config: dict[str, Any]) -> dict[str, Any]:
+    """旧形式の相手分類ドメインを、値が空のときだけ *_values へ移す。"""
+    identity = config.get("identity")
+    if not isinstance(identity, dict):
+        return config
+    for group, legacy_keys in LEGACY_IDENTITY_DOMAIN_KEYS.items():
+        new_key = f"{group}_values"
+        current = identity.get(new_key)
+        if isinstance(current, list) and any(str(value).strip() for value in current):
+            continue
+        for legacy in legacy_keys:
+            value = identity.get(legacy)
+            if isinstance(value, str):
+                values = [value] if value.strip() else []
+            elif isinstance(value, list):
+                values = [str(item) for item in value if str(item).strip()]
+            else:
+                continue
+            if values:
+                identity[new_key] = values
+                break
+    return config
+
+
 def _site_path(root: Path) -> Path | None:
     candidates = [
         root / "site" / "config.json",
@@ -175,6 +206,7 @@ def load_config(
         if site is not None and site.resolve() != chosen_path.resolve():
             config = deep_merge(config, _read_json(site))
 
+    config = migrate_legacy_identity(config)
     config = expand(config)
     config = apply_client_setup_env(config)
     workflow = config.setdefault("workflow", {})

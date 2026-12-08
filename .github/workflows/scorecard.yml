@@ -17,6 +17,10 @@ jobs:
       security-events: write
       id-token: write
       contents: read
+      issues: read
+      pull-requests: read
+      checks: read
+      actions: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -30,6 +34,9 @@ jobs:
           publish_results: true
 
       - name: Upload results
+        # この非公開リポジトリでは GitHub Advanced Security がないため code scanning を有効にできない。
+        # 解析は続け、code scanning を有効にしたときにこの手順が動くようにする。
+        continue-on-error: true
         uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4
         with:
           sarif_file: results.sarif

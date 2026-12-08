@@ -318,6 +318,10 @@ class TriageTest(unittest.TestCase):
         self.assertEqual(one["meta"]["display"]["summaries_days"], 1)
         self.assertEqual(wide["meta"]["display"]["summaries_days"], 30)
         self.assertLess(one["counts"]["threads"], wide["counts"]["threads"])
+        for panel in (one["brief"], one["weekly"]):
+            self.assertEqual(panel["status"], "fallback")
+            self.assertIsNone(panel["notice"])
+            self.assertEqual(panel["unknowns"], [])
 
 
 class ThreadEffortTest(unittest.TestCase):
@@ -372,6 +376,35 @@ class ThreadEffortTest(unittest.TestCase):
         self.assertEqual(first["effort_source"], "manual")
         self.assertEqual(second["effort_source"], "model")
         self.assertEqual(second["effort_minutes"], 15)
+
+    def test_merge_thread_records_alias_and_conflict_resets_status(self):
+        triage.set_thread_status(self.config, "t1", "done")
+        triage.set_thread_status(self.config, "t2", "spam")
+        state, conflict = triage.merge_thread_records(
+            self.config, ["t2"], "t1", ["mail:aaa", "mail:bbb"]
+        )
+        self.assertTrue(conflict)
+        self.assertEqual(triage.resolve_thread_id(state, "t2"), "t1")
+        self.assertEqual(triage.thread_status_of(state, "t2"), "active")
+        self.assertEqual(triage.message_thread_map(state)["mail:aaa"], "t1")
+        self.assertEqual(triage.message_thread_map(state)["mail:bbb"], "t1")
+
+    def test_merge_thread_records_keeps_same_status(self):
+        triage.set_thread_status(self.config, "t1", "done")
+        triage.set_thread_status(self.config, "t2", "done")
+        state, conflict = triage.merge_thread_records(
+            self.config, ["t2"], "t1", []
+        )
+        self.assertFalse(conflict)
+        self.assertEqual(triage.thread_status_of(state, "t1"), "done")
+        self.assertEqual(triage.thread_status_of(state, "t2"), "done")
+
+    def test_message_threads_survive_reload(self):
+        triage.set_message_threads(self.config, {"mail:aaa": "mail:thread:split"})
+        state = triage.load(self.config)
+        self.assertEqual(triage.message_thread_map(state)["mail:aaa"], "mail:thread:split")
+        triage.clear_message_threads(self.config, ["mail:aaa"])
+        self.assertEqual(triage.message_thread_map(triage.load(self.config)), {})
 
     def test_apply_effort_uses_stored_minutes_when_model_is_gone(self):
         triage.set_thread_effort(self.config, "mail:thread:001", model_id="consult")

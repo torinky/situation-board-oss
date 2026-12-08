@@ -1,0 +1,181 @@
+---
+status: active
+type: reference
+owner: torinky
+updated: 2026-12-05
+applies_to: v0.1.50
+supersedes: []
+superseded_by: null
+---
+
+# エアギャップ検証ログ
+
+## 1. 目的
+
+エアギャップ先の Windows で、セットアップ、更新、起動、メール取得、AI、画面のどこが動き、どこで止まったかを、あとから1つの束で説明できるようにする。
+担当者が変わっても、同じログから同じ判断ができることを目的とする。
+
+この文書のログは、通常の `last-run.json` と `events.jsonl` を置き換えない。
+エアギャップの確認に必要な項目だけを、安定した名前と形で別に残す。
+
+## 2. ファイル
+
+| ファイル | 書くもの | 更新 |
+|---|---|---|
+| `logs/airgap-setup.json` | 直近のセットアップまたは更新の結果 | `install.py` と `update.py` が上書き |
+| `logs/airgap-latest.json` | 直近の起動環境と、各段階の最後の結果 | アプリが起動時と各段階の終了時に上書き |
+| `logs/airgap-history.jsonl` | セットアップ、更新、起動、画面、メール、AI、設定、環境確認、終了の履歴 | 1行1イベントで追記 |
+
+3つとも持ち帰り zip に入れる。
+`airgap-history.jsonl` は 1 MB で1世代だけ退避する。`airgap-latest.json` と `airgap-setup.json` は上書きする。
+
+## 3. 共通の形
+
+```json
+{
+  "schema": 1,
+  "ts": "2026-12-02T09:00:00+09:00",
+  "event": "airgap.startup",
+  "result": "ok",
+  "reason": null,
+  "app_version": "0.1.50",
+  "profile": "standalone",
+  "runtime": "embedded",
+  "os": {"name": "Windows", "build": "22631", "arch": "64"},
+  "duration_ms": 1200,
+  "details": {}
+}
+```
+
+- `schema` はこの形の版。項目を足すときは上げる。消すときは上げて、読み手が判断できるようにする。
+- `result` は `ok`、`warn`、`fail`、`skip` のどれか。
+- `reason` は自由文にせず、下の理由コードから選ぶ。例外のメッセージは入れない。
+- `profile` は `standalone`、`client-setup`、`unknown` のどれか。
+- `runtime` は `embedded`、`edgeai`、`system`、`unknown` のどれか。
+- `os.build` は Windows のビルド番号だけ。ホスト名とユーザー名は入れない。
+- `duration_ms` はミリ秒の整数。測れないときは `null` にする。
+- `details` はイベントごとの項目だけを持つ。
+
+## 4. イベントと項目
+
+| イベント | 主な `details` | 分かること |
+|---|---|---|
+| `airgap.setup` | `mode`（`first_install`、`same_version`、`update`）、`from_version`、`to_version`、`configure_required`、`configure_opened`、`selftest`、`current_written`、`launcher_written` | 初回か同版か更新か、CUI の設定対話が開いたか、自己テストが通ったか |
+| `airgap.update` | `from_version`、`to_version`、`manifest_schema`、`manifest_sha256_prefix`、`zip_sha256_prefix`、`signature`、`profile_selected`、`backup_created`、`rollback_available`、`current_before`、`current_after` | どの版からどの版へ、どの profile で、署名の有無、設定の退避、切り替えの前後 |
+| `airgap.startup` | `port`、`port_available`、`bind`、`second_instance`、`startup_ms`、`view_source`、`item_count` | 空きポートで起動したか、既存の画面に繋いだか、表示データの出所と件数 |
+| `airgap.window` | `mode`（`app`、`browser`、`none`）、`browser`（`edge`、`chrome`、`default`、`none`）、`browser_version`、`webview2_version`、`reused_process` | アプリウィンドウで開いたか、既存プロセスに委譲したか、WebView2 があるか |
+| `airgap.mail` | `source`（`outlook`、`cache`、`dummy`）、`status`、`item_count`、`message_count`、`thread_count`、`folder_count`、`audit`（`window_days`、`folder_count`、`totals`）、`com_error`、`as_of` | Outlook から読めたか、キャッシュに落ちたか、COM の失敗種別、取得監査の件数 |
+| `airgap.ai` | `enabled`、`task`、`status`、`fallback_reason`、`latency_ms`、`calls` | AI を使ったか、どの処理で、何に落ちたか |
+| `airgap.config` | `missing_keys_count`、`unknown_keys_count`、`missing_sections`、`backup_created` | 更新後に追加された設定の数、未知のキーの数、退避の有無 |
+| `airgap.doctor` | `summary`、`checks`（`com`、`mcp`、`ai`、`shared`、`permissions` の `status` と `reason`） | 環境確認のどこが GO、WARN、NO-GO か |
+| `airgap.shutdown` | `uptime_s`、`reason` | 正常終了か、強制終了か |
+
+`airgap.setup` は `install.py` と `update.py` が書く。
+`airgap.update` は `update.py` が書く。
+それ以外はアプリが書く。
+同じ起動中に同じイベントが複数回起きるときは、`airgap-history.jsonl` には全部を残し、`airgap-latest.json` には最後だけを残す。
+
+`airgap.mail` の `item_count` と `message_count` はメールの通数の合計、`thread_count` はスレッド数である。
+`audit` は取得監査の要約で、`window_days`、フォルダ数、件数の合計だけを持つ。
+フォルダの実パス、表示名、件名、本文、アドレスは持たない。
+P6.5 の個別操作（`open_mail`、`open_event`、`settings_apply`、`classify`、`summary`、`search_filter`、`search_ime`、`thread_decision`）は `events.jsonl` と `outlook-diagnostics.jsonl` に残す。
+`airgap-latest.json` には入れない。
+
+## 5. 理由コード
+
+自由文を避けるため、次のコードを使う。
+
+- 画面: `edge_missing`、`chrome_missing`、`browser_missing`、`webview2_missing`、`app_window_failed`、`browser_fallback`
+- 起動: `port_in_use`、`bind_failed`、`second_instance`、`startup_timeout`
+- メール: `outlook_not_running`、`com_timeout`、`com_guard`、`com_permission`、`outlook_profile_missing`、`folder_missing`、`cache_used`
+- AI: `ai_disabled`、`endpoint_unreachable`、`timeout`、`invalid_json`、`fallback_rule`
+- 更新: `manifest_missing`、`manifest_unreachable`、`manifest_schema_mismatch`、`version_same`、`downgrade_refused`、`profile_mismatch`、`hash_mismatch`、`signature_missing`、`signature_invalid`、`install_failed`、`current_unchanged`、`shared_manifest_changed`
+- 設定: `defaults_missing`、`unknown_keys_present`、`missing_keys_present`、`backup_failed`
+- 環境: `doctor_nogo`、`doctor_warn`
+
+複数の理由があるときは、最初に止めた理由を `reason` にし、残りは `details.related_reasons` に入れる。
+
+## 6. `airgap-latest.json` の形
+
+```json
+{
+  "schema": 1,
+  "generated_at": "2026-12-02T09:00:00+09:00",
+  "app_version": "0.1.50",
+  "profile": "standalone",
+  "runtime": "embedded",
+  "os": {"name": "Windows", "build": "22631", "arch": "64"},
+  "features": {
+    "edge": {"present": true, "version": "..."},
+    "chrome": {"present": false, "version": null},
+    "webview2": {"present": true, "version": "..."},
+    "outlook": {"present": true, "version": null},
+    "python": {"version": "3.11.9", "pywin32": "..."}
+  },
+  "last_setup": {},
+  "last_update": {},
+  "last_startup": {},
+  "last_window": {},
+  "last_mail": {},
+  "last_ai": {},
+  "last_config": {},
+  "last_doctor": {},
+  "checks": {
+    "setup_ok": true,
+    "window_ok": true,
+    "mail_ok": true,
+    "ai_ok": true,
+    "update_ok": true,
+    "rollback_ok": true
+  }
+}
+```
+
+`features` は有無と版だけを持つ。実行ファイルのパスは入れない。
+`checks` は、その項目をまだ試していないときは `null` にする。`false` と「未実施」を混ぜない。
+
+## 7. プライバシー
+
+- 実パス、UNC パス、共有フォルダ名、ホスト名、ユーザー名、メールアドレス、件名、本文、宛先、下書き、API キー、トークンを入れない。
+- 実装の観測ログ（分類の判断、AI の適用、キャッシュ、プロンプト版）も、件数、真偽値、理由コード、ハッシュ、版だけにする。
+- `site/config.json` の値と `ai-cache.json` を入れない。
+- 設定の不足は件数と節名までにする。未知のキー名は、利用者が付けた名前を含みうるので件数だけにする。
+- 例外はクラス名と理由コードまでにする。例外メッセージ、標準出力、標準エラーを入れない。
+- `airgap-history.jsonl` も `_scrub` と `_redact` を通す。ただし、そもそも入れない項目を設計で減らす。
+- ログの書き込みに失敗しても、起動、更新、メール取得を止めない。`app.log` に例外クラスだけを残す。
+
+## 8. 検証の手順
+
+エアギャップ先から持ち帰ったら、次の順で見る。
+
+1. `airgap-setup.json` の `mode`、`profile`、`selftest`、`current_written` を見る。
+2. `airgap-latest.json` の `checks` で、未実施と失敗を分ける。
+3. `last_window.mode` が `app` か、`browser` に落ちた理由は何かを見る。
+4. `last_mail.source` と `com_error` を見る。`cache` なら `as_of` の古さを見る。
+5. `last_ai.status` を見る。`disabled` と `fallback` を分ける。
+6. `last_config.missing_keys_count` と `unknown_keys_count` を見る。
+7. `last_update` の `signature`、`hash`、`current_before`、`current_after` を見る。
+8. 失敗があれば `airgap-history.jsonl` の時系列で、最初に止まった場所を確認する。
+
+## 9. 実装
+
+- `src/situation_board/airgap_log.py`
+  - `record_home(home, event, result, reason, details, duration_ms)` で `airgap-history.jsonl` と `airgap-latest.json` を更新する。
+  - `record(config, ...)` は設定からホームを決めて `record_home` を呼ぶ。
+  - `environment_for_home(home)` と `environment(config)` で OS、profile、runtime、features を集める。
+  - `write_setup(home, payload)` と `read_setup(home)` で `airgap-setup.json` を扱う。
+- `packaging/install.py` と `packaging/update.py`
+  - `write_airgap_setup` と `write_airgap_update` で `airgap-setup.json` と `airgap.update` を書く。実パスを入れない。
+- `src/situation_board/server.py`
+  - 起動、画面を開く、メール取得、AI、設定保存、環境確認、終了の各点で `record` を呼ぶ。
+- `src/situation_board/logging_util.py`
+  - `bundle_logs` に3ファイルを入れる。`README.txt` に説明を足す。
+- テストは `tests/test_airgap_log.py`、`tests/test_package.py`、`tests/test_update.py`、`tests/test_server.py` に置く。
+  - 3ファイルの形、イベント名、理由コード、`checks` の `null` と `false` の区別。
+  - パス、URL、メールアドレス、件名、本文、API キーが入らないこと。
+  - 書き込み失敗でも起動が続くこと。
+  - バンドルに入ること。
+
+この設計は ADR-0116 に記録する。
+実装は #56 で行った。
+エアギャップ実機での確認は未実施である。

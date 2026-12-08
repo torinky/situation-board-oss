@@ -51,11 +51,20 @@ jobs:
       - name: Check mock
         run: python scripts/check_mock.py
 
+      - name: Check UI text
+        run: python scripts/check_ui_text.py
+
+      - name: Check UI state
+        run: python scripts/check_ui_state.py
+
       - name: Build mock
         run: python scripts/build_mock.py
 
       - name: Check docs
         run: python scripts/docs_check.py
+
+      - name: Check retrospective
+        run: python scripts/check_retrospective.py --latest
 
       - name: Check AI harness
         run: python scripts/check_harness.py

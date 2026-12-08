@@ -19,7 +19,7 @@ superseded_by: null
 - 製品: Windows 10/11、標準ユーザー、ネットワークなし、Outlook Classic。
 - 開発の主環境: Windows 11 と Python 3.14。
 - macOS: Python 3.10 以上。開発用であり、製品の動作対象ではない。
-- 配布: Windows のビルド機で `scripts\build.cmd` を実行する。既定は standalone。
+- 配布: Windows のビルド機で `scripts\build.cmd` を実行する。既定は client-setup と standalone の両方。
 
 開発の主環境は Windows ネイティブである。
 clone は NTFS 上に置き、`core.autocrlf=false`、`core.symlinks=true` を設定する。

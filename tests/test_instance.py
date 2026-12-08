@@ -12,6 +12,7 @@ from situation_board.instance import (
     InstanceLock,
     clear_endpoint,
     read_endpoint,
+    read_endpoint_data,
     wait_endpoint,
     write_endpoint,
 )
@@ -31,6 +32,15 @@ class InstanceLockTest(unittest.TestCase):
             self.assertTrue(second.acquire())
             second.release()
 
+    def test_release_removes_lock_file_on_windows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "instance.lock"
+            lock = InstanceLock(path)
+            self.assertTrue(lock.acquire())
+            lock.release()
+            if os.name == "nt":
+                self.assertFalse(path.exists())
+
     def test_release_is_idempotent(self):
         with tempfile.TemporaryDirectory() as tmp:
             lock = InstanceLock(Path(tmp) / "instance.lock")
@@ -45,14 +55,35 @@ class EndpointTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "instance.json"
             url = "http://127.0.0.1:8765/?token=test"
-            write_endpoint(path, url)
+            write_endpoint(path, url, "0.1.52")
             self.assertEqual(read_endpoint(path), url)
+            data = read_endpoint_data(path)
+            self.assertEqual(data["version"], "0.1.52")
+            self.assertEqual(data["pid"], os.getpid())
             if os.name != "nt":
                 mode = stat.S_IMODE(path.stat().st_mode)
                 self.assertEqual(mode, 0o600)
             clear_endpoint(path)
             self.assertEqual(read_endpoint(path), "")
+            self.assertEqual(read_endpoint_data(path), {})
             clear_endpoint(path)
+
+    def test_old_file_without_version_reads_empty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "instance.json"
+            path.write_text(
+                '{"pid": 1, "url": "http://127.0.0.1:1/?token=x"}',
+                encoding="utf-8",
+            )
+            self.assertEqual(read_endpoint(path), "http://127.0.0.1:1/?token=x")
+            self.assertEqual(read_endpoint_data(path).get("version"), None)
+
+    def test_broken_file_is_empty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "instance.json"
+            path.write_text("{broken", encoding="utf-8")
+            self.assertEqual(read_endpoint(path), "")
+            self.assertEqual(read_endpoint_data(path), {})
 
     def test_wait_returns_written_url(self):
         with tempfile.TemporaryDirectory() as tmp:

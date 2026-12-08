@@ -70,13 +70,14 @@ PYTHONPATH=src python3 -m situation_board logs --bundle
 どちらも、展開先の `setup.cmd` から導入する。管理者権限は要らない。
 
 Windows のビルド機では `scripts\build.cmd` を使う。
-引数なしで standalone を作り、runtime の Python は `EDGEAI_HOME`、`%LOCALAPPDATA%\EdgeAI`、ビルド機の Python の順に探す。
+引数なしで client-setup と standalone の両方を作り、runtime の Python は `EDGEAI_HOME`、`%LOCALAPPDATA%\EdgeAI`、ビルド機の Python の順に探す。
 ビルド機の Python を使うときは、`build\runtime-src` に複製した領域にだけ pywin32 を入れる。
-client-setup の zip も要るときは `-Profile all` を付ける。
+片方だけ要るときは `-Profile standalone` または `-Profile client-setup` を付ける。
 
 ```bat
 scripts\build.cmd
-scripts\build.cmd -Profile all -ClientSetupZip C:\path\to\client-setup.zip
+scripts\build.cmd -ClientSetupZip C:\path\to\client-setup.zip
+scripts\build.cmd -Profile standalone
 ```
 
 Linux / macOS ではテストまで行える。runtime の作成には client-setup の zip が要る。

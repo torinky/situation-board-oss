@@ -132,6 +132,30 @@ class CopyAppTest(unittest.TestCase):
                 install.copy_app(new, target, force=False, reuse=False)
 
 
+class ConfigDefaultsTest(unittest.TestCase):
+    def test_copies_release_defaults_to_home(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            app = root / "app"
+            (app / "config").mkdir(parents=True)
+            (app / "config" / "config.example.json").write_text("{}", encoding="utf-8")
+            home.mkdir()
+            self.assertTrue(install.write_config_defaults(home, app))
+            self.assertEqual(
+                (home / "config-defaults.json").read_text(encoding="utf-8"),
+                "{}",
+            )
+
+    def test_missing_example_is_not_fatal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            app = Path(tmp) / "app"
+            home.mkdir()
+            app.mkdir()
+            self.assertFalse(install.write_config_defaults(home, app))
+
+
 class RunCommandEncodingTest(unittest.TestCase):
     def test_reads_utf8_child_output(self):
         env = os.environ.copy()

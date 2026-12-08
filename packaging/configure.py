@@ -258,7 +258,7 @@ def valid_url(value: str) -> bool:
     return value.startswith(("http://", "https://")) and " " not in value
 
 
-def load_config(path: Path) -> dict[str, Any]:
+def _read_config(path: Path) -> dict[str, Any]:
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
@@ -266,6 +266,51 @@ def load_config(path: Path) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise SystemExit(f"設定の形式が不正です: {path}")
     return value
+
+
+def _deep_merge(base: dict[str, Any], extra: dict[str, Any]) -> dict[str, Any]:
+    out = dict(base)
+    for key, value in extra.items():
+        if key in out and isinstance(out[key], dict) and isinstance(value, dict):
+            out[key] = _deep_merge(out[key], value)
+        else:
+            out[key] = value
+    return out
+
+
+def app_release_src(home: Path) -> Path | None:
+    """導入先で動いている版の app/src を返す。
+
+    配布物は releases/<版>/app/src に置く。current.txt が古いときは
+    新しい版の app/src を使う。退避の前に import 元を決めるために使う。
+    """
+    return app_src_for(home)
+
+
+def defaults_path_for(home: Path) -> Path | None:
+    """既定値のファイルを返す。導入先、現行リリース、開発木の順に見る。"""
+    candidates = [home / "config-defaults.json"]
+    src = app_release_src(home)
+    if src is not None:
+        candidates.append(src.parent / "config" / "config.example.json")
+    candidates.append(Path(__file__).resolve().parents[1] / "config" / "config.example.json")
+    for path in candidates:
+        if path.is_file():
+            return path
+    return None
+
+
+def load_config(path: Path, home: Path | None = None) -> dict[str, Any]:
+    """保存済み設定に、既定値を下敷きにして返す。
+
+    古い設定に新しいキーが無くても、configure の質問と保存が
+    既定値を使えるようにする。利用者が保存した未知のキーは残す。
+    """
+    user = _read_config(path)
+    defaults = defaults_path_for(home) if home is not None else None
+    if defaults is None:
+        return user
+    return _deep_merge(_read_config(defaults), user)
 
 
 def write_config(path: Path, data: dict[str, Any], *, backup: bool = True) -> Path | None:
@@ -601,9 +646,7 @@ def ask_settings(data: dict[str, Any], home: Path | None = None) -> dict[str, An
         [str(x) for x in detected.get("names", [])]
         or [str(x) for x in identity.get("me_names", ["自分"])],
     )
-    existing_internal = [str(x) for x in identity.get("internal_domains", [])]
-    if not existing_internal and identity.get("internal_domain"):
-        existing_internal = [str(identity.get("internal_domain"))]
+    existing_internal = [str(x) for x in identity.get("internal_values", [])]
     internal_candidates = domains_from_emails(me_emails)
     for domain in existing_internal:
         value = str(domain or "").strip().lower()
@@ -615,12 +658,12 @@ def ask_settings(data: dict[str, Any], home: Path | None = None) -> dict[str, An
     )
     customer_domains = ask_domains(
         "顧客ドメイン（複数可。例: customer-a.example; customer-b.example）",
-        [str(x) for x in identity.get("customer_domains", [])],
+        [str(x) for x in identity.get("customer_values", [])],
     )
     customer_names = ask_list("顧客の表示名（複数可。読点・カンマ区切り）", [str(x) for x in identity.get("customer_names", ["顧客A"])])
     partner_domains = ask_domains(
         "パートナー会社のドメイン（複数可。2社なら a-partner.example; b-partner.example）",
-        [str(x) for x in identity.get("partner_domains", [])],
+        [str(x) for x in identity.get("partner_values", [])],
     )
     partner_names = ask_list("パートナー会社の表示名（複数可。例: A社、B社）", [str(x) for x in identity.get("partner_names", [])])
     if partner_domains or partner_names:
@@ -637,15 +680,14 @@ def ask_settings(data: dict[str, Any], home: Path | None = None) -> dict[str, An
     updates["identity"] = {
         "me_emails": me_emails,
         "me_names": me_names,
-        "internal_domains": internal_domains,
-        "customer_domains": customer_domains,
+        "internal_values": internal_domains,
+        "customer_values": customer_domains,
         "customer_names": customer_names,
-        "partner_domains": partner_domains,
+        "partner_values": partner_domains,
         "partner_names": partner_names,
         "internal_names": internal_names,
         "team_emails": team_emails,
         "team_names": team_names,
-        "internal_domain": internal_domains[0] if internal_domains else "",
     }
 
     print()
@@ -809,17 +851,10 @@ def data_dir_for(home: Path, data: dict[str, Any]) -> Path:
 
 
 def reset_runtime(data_dir: Path) -> tuple[Path | None, list[str]]:
-    """表示データとAIキャッシュを削除せず、reset-日時のフォルダへ移す。"""
-    names = ("view.json", "mail-cache.json", "ai-cache.json", "ai-profile.json", "ai-fit.json")
-    existing = [name for name in names if (data_dir / name).is_file()]
-    if not existing:
-        return None, []
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    target = data_dir / f"reset-{stamp}"
-    target.mkdir(parents=True, exist_ok=True)
-    for name in existing:
-        shutil.move(str(data_dir / name), str(target / name))
-    return target, existing
+    """表示データを削除せず、reset-日時のフォルダへ移す。"""
+    from situation_board.maintenance import reset_display_data
+
+    return reset_display_data(data_dir)
 
 
 def summarize(data: dict[str, Any]) -> None:
@@ -872,9 +907,9 @@ def summarize(data: dict[str, Any]) -> None:
         "相手:    "
         f"自分 {len(identity.get('me_emails', []))}件 / "
         f"チーム {len(identity.get('team_emails', []))}件 / "
-        f"社内 {len(identity.get('internal_domains', []))}ドメイン / "
-        f"顧客 {len(identity.get('customer_domains', []))}ドメイン・{len(identity.get('customer_names', []))}名 / "
-        f"パートナー {len(identity.get('partner_domains', []))}ドメイン・{len(identity.get('partner_names', []))}名"
+        f"社内 {len(identity.get('internal_values', []))}ドメイン / "
+        f"顧客 {len(identity.get('customer_values', []))}ドメイン・{len(identity.get('customer_names', []))}名 / "
+        f"パートナー {len(identity.get('partner_values', []))}ドメイン・{len(identity.get('partner_names', []))}名"
     )
 
 
@@ -929,7 +964,13 @@ def main(argv: list[str] | None = None) -> int:
         print("先に setup.cmd を実行してください。", file=sys.stderr)
         return 1
 
-    data = load_config(path)
+    # 表示データのリセットはアプリ本体と同じ処理を使う。
+    app_src = app_release_src(home)
+    if app_src is not None and app_src.is_dir() and str(app_src) not in sys.path:
+        sys.path.insert(0, str(app_src))
+
+    raw_data = _read_config(path)
+    data = load_config(path, home=home)
     print()
     print("SituationBoard 設定案内")
     print("このアプリは、メールを読むだけで、送信・削除・移動はしません。")
@@ -955,7 +996,9 @@ def main(argv: list[str] | None = None) -> int:
     if backup:
         print(f"前の設定:   {backup}")
     mode = "always" if args.write_user_env else "never" if args.no_write_user_env else "ask"
-    sync_client_setup_env(merged, home, mode=mode)
+    # 既定値はユーザー環境変数の保存対象にしない。利用者が設定した値だけを使う。
+    env_data = merge(raw_data, updates)
+    sync_client_setup_env(env_data, home, mode=mode)
     print()
     print("== 表示データの初期化 ==")
     print("メールそのものは消えません。表示用のデータとAIキャッシュだけを退避します。")

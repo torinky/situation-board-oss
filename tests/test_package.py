@@ -33,6 +33,7 @@ def build_package(
         "--out-dir",
         str(out_dir),
         "--skip-tests",
+        "--skip-retrospective",
     ]
     if runtime_dir is not None:
         args.extend(["--runtime-dir", str(runtime_dir)])
@@ -177,6 +178,11 @@ class PackageTests(unittest.TestCase):
             "setup.cmd",
             "configure.py",
             "configure.cmd",
+            "update.py",
+            "app_control.py",
+            "launcher.py",
+            "splash.py",
+            "icon.ico",
             "manifest.json",
             "app/run.py",
             "app/src/situation_board/__main__.py",
@@ -233,7 +239,15 @@ class PackageTests(unittest.TestCase):
         self.assertTrue((home / "site" / "config.json").is_file())
         self.assertTrue((home / "data").is_dir())
         self.assertTrue((home / "logs").is_dir())
-        for name in ("launcher.cmd", "rollback.cmd", "verify.cmd", "configure.cmd"):
+        for name in (
+            "launcher.cmd",
+            "SituationBoard.cmd",
+            "stop.cmd",
+            "rollback.cmd",
+            "verify.cmd",
+            "configure.cmd",
+            "update.cmd",
+        ):
             path = home / name
             self.assertTrue(path.is_file(), name)
             data = path.read_bytes()
@@ -243,6 +257,19 @@ class PackageTests(unittest.TestCase):
             self.assertNotIn(b"\n", data.replace(b"\r\n", b""), name)
         self.assertTrue((home / "tools" / "install.py").is_file())
         self.assertTrue((home / "tools" / "configure.py").is_file())
+        self.assertTrue((home / "tools" / "update.py").is_file())
+        self.assertTrue((home / "tools" / "app_control.py").is_file())
+        self.assertTrue((home / "tools" / "launcher.py").is_file())
+        self.assertTrue((home / "tools" / "splash.py").is_file())
+        self.assertTrue((home / "icon.ico").is_file())
+        launcher = (home / "launcher.cmd").read_text(encoding="ascii")
+        self.assertIn("app_control.py", launcher)
+        self.assertIn("--prepare", launcher)
+        airgap = json.loads((home / "logs" / "airgap-setup.json").read_text(encoding="utf-8"))
+        self.assertEqual(airgap["event"], "airgap.setup")
+        self.assertEqual(airgap["details"]["mode"], "first_install")
+        self.assertNotIn(str(home), json.dumps(airgap, ensure_ascii=False))
+        self.assertEqual((home / ".needs-configure").read_text(encoding="utf-8").strip(), "first")
         site = json.loads((home / "site" / "config.json").read_text(encoding="utf-8"))
         # macOS の一時ディレクトリは /var が /private/var への symlink なので、
         # 導入側が解決したパスと比較する。
@@ -305,6 +332,7 @@ class PackageTests(unittest.TestCase):
         self.assertEqual(second.returncode, 0, second.stderr)
         self.assertTrue(marker.is_file())
         self.assertIn("複写を飛ばします", second.stdout)
+        self.assertFalse((home / ".needs-configure").exists())
 
         records = [
             json.loads(path.read_text(encoding="utf-8"))
@@ -315,6 +343,22 @@ class PackageTests(unittest.TestCase):
         forced = run_install(self.pkg, home, "--no-selftest", "--force")
         self.assertEqual(forced.returncode, 0, forced.stderr)
         self.assertFalse(marker.is_file())
+
+    def test_configure_flag_writes_marker_on_same_version(self):
+        home = self.base / "home-configure"
+        self.assertEqual(run_install(self.pkg, home, "--no-selftest").returncode, 0)
+        (home / ".needs-configure").unlink()
+        again = run_install(self.pkg, home, "--no-selftest", "--configure")
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertEqual((home / ".needs-configure").read_text(encoding="utf-8").strip(), "forced")
+
+    def test_setup_cmd_configures_only_with_marker(self):
+        text = (self.pkg / "setup.cmd").read_text(encoding="ascii")
+        self.assertIn(".needs-configure", text)
+        self.assertIn("configure.cmd", text)
+        self.assertIn("--configure", text)
+        self.assertIn("Settings can be changed", text)
+        self.assertNotIn("if exist \"%LOCALAPPDATA%\\SituationBoard\\configure.cmd\"", text)
 
     def test_older_version_without_force_does_not_switch_back(self):
         home = self.base / "home-downgrade"
@@ -331,7 +375,14 @@ class PackageTests(unittest.TestCase):
     def test_generated_cmd_home_argument_has_no_trailing_backslash(self):
         home = self.base / "home-cmd-args"
         self.assertEqual(run_install(self.pkg, home, "--no-selftest").returncode, 0)
-        for path in (home / "configure.cmd", home / "rollback.cmd", self.pkg / "configure.cmd"):
+        for path in (
+            home / "configure.cmd",
+            home / "rollback.cmd",
+            home / "launcher.cmd",
+            home / "SituationBoard.cmd",
+            home / "stop.cmd",
+            self.pkg / "configure.cmd",
+        ):
             text = path.read_text(encoding="ascii")
             self.assertIn('if "%SB_HOME:~-1%"=="\\" set "SB_HOME=%SB_HOME:~0,-1%"', text, path.name)
             for line in text.splitlines():
@@ -339,6 +390,57 @@ class PackageTests(unittest.TestCase):
                     continue
                 self.assertIn('--home "%SB_HOME%"', line, path.name)
                 self.assertNotIn('--home "%SB_HOME%\\"', line, path.name)
+
+    def test_generated_cmd_paths_have_separator_after_home_strip(self):
+        home = self.base / "home-cmd-paths"
+        self.assertEqual(run_install(self.pkg, home, "--no-selftest").returncode, 0)
+        for name in ("launcher.cmd", "SituationBoard.cmd"):
+            text = (home / name).read_text(encoding="ascii")
+            self.assertIn('if "%SB_HOME:~-1%"=="\\" set "SB_HOME=%SB_HOME:~0,-1%"', text, name)
+            self.assertIn("%SB_HOME%\\current.txt", text, name)
+            self.assertIn("%SB_HOME%\\releases", text, name)
+        quiet = (home / "SituationBoard.cmd").read_text(encoding="ascii")
+        self.assertIn("pythonw.exe is missing", quiet)
+        diagnostic = (home / "launcher.cmd").read_text(encoding="ascii")
+        self.assertIn("pause >nul", diagnostic)
+
+    @unittest.skipUnless(sys.platform == "win32", "cmd.exe が必要")
+    def test_generated_launcher_cmd_passes_prepare_option(self):
+        home = self.base / "home-cmd-exec"
+        self.assertEqual(run_install(self.pkg, home, "--no-selftest").returncode, 0)
+        self.assertTrue((home / "current.txt").is_file(), "current.txt missing")
+        args_path = home / "args.json"
+        stub = home / "tools" / "app_control.py"
+        stub.write_text(
+            "import json, sys\n"
+            f"open({str(args_path)!r}, 'w', encoding='utf-8').write(json.dumps(sys.argv[1:]))\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        launcher = home / "launcher.cmd"
+        lines = []
+        for line in launcher.read_text(encoding="ascii").splitlines():
+            if line.startswith('set "PY='):
+                line = f'set "PY={sys.executable}"'
+            elif line.startswith('"%PY%" -m situation_board serve'):
+                line = "exit /b 0"
+            lines.append(line)
+        launcher.write_text("\r\n".join(lines) + "\r\n", encoding="ascii", newline="")
+        proc = subprocess.run(
+            ["cmd.exe", "/d", "/c", str(launcher)],
+            cwd=home,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        args = json.loads(args_path.read_text(encoding="utf-8"))
+        self.assertIn("--prepare", args)
+        self.assertNotIn("--prepare", args[args.index("--home") + 1])
+        self.assertEqual(Path(args[args.index("--home") + 1]).resolve(), home.resolve())
 
     def test_install_accepts_home_with_trailing_quote(self):
         home = self.base / "home-quoted"
@@ -382,6 +484,8 @@ class PackageTests(unittest.TestCase):
         proc = run_install(pkg2, home, "--no-selftest")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual((home / "current.txt").read_text(encoding="utf-8").strip(), "9.9.2")
+        self.assertFalse((home / ".needs-configure").exists())
+        self.assertTrue(list((home / "site").glob("config.json.bak-*")))
         site_after = json.loads(site_path.read_text(encoding="utf-8"))
         self.assertEqual(site_after.get("marker"), "keep")
         self.assertEqual((home / "data" / "marker.txt").read_text(encoding="utf-8"), "keep")
@@ -561,11 +665,19 @@ class PackageTests(unittest.TestCase):
         self.assertEqual(Path(site["environment"]["python"]), edgeai / "bin/python/python/python.exe")
         launcher = (home / "launcher.cmd").read_text(encoding="ascii")
         self.assertIn("%EDGEAI_HOME%\\bin\\python\\python\\python.exe", launcher)
-        self.assertIn("pythonw.exe", launcher)
-        self.assertIn("SB_QUIET", launcher)
+        self.assertNotIn("SB_QUIET", launcher)
+        self.assertIn("app_control.py", launcher)
+        self.assertIn("--prepare", launcher)
         self.assertNotIn("%SB_HOME%runtime\\", launcher)
         self.assertIn("PYTHONNOUSERSITE=1", launcher)
         self.assertNotIn('set "PY=python"', launcher)
+        quiet = (home / "SituationBoard.cmd").read_text(encoding="ascii")
+        self.assertIn("tools\\launcher.py", quiet)
+        self.assertIn('start "" /D "%SB_HOME%"', quiet)
+        self.assertNotIn("SB_QUIET", quiet)
+        self.assertTrue((home / "stop.cmd").is_file())
+        self.assertTrue((home / "tools" / "launcher.py").is_file())
+        self.assertTrue((home / "tools" / "splash.py").is_file())
         install_cmd = (pkg / "install.cmd").read_text(encoding="ascii")
         self.assertNotIn('set "PY=python"', install_cmd)
         self.assertIn("--edgeai-home", install_cmd)
@@ -617,8 +729,8 @@ class PackageTests(unittest.TestCase):
         latest = json.loads((out / "latest.json").read_text(encoding="utf-8"))
         self.assertEqual(set(latest["profiles"]), {"client-setup", "standalone"})
 
-    def test_default_profile_builds_standalone(self):
-        """引数なし（既定）で standalone ができ、client-setup だけのときは注意が出る。"""
+    def test_default_profile_builds_both(self):
+        """引数なし（既定）で client-setup と standalone の両方ができる。"""
         runtime = build_fake_runtime(self.base / "fake-runtime-default")
         out = self.base / "dist-default"
         proc = subprocess.run(
@@ -632,6 +744,7 @@ class PackageTests(unittest.TestCase):
                 "--runtime-dir",
                 str(runtime),
                 "--skip-tests",
+                "--skip-retrospective",
             ],
             cwd=ROOT,
             capture_output=True,
@@ -640,12 +753,11 @@ class PackageTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertIn("profiles=standalone ", proc.stdout)
+        self.assertIn("profiles=client-setup,standalone ", proc.stdout)
         self.assertTrue((out / "situation-board-9.9.7-standalone.zip").is_file())
-        self.assertFalse((out / "situation-board-9.9.7-client-setup.zip").is_file())
+        self.assertTrue((out / "situation-board-9.9.7-client-setup.zip").is_file())
         latest = json.loads((out / "latest.json").read_text(encoding="utf-8"))
-        self.assertEqual(set(latest["profiles"]), {"standalone"})
-        self.assertEqual(latest["profile"], "standalone")
+        self.assertEqual(set(latest["profiles"]), {"client-setup", "standalone"})
         self.assertNotIn("client-setup だけを作りました", proc.stdout)
 
         subset = subprocess.run(
@@ -661,6 +773,7 @@ class PackageTests(unittest.TestCase):
                 "--runtime-dir",
                 str(runtime),
                 "--skip-tests",
+                "--skip-retrospective",
             ],
             cwd=ROOT,
             capture_output=True,

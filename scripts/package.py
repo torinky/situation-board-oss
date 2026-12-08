@@ -4,7 +4,9 @@
     python3 scripts/package.py
     python3 scripts/package.py --version 20261111
     python3 scripts/package.py --version 0.1.1 --skip-tests
-    python3 scripts/package.py --profile client-setup   # 検証用に片方だけ。配布には不十分
+    python3 scripts/package.py                          # 既定は client-setup と standalone の両方
+    python3 scripts/package.py --profile client-setup   # client-setup だけ
+    python3 scripts/package.py --profile standalone     # standalone だけ
 
 出力:
     dist/situation-board-<版数>-client-setup.zip
@@ -36,7 +38,7 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 PACKAGE = "situation-board"
-DEFAULT_PROFILE = "standalone"
+DEFAULT_PROFILE = "all"
 PROFILES = ("client-setup", "standalone")
 RUNTIME_DIR = "runtime"
 RUNTIME_META = "runtime-meta.json"
@@ -57,6 +59,11 @@ ROOT_INCLUDE = [
     "setup.cmd",
     "configure.py",
     "configure.cmd",
+    "update.py",
+    "app_control.py",
+    "launcher.py",
+    "splash.py",
+    "icon.ico",
 ]
 IGNORE_NAMES = {
     "__pycache__",
@@ -201,17 +208,38 @@ def stage_tree(stage: Path, version: str, profile: str, runtime_dir: Path | None
             normalize_cmd(path)
 
 
-def run_precheck(version: str, skip_tests: bool, log) -> dict[str, Any]:
+def run_precheck(version: str, skip_tests: bool, skip_retrospective: bool, log) -> dict[str, Any]:
     env = dict(os.environ)
     env["PYTHONPATH"] = str(ROOT / "src")
     precheck: dict[str, Any] = {
         "tests": not skip_tests,
         "tests_passed": None,
         "tests_ran": None,
+        "ui_text": False,
         "compileall": False,
+        "retrospective": False,
     }
     log("開始: 事前検査")
     check_source_version(log)
+
+    if skip_retrospective:
+        precheck["retrospective"] = None
+        log("SKIP: 振り返りゲート（--skip-retrospective）")
+    else:
+        proc = subprocess.run(
+            [sys.executable, "scripts/check_retrospective.py", "--latest", "--require-covers"],
+            cwd=ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        precheck["retrospective"] = proc.returncode == 0
+        if proc.returncode != 0:
+            print((proc.stdout or "") + (proc.stderr or ""), file=sys.stderr)
+            raise SystemExit("振り返りが現在の変更を覆っていないため、パッケージを作りません。")
+        log("完了: 振り返り")
     if not skip_tests:
         proc = subprocess.run(
             [sys.executable, "-m", "unittest", "discover", "-s", "tests"],
@@ -232,6 +260,21 @@ def run_precheck(version: str, skip_tests: bool, log) -> dict[str, Any]:
         log(f"完了: テスト {precheck['tests_ran']} 件")
     else:
         log("SKIP: テスト（--skip-tests）")
+
+    proc = subprocess.run(
+        [sys.executable, "scripts/check_ui_text.py", "--strict"],
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    precheck["ui_text"] = proc.returncode == 0
+    if proc.returncode != 0:
+        print((proc.stdout or "") + (proc.stderr or ""), file=sys.stderr)
+        raise SystemExit("UI テキストの検査が失敗したため、パッケージを作りません。")
+    log("完了: UI テキスト")
 
     proc = subprocess.run(
         [sys.executable, "-m", "compileall", "-q", "src"],
@@ -350,6 +393,11 @@ def verify_zip(out: Path) -> dict[str, Any]:
             "setup.cmd",
             "configure.py",
             "configure.cmd",
+            "update.py",
+            "app_control.py",
+            "launcher.py",
+            "splash.py",
+            "icon.ico",
             "README.md",
             "app/run.py",
         }
@@ -421,12 +469,17 @@ def main(argv: list[str] | None = None) -> int:
         "--profile",
         default=DEFAULT_PROFILE,
         choices=(*PROFILES, "all"),
-        help="構成。既定は standalone（Python を同梱）。client-setup も作るときは all",
+        help="構成。既定は all（client-setup と standalone の両方）。片方だけ作るときは client-setup か standalone",
     )
     parser.add_argument("--runtime-dir", default="", help="standalone に同梱する runtime。既定は build/runtime")
     parser.add_argument("--out-dir", default=str(ROOT / "dist"), help="出力先。既定は dist")
     parser.add_argument("--stage-dir", default="", help="作業場所。既定は一時ディレクトリ")
     parser.add_argument("--skip-tests", action="store_true", help="テストを省略する（非推奨）")
+    parser.add_argument(
+        "--skip-retrospective",
+        action="store_true",
+        help=argparse.SUPPRESS,
+    )
     args = parser.parse_args(argv)
 
     version = str(args.version)
@@ -457,7 +510,7 @@ def main(argv: list[str] | None = None) -> int:
     log(f"== SituationBoard 配布パッケージ {version} ==")
     log(f"profiles={','.join(profiles)} out={out_dir}")
     try:
-        precheck = run_precheck(version, args.skip_tests, log)
+        precheck = run_precheck(version, args.skip_tests, args.skip_retrospective, log)
         latest_path = out_dir / "latest.json"
         latest: dict[str, Any] = {}
         if latest_path.is_file():

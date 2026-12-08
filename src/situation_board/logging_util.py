@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import logging
@@ -160,6 +161,10 @@ SituationBoard の動作確認と、今後の計画に使う集計です。
 - run-history.jsonl: 実行ごとの履歴。時間、分類の偏り、AI とルールの一致、失敗の推移。
 - events.jsonl: 起動、更新、環境確認、ログ作成、メールを開く操作。利用の判断に使う。
 - doctor-latest.json: 環境確認の結果。COM、MCP、AI、共有フォルダ、権限の可否。
+- airgap-setup.json: 直近のセットアップまたは更新の結果。
+- airgap-latest.json: 直近の起動環境と、各段階の最後の結果。
+- airgap-history.jsonl: セットアップ、更新、起動、画面、メール、AI、設定、環境確認、終了の履歴。
+- lifecycle-history.jsonl: 起動中の版の判定、停止、再起動、画面の開閉の結果。版、理由、方法、待ち時間だけ。
 - usage.json: 画面の操作回数。試用の継続判断に使う。
 - app.log: アプリの警告とエラー。件名や本文は出ない。
 - view-summary.json: 表示データの件数とメタ情報だけ。スレッド本文は含まない。
@@ -175,6 +180,7 @@ SituationBoard の動作確認と、今後の計画に使う集計です。
 - site/config.json、API キー、トークン
 - ai-cache.json
 - メールボックスの実データ
+- エアギャップ検証ログの実パス、UNC パス、ホスト名、ユーザー名、メールアドレス、件名、本文、API キー
 
 ## 注意
 
@@ -354,6 +360,30 @@ def _view_summary(config: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
+FOLDER_AUDIT_PATH_KEYS = {"path", "folder_path", "folder_name", "name"}
+
+
+def _sanitize_view_summary(summary: dict[str, Any]) -> dict[str, Any]:
+    """持ち帰り用の要約から、フォルダの実パスと表示名だけを落とす。"""
+    clean = copy.deepcopy(summary)
+    sources = clean.get("sources")
+    if not isinstance(sources, list):
+        return clean
+    for source in sources:
+        if not isinstance(source, dict):
+            continue
+        audit = source.get("audit")
+        folders = audit.get("folders") if isinstance(audit, dict) else None
+        if not isinstance(folders, list):
+            continue
+        for folder in folders:
+            if not isinstance(folder, dict):
+                continue
+            for key in FOLDER_AUDIT_PATH_KEYS:
+                folder.pop(key, None)
+    return clean
+
+
 def bundle_logs(config: dict[str, Any], *, first_run: bool = False, doctor_result: dict[str, Any] | None = None) -> dict[str, Any]:
     directory = ensure_logs(config)
     if doctor_result is not None:
@@ -366,13 +396,34 @@ def bundle_logs(config: dict[str, Any], *, first_run: bool = False, doctor_resul
 
     entries: list[tuple[str, bytes]] = []
     entries.append(("README.txt", readme_text(config, first_run=first_run).encode("utf-8")))
-    for filename in ("last-run.json", "run-history.jsonl", "events.jsonl", "usage.json", "doctor-latest.json", "app.log", "outlook-diagnostics.jsonl"):
+    for filename in (
+        "last-run.json",
+        "run-history.jsonl",
+        "events.jsonl",
+        "usage.json",
+        "doctor-latest.json",
+        "app.log",
+        "outlook-diagnostics.jsonl",
+        "airgap-setup.json",
+        "airgap-latest.json",
+        "airgap-history.jsonl",
+        "lifecycle-history.jsonl",
+    ):
         file_path = directory / filename
         if file_path.is_file():
             entries.append((filename, _redact(file_path.read_text(encoding="utf-8", errors="replace")).encode("utf-8")))
     summary = _view_summary(config)
     if summary is not None:
-        entries.append(("view-summary.json", json.dumps(_scrub(summary), ensure_ascii=False, indent=2).encode("utf-8")))
+        entries.append(
+            (
+                "view-summary.json",
+                json.dumps(
+                    _scrub(_sanitize_view_summary(summary)),
+                    ensure_ascii=False,
+                    indent=2,
+                ).encode("utf-8"),
+            )
+        )
 
     manifest_files = []
     for filename, data in entries:

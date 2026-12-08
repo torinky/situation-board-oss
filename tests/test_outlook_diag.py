@@ -6,7 +6,7 @@ import json
 import sys
 import tempfile
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
 from situation_board import outlook_diag, outlook_worker  # noqa: E402
-from situation_board.models import Thread  # noqa: E402
+from situation_board.models import MailMessage, Thread  # noqa: E402
 
 
 class OutlookDiagTest(unittest.TestCase):
@@ -65,6 +65,153 @@ class OutlookDiagTest(unittest.TestCase):
         self.assertTrue(diag["has_signature"])
         self.assertTrue(diag["has_entry_id"])
         self.assertTrue(diag["has_store_id"])
+    def test_thread_decision_diag_has_version_and_presence_without_content(self):
+        sent = MailMessage(
+            id="m1",
+            subject="SECRET SUBJECT",
+            sender_name="SECRET NAME",
+            sender_email="secret@example.invalid",
+            sent_at="2026-11-12T09:00:00+09:00",
+            body="SECRET OUTBOUND BODY",
+            folder="sent",
+            is_from_me=True,
+        )
+        received = MailMessage(
+            id="m2",
+            subject="SECRET SUBJECT",
+            sender_name="SECRET NAME",
+            sender_email="secret@example.invalid",
+            received_at="2026-11-12T09:30:00+09:00",
+            body="SECRET INBOUND BODY",
+            folder="inbox",
+        )
+        thread = Thread(
+            id="t1",
+            subject="SECRET SUBJECT",
+            messages=[sent, received],
+            excerpt="SECRET INBOUND BODY",
+            message_count=2,
+        )
+        thread.latest_outbound_closed = True
+        thread.unresolved_owner = "none"
+        diag = outlook_diag.thread_decision_diag(
+            thread,
+            self.config,
+            outlook_diag.get_salt(self.config),
+            as_of="2026-11-13",
+            ai_enabled=True,
+            ai_applied=True,
+            prompt_version="classify-v7",
+        )
+        self.assertEqual(diag["prompt_version"], "classify-v7")
+        self.assertTrue(diag["latest_inbound_present"])
+        self.assertTrue(diag["latest_outbound_present"])
+        self.assertTrue(diag["latest_outbound_closed"])
+        text = json.dumps(diag, ensure_ascii=False)
+        for secret in ("SECRET", "secret@"):
+            self.assertNotIn(secret, text)
+    def test_thread_decision_diag_reports_signals_without_content(self):
+        first = MailMessage(
+            id="m1",
+            subject="SECRET SUBJECT",
+            sender_name="SECRET NAME",
+            sender_email="secret@example.invalid",
+            received_at="2026-11-12T09:00:00+09:00",
+            body="SECRET BODY",
+            folder="inbox",
+            internet_message_id_hash="parent-hash-secret",
+            conversation_index_hash="index-hash-secret",
+            list_id_hash="list-hash-secret",
+            auto_submitted=True,
+            ticket_refs=["REDMINE-10001"],
+        )
+        second = MailMessage(
+            id="m2",
+            subject="SECRET SUBJECT",
+            sender_name="SECRET NAME",
+            sender_email="secret@example.invalid",
+            received_at="2026-11-12T10:00:00+09:00",
+            body="SECRET BODY",
+            folder="inbox",
+            internet_message_id_hash="child-hash-secret",
+            in_reply_to_hash="parent-hash-secret",
+            references_hashes=["parent-hash-secret"],
+            ticket_refs=["REDMINE-10002"],
+        )
+        thread = Thread(id="t1", subject="SECRET SUBJECT", messages=[first, second])
+        thread.thread_key_kind = "manual"
+        diag = outlook_diag.thread_decision_diag(
+            thread,
+            self.config,
+            outlook_diag.get_salt(self.config),
+            as_of="2026-11-13",
+        )
+        self.assertEqual(diag["thread_signal"], "manual")
+        self.assertEqual(diag["reference_depth"], 1)
+        self.assertTrue(diag["has_in_reply_to"])
+        self.assertTrue(diag["has_references"])
+        self.assertTrue(diag["has_conversation_index"])
+        self.assertTrue(diag["list_id_present"])
+        self.assertTrue(diag["auto_submitted"])
+        self.assertEqual(diag["headers_used_count"], 5)
+        self.assertTrue(diag["ticket_conflict"])
+        self.assertTrue(diag["manual_override"])
+        text = json.dumps(diag, ensure_ascii=False)
+        for secret in ("SECRET", "secret@", "parent-hash", "child-hash", "list-hash", "index-hash"):
+            self.assertNotIn(secret, text)
+
+    def test_thread_signal_matches_reference_grouping_and_summary_is_safe(self):
+        from situation_board.classify import build_threads
+
+        parent = MailMessage(
+            id="mail:parent",
+            subject="SECRET SUBJECT",
+            sender_name="SECRET NAME",
+            sender_email="secret@example.invalid",
+            received_at="2026-11-11T09:00:00+09:00",
+            body="SECRET BODY",
+            internet_message_id_hash="parent-secret",
+        )
+        child = MailMessage(
+            id="mail:child",
+            subject="SECRET CHANGED SUBJECT",
+            sender_name="SECRET NAME",
+            sender_email="secret@example.invalid",
+            received_at="2026-11-12T09:00:00+09:00",
+            body="SECRET BODY",
+            references_hashes=["parent-secret"],
+        )
+        threads = build_threads([parent, child], self.config, "2026-11-13")
+        diag = outlook_diag.thread_decision_diag(
+            threads[0],
+            self.config,
+            outlook_diag.get_salt(self.config),
+            as_of="2026-11-13",
+        )
+        self.assertEqual(diag["thread_signal"], "reference")
+        summary = outlook_diag.thread_decisions_summary(
+            threads,
+            ai_enabled=False,
+            cache_hits=0,
+            ai_applied=0,
+            emitted=1,
+            prompt_version="classify-v7",
+        )
+        text = json.dumps({"diag": diag, "summary": summary}, ensure_ascii=False)
+        for secret in ("SECRET", "secret@", "parent-secret", "child"):
+            self.assertNotIn(secret, text)
+
+    def test_thread_decisions_summary_includes_prompt_version(self):
+        thread = Thread(id="t1", subject="件名", message_count=1)
+        summary = outlook_diag.thread_decisions_summary(
+            [thread],
+            ai_enabled=True,
+            cache_hits=0,
+            ai_applied=1,
+            emitted=1,
+            prompt_version="classify-v7",
+        )
+        self.assertEqual(summary["prompt_version"], "classify-v7")
 
     def test_thread_diag_counts_sources_and_latest(self):
         thread = Thread(id="t1", subject="件名", message_count=3)
@@ -265,6 +412,7 @@ class OutlookCalendarTest(unittest.TestCase):
             self.AllDayEvent = False
             self.GlobalAppointmentID = values.get("key", "key")
             self.EntryID = "entry"
+            self.StoreID = values.get("store_id", "store")
             self.Subject = values.get("subject", "A案件 定例")
             self.Location = values.get("location", "会議室A")
             self.Body = values.get("body", "")
@@ -388,6 +536,447 @@ class OutlookCalendarTest(unittest.TestCase):
         self.assertEqual(result["all_day_count"], 1)
         self.assertEqual(result["with_location_count"], 2)
 
+    def test_event_record_has_ids_but_no_content_fields(self):
+        result = self._run(
+            [
+                self.Item(
+                    key="open",
+                    EntryID="ENTRY-SECRET",
+                    StoreID="STORE-SECRET",
+                    body="SECRET-BODY",
+                )
+            ]
+        )
+        event = result["events"][0]
+        self.assertEqual(event["entry_id"], "ENTRY-SECRET")
+        self.assertEqual(event["store_id"], "STORE-SECRET")
+        for key in ("body", "attendees", "organizer", "to", "cc"):
+            self.assertNotIn(key, event)
+
+
+class _FakeItems:
+    """Items の最小の代用。Restrict と Sort と走査だけを持つ。"""
+
+    def __init__(
+        self,
+        items,
+        *,
+        count=None,
+        restrict_count=None,
+        sort_error=False,
+        count_error=False,
+        restrict_count_error=False,
+        restrict_filter=None,
+    ):
+        self._items = list(items)
+        self._count = count
+        self._restrict_count = restrict_count
+        self._sort_error = sort_error
+        self._count_error = count_error
+        self._restrict_count_error = restrict_count_error
+        self._restrict_filter = restrict_filter
+        self._index = -1
+
+    @property
+    def Count(self):
+        if self._count_error:
+            raise RuntimeError("count")
+        return self._count if self._count is not None else len(self._items)
+
+    def Restrict(self, criteria):
+        items = self._items
+        if self._restrict_filter is not None:
+            items = [item for item in items if self._restrict_filter(item, criteria)]
+        count = self._restrict_count
+        if count is None and not self._count_error and not self._restrict_count_error:
+            count = len(items) if self._restrict_filter is not None else self.Count
+        return _FakeItems(
+            items,
+            count=count,
+            sort_error=self._sort_error,
+            count_error=self._restrict_count_error,
+        )
+
+    def Sort(self, _field, _descending):
+        if self._sort_error:
+            raise RuntimeError("sort")
+
+    def GetFirst(self):
+        self._index = 0
+        return self._items[0] if self._items else None
+
+    def GetNext(self):
+        self._index += 1
+        if self._index < len(self._items):
+            return self._items[self._index]
+        return None
+
+
+class _FakeFolder:
+    def __init__(self, items, name="", path=""):
+        self.Items = items
+        self.Name = name
+        self.FolderPath = path
+
+
+class _FakeItem:
+    Attachments = None
+    Parent = type("Parent", (), {"StoreID": "store-example"})()
+
+    def __init__(self, **values):
+        self.Class = 43
+        self.Sensitivity = 0
+        self.EntryID = ""
+        self.ConversationID = "conv-1"
+        self.ConversationTopic = "topic"
+        self.InternetMessageID = ""
+        self.Subject = "subject"
+        self.SenderName = "sender"
+        self.SenderEmailAddress = "sender@example.invalid"
+        self.To = ""
+        self.CC = ""
+        self.ReceivedTime = None
+        self.SentOn = None
+        self.Unread = False
+        self.Importance = 1
+        self.LastModificationTime = None
+        self.IsMarkedAsTask = False
+        self.BodyFormat = 1
+        self.Body = "body"
+        for key, value in values.items():
+            setattr(self, key, value)
+
+
+class _ExplodingItem:
+    """1件の読み取りで例外になるアイテム。"""
+
+    Class = 43
+    Sensitivity = 0
+
+    def __getattr__(self, _name):
+        raise RuntimeError("boom")
+
+
+class OutlookCollectAuditTest(unittest.TestCase):
+    def _run(self, payload, folders):
+        class FakeCom:
+            def CoUninitialize(self):
+                return None
+
+        class FakeNamespace:
+            def GetDefaultFolder(self, folder_id):
+                return folders[folder_id]
+
+        class FakeApp:
+            def GetNamespace(self, _name):
+                return FakeNamespace()
+
+        with mock.patch.object(outlook_worker, "_outlook", return_value=(FakeCom(), FakeApp())):
+            return outlook_worker._collect(payload)
+
+    def _payload(self, **extra):
+        payload = {
+            "max_items_per_folder": 20,
+            "body_excerpt_chars": 100,
+            "overlap_days": 7,
+            "exclude_sensitivity": [2, 3],
+            "diag_salt": "salt",
+        }
+        payload.update(extra)
+        return payload
+
+    def _folders(
+        self,
+        items,
+        *,
+        count=12,
+        restrict_count=10,
+        sort_error=False,
+        count_error=False,
+        restrict_count_error=False,
+    ):
+        return {
+            6: _FakeFolder(
+                _FakeItems(
+                    items,
+                    count=count,
+                    restrict_count=restrict_count,
+                    sort_error=sort_error,
+                    count_error=count_error,
+                    restrict_count_error=restrict_count_error,
+                ),
+                name="例の受信トレイ",
+                path="\\例\\受信",
+            ),
+            5: _FakeFolder(_FakeItems([], count=0, restrict_count=0), name="例の送信", path="\\例\\送信"),
+        }
+
+    def test_counts_omissions_without_stopping(self):
+        items = [
+            _FakeItem(EntryID="e1", ConversationID="c1"),
+            _FakeItem(EntryID="e1", ConversationID="c1"),  # duplicate
+            _FakeItem(Class=42),  # non-mail
+            _FakeItem(Sensitivity=2),  # excluded by sensitivity
+            _FakeItem(EntryID="", InternetMessageID="<mid5@example.invalid>"),
+            _FakeItem(EntryID="e6", ConversationID=""),
+            _FakeItem(EntryID="e7", ConversationID="c7", Body=""),
+            _ExplodingItem(),
+            _FakeItem(EntryID="e9", ConversationID="c9"),
+            _FakeItem(EntryID="e10", ConversationID="c10"),
+        ]
+        result = self._run(self._payload(), self._folders(items))
+        self.assertTrue(result["ok"])
+        audit = result["audit"]
+        inbox = audit["folders"][0]
+        self.assertEqual(inbox["role"], "inbox")
+        self.assertEqual(inbox["name"], "例の受信トレイ")
+        self.assertEqual(inbox["path"], "\\例\\受信")
+        self.assertEqual(inbox["total"], 12)
+        self.assertEqual(inbox["restricted"], 10)
+        self.assertEqual(inbox["window_out"], 2)
+        self.assertEqual(inbox["scanned"], 10)
+        self.assertEqual(inbox["kept"], 6)
+        self.assertEqual(inbox["window_days"], 7)
+        self.assertEqual(inbox["max_items"], 20)
+        self.assertEqual(inbox["max_scanned"], 40)
+        self.assertEqual(inbox["cap_reason"], "none")
+        self.assertFalse(inbox["cap_hit"])
+        self.assertEqual(inbox["non_mail"], 1)
+        self.assertEqual(inbox["sensitivity"], 1)
+        self.assertEqual(inbox["item_error"], 1)
+        self.assertEqual(inbox["missing_entry_id"], 1)
+        self.assertEqual(inbox["missing_conversation_id"], 1)
+        self.assertEqual(inbox["missing_body"], 1)
+        self.assertEqual(inbox["duplicates"], 1)
+        self.assertFalse(inbox["sort_skipped"])
+        self.assertEqual(inbox["path_hash"], outlook_diag.diag_hash("salt", "\\例\\受信"))
+        self.assertEqual(audit["totals"]["kept"], 6)
+        self.assertEqual(audit["totals"]["window_out"], 2)
+        self.assertFalse(audit["totals"]["cap_hit"])
+
+    def test_cap_sort_and_unknown_window(self):
+        items = [
+            _FakeItem(EntryID="e1", ConversationID="c1"),
+            _FakeItem(EntryID="e2", ConversationID="c2"),
+            _FakeItem(EntryID="e3", ConversationID="c3"),
+        ]
+        folders = self._folders(
+            items, count_error=True, restrict_count_error=True, sort_error=True
+        )
+        result = self._run(
+            self._payload(max_items_per_folder=2),
+            {6: folders[6], 5: _FakeFolder(_FakeItems([], count=0, restrict_count=0))},
+        )
+        inbox = result["audit"]["folders"][0]
+        self.assertIsNone(inbox["total"])
+        self.assertIsNone(inbox["restricted"])
+        self.assertIsNone(inbox["window_out"])
+        self.assertEqual(inbox["scanned"], 2)
+        self.assertTrue(inbox["cap_hit"])
+        self.assertTrue(inbox["sort_skipped"])
+        # 取れなかった数を 0 で埋めない。
+        totals = result["audit"]["totals"]
+        self.assertIsNone(totals["total"])
+        self.assertIsNone(totals["restricted"])
+        self.assertIsNone(totals["window_out"])
+
+    def test_cap_hit_needs_a_remaining_item(self):
+        exactly = [
+            _FakeItem(EntryID="e1", ConversationID="c1"),
+            _FakeItem(EntryID="e2", ConversationID="c2"),
+        ]
+        folders = self._folders(exactly, count=2, restrict_count=2)
+        result = self._run(
+            self._payload(max_items_per_folder=2),
+            {6: folders[6], 5: _FakeFolder(_FakeItems([], count=0, restrict_count=0))},
+        )
+        inbox = result["audit"]["folders"][0]
+        self.assertEqual(inbox["kept"], 2)
+        self.assertEqual(inbox["scanned"], 2)
+        self.assertFalse(inbox["cap_hit"])
+
+        more = exactly + [_FakeItem(EntryID="e3", ConversationID="c3")]
+        folders = self._folders(more, count=3, restrict_count=3)
+        result = self._run(
+            self._payload(max_items_per_folder=2),
+            {6: folders[6], 5: _FakeFolder(_FakeItems([], count=0, restrict_count=0))},
+        )
+        inbox = result["audit"]["folders"][0]
+        self.assertEqual(inbox["kept"], 2)
+        self.assertEqual(inbox["scanned"], 2)
+        self.assertTrue(inbox["cap_hit"])
+
+    def test_body_disabled_does_not_count_missing_body(self):
+        items = [_FakeItem(EntryID="e1", ConversationID="c1", Body="")]
+        result = self._run(
+            self._payload(body_excerpt_chars=0),
+            self._folders(items, count=1, restrict_count=1),
+        )
+        inbox = result["audit"]["folders"][0]
+        self.assertEqual(inbox["kept"], 1)
+        self.assertIsNone(inbox["missing_body"])
+        self.assertIsNone(result["audit"]["totals"]["missing_body"])
+
+    def test_records_keep_folder_name_and_path(self):
+        items = [_FakeItem(EntryID="e1", ConversationID="c1")]
+        result = self._run(self._payload(), self._folders(items, count=1, restrict_count=1))
+        record = result["messages"][0]
+        self.assertEqual(record["folder"], "inbox")
+        self.assertEqual(record["folder_name"], "例の受信トレイ")
+        self.assertEqual(record["folder_path"], "\\例\\受信")
+
+    @staticmethod
+    def _within_window(item, field, criteria):
+        cutoff = datetime.strptime(criteria.split("'")[1], "%Y-%m-%d %H:%M")
+        value = getattr(item, field, None)
+        return isinstance(value, datetime) and value >= cutoff
+
+    def _windowed_folder(self, items, field, name, path):
+        return _FakeFolder(
+            _FakeItems(
+                items,
+                count=len(items),
+                restrict_filter=lambda item, criteria: self._within_window(
+                    item, field, criteria
+                ),
+            ),
+            name=name,
+            path=path,
+        )
+
+    def test_sent_window_is_separate_from_inbox_window(self):
+        now = datetime.now()
+        inbox_items = [
+            _FakeItem(
+                EntryID="inbox-old",
+                ConversationID="c-old",
+                Subject="inbox-old",
+                ReceivedTime=now - timedelta(days=20),
+            ),
+            _FakeItem(
+                EntryID="inbox-new",
+                ConversationID="c-new",
+                Subject="inbox-new",
+                ReceivedTime=now - timedelta(days=1),
+            ),
+        ]
+        sent_items = [
+            _FakeItem(
+                EntryID="sent-old",
+                ConversationID="c-sent-old",
+                Subject="sent-old",
+                SentOn=now - timedelta(days=20),
+            ),
+            _FakeItem(
+                EntryID="sent-new",
+                ConversationID="c-sent-new",
+                Subject="sent-new",
+                SentOn=now - timedelta(days=1),
+            ),
+        ]
+        folders = {
+            6: self._windowed_folder(inbox_items, "ReceivedTime", "受信", "\\受信"),
+            5: self._windowed_folder(sent_items, "SentOn", "送信", "\\送信"),
+        }
+        result = self._run(
+            self._payload(
+                inbox_overlap_days=2,
+                sent_overlap_days=30,
+                inbox_max_items=10,
+                sent_max_items=10,
+                max_scanned_per_folder=20,
+                folders=["inbox", "sent"],
+            ),
+            folders,
+        )
+        subjects = {message["subject"] for message in result["messages"]}
+        self.assertNotIn("inbox-old", subjects)
+        self.assertIn("inbox-new", subjects)
+        # 20日前の送信は、30日の送信ウィンドウの中なので取れる。
+        self.assertIn("sent-old", subjects)
+        self.assertIn("sent-new", subjects)
+        self.assertEqual(result["audit"]["window_days_by_role"]["inbox"], 2)
+        self.assertEqual(result["audit"]["window_days_by_role"]["sent"], 30)
+
+    def test_separate_kept_caps_and_scan_cap(self):
+        inbox_items = [
+            _FakeItem(Class=42),
+            _FakeItem(Class=42),
+            _FakeItem(Class=42),
+            _FakeItem(EntryID="i1", ConversationID="ci1"),
+            _FakeItem(EntryID="i2", ConversationID="ci2"),
+            _FakeItem(EntryID="i3", ConversationID="ci3"),
+        ]
+        sent_items = [
+            _FakeItem(EntryID="s1", ConversationID="cs1"),
+            _FakeItem(EntryID="s2", ConversationID="cs2"),
+        ]
+        folders = {
+            6: _FakeFolder(
+                _FakeItems(inbox_items, count=6, restrict_count=6), name="受信", path="\\受信"
+            ),
+            5: _FakeFolder(
+                _FakeItems(sent_items, count=2, restrict_count=2), name="送信", path="\\送信"
+            ),
+        }
+        result = self._run(
+            self._payload(
+                inbox_max_items=2,
+                sent_max_items=1,
+                max_scanned_per_folder=10,
+                folders=["inbox", "sent"],
+            ),
+            folders,
+        )
+        inbox, sent = result["audit"]["folders"]
+        # メール以外は kept の上限を消費しない。走査だけ進む。
+        self.assertEqual(inbox["non_mail"], 3)
+        self.assertEqual(inbox["kept"], 2)
+        self.assertEqual(inbox["scanned"], 5)
+        self.assertEqual(inbox["cap_reason"], "kept")
+        self.assertTrue(inbox["cap_hit"])
+        self.assertEqual(sent["kept"], 1)
+        self.assertEqual(sent["scanned"], 1)
+        self.assertEqual(sent["cap_reason"], "kept")
+        self.assertTrue(sent["cap_hit"])
+
+    def test_scan_cap_stops_non_mail(self):
+        items = [_FakeItem(Class=42) for _ in range(10)]
+        result = self._run(
+            self._payload(
+                inbox_max_items=5,
+                max_scanned_per_folder=4,
+                folders=["inbox"],
+            ),
+            {6: self._folders(items, count=10, restrict_count=10)[6]},
+        )
+        inbox = result["audit"]["folders"][0]
+        self.assertEqual(inbox["scanned"], 4)
+        self.assertEqual(inbox["kept"], 0)
+        self.assertEqual(inbox["max_scanned"], 4)
+        self.assertEqual(inbox["cap_reason"], "scan")
+        self.assertTrue(inbox["cap_hit"])
+
+    def test_unsupported_role_is_counted_not_read(self):
+        result = self._run(
+            self._payload(folders=["inbox", "archive", "sent"]),
+            self._folders([], count=0, restrict_count=0),
+        )
+        scope = result["audit"]["scope"]
+        self.assertEqual(scope["declared"], ["inbox", "archive", "sent"])
+        self.assertEqual(scope["read"], ["inbox", "sent"])
+        self.assertEqual(scope["unsupported"], ["archive"])
+        self.assertEqual(
+            [folder["role"] for folder in result["audit"]["folders"]],
+            ["inbox", "sent"],
+        )
+
+    def test_missing_folder_setting_reads_both_roles(self):
+        result = self._run(self._payload(), self._folders([], count=0, restrict_count=0))
+        scope = result["audit"]["scope"]
+        self.assertEqual(scope["declared"], ["inbox", "sent"])
+        self.assertEqual(scope["read"], ["inbox", "sent"])
+        self.assertEqual(scope["unsupported"], [])
 
 
 if __name__ == "__main__":

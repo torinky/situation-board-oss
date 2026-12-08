@@ -1,6 +1,6 @@
 [project]
 name = "situation-board"
-version = "0.1.49"
+version = "0.1.54"
 description = "Local situation dashboard for airgapped Windows clients"
 license = "Apache-2.0 OR MIT"
 requires-python = ">=3.10"
@@ -10,6 +10,11 @@ dependencies = []
 outlook = [
   "pywin32>=306; sys_platform == 'win32'",
   "outlook-mcp-server==0.1.1; sys_platform == 'win32'",
+]
+# 開発機だけで使うブラウザ確認。配布物には含めない。
+# 版を固定し、更新時は `python -m playwright install chromium` をやり直す。
+e2e = [
+  "playwright==1.65.3",
 ]
 
 [tool.pytest.ini_options]

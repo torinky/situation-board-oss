@@ -2,8 +2,8 @@
 status: active
 type: reference
 owner: torinky
-updated: 2026-11-26
-applies_to: v0.1.45
+updated: 2026-12-07
+applies_to: v0.1.51
 supersedes: []
 superseded_by: null
 ---
@@ -50,9 +50,15 @@ Outlook を使うか、AI を使うか、接続先、モデルID、APIキーの�
 | キー | 意味 | 既定 |
 |---|---|---|
 | `sources.outlook.mode` | `auto` / `dummy` / `live` | `auto` |
-| `sources.outlook.overlap_days` | Outlook から取得する日数 | `7` |
+| `sources.outlook.folders` | 読むフォルダの役割。`inbox` と `sent` だけを受け付ける。未対応の役割は読まず監査に数える | `["inbox", "sent"]` |
+| `sources.outlook.overlap_days` | 受信トレイから取得する日数 | `7` |
+| `sources.outlook.sent_overlap_days` | 送信済みから取得する日数。0は自動（受信、表示期間、AI 整理期間の最長。`cache_days` を30日で頭打ち） | `0` |
+| `sources.outlook.thread_merge_max_gap_days` | 返信ヘッダや件名でスレッドをまとめてよい最大の間隔（日）。整数以外は既定 14 に戻し、1〜365 に収める | `14` |
 | `sources.outlook.cache_days` | メールをローカルに残す日数 | `30` |
-| `sources.outlook.max_items_per_folder` | 1フォルダあたりの取得上限 | `500` |
+| `sources.outlook.max_items_per_folder` | 1フォルダあたりの取得上限。`inbox_max_items` と `sent_max_items` の既定 | `500` |
+| `sources.outlook.inbox_max_items` | 受信トレイで採用する件数の上限。未設定なら `max_items_per_folder` | `500` |
+| `sources.outlook.sent_max_items` | 送信済みで採用する件数の上限。未設定なら `max_items_per_folder` | `500` |
+| `sources.outlook.max_scanned_per_folder` | 1フォルダで走査する件数の上限。0は自動で採用上限の2倍 | `0` |
 | `sources.outlook.timeout_seconds` | Outlook ワーカーの制限時間（秒）。15〜600 に丸める | `120` |
 | `sources.outlook.exclude_sensitivity` | 取得しない機密区分。`2` は Private、`3` は Confidential | `[2, 3]` |
 | `sources.outlook.dummy_fixture` | dummy で読む fixture のパス | `fixtures/mock/normal.json` |
@@ -115,24 +121,48 @@ API キーの値は設定ファイルへ複写しない。
 |---|---|
 | `identity.me_emails` | 自分のメールアドレス。To / CC と社内ドメインの判定に使う |
 | `identity.me_names` | 自分の表示名。アドレスが取れないときの近似に使う |
-| `identity.team_emails` | チームのメールアドレス。`team` の判定に使う |
+| `identity.team_emails` | チームのメールアドレス。完全一致だけを `team` の判定に使う |
 | `identity.team_names` | チームの表示名。`team` の判定に使う |
-| `identity.customer_domains` | 顧客のドメイン。`customer` の判定に使う |
+| `identity.customer_values` | 顧客のドメインまたはメールアドレス。`customer` の判定に使う |
+| `identity.customer_match_mode` | 顧客の一致方式。`domain`（既定）または `email` |
 | `identity.customer_names` | 顧客の表示名。`customer` の判定に使う |
-| `identity.partner_domains` | パートナー会社のドメイン。`partner` の判定に使う |
+| `identity.partner_values` | パートナー会社のドメインまたはメールアドレス。`partner` の判定に使う |
+| `identity.partner_match_mode` | パートナーの一致方式。`domain`（既定）または `email` |
 | `identity.partner_names` | パートナー会社の表示名。`partner` の判定に使う |
-| `identity.internal_domains` | 社内のドメイン。`internal` の判定に使う |
+| `identity.internal_values` | 社内のドメインまたはメールアドレス。`internal` の判定に使う |
+| `identity.internal_match_mode` | 社内の一致方式。`domain`（既定）または `email` |
 | `identity.internal_names` | 社内の表示名。`internal` の判定に使う |
-| `identity.internal_domain` | 旧版の社内ドメイン。`internal_domains` があればそちらを使う |
+| `identity.address_aliases` | 別アドレスから代表アドレスへの対応。`{"alias@example.invalid": "main@example.invalid"}`。相手分類とスレッド統合だけに使い、ログと view に出さない |
 
-判定は表示名とドメインの完全一致で行う。自分のメールアドレスのドメインは社内として扱う。
+`identity.me_emails` と `identity.team_emails` は、常にメールアドレスとして扱う。
+一致方式は持たない。`team` は完全一致するアドレスと表示名だけを使い、
+`team_emails` から作ったドメインでは判定しない。
+
+判定はグループごとの一致方式に従う。表示名の一致は方式にかかわらず使う。
+`domain` はドメインの完全一致とサブドメイン一致、`email` はメールアドレスの完全一致
+（大文字小文字を区別しない）で判定する。自分のメールアドレスのドメインは、
+社内が `domain` 方式のときだけ社内として扱う。
 どれにも一致せずドメインがある相手は `external`（他社）にし、顧客やパートナーと推測しない。
+
+表示名（ラベル）は1人または1チームを1つの文字列として保存する。
+「山田 太郎」のように空白を含めてよい。設定画面では空白で分割しない。
+`configure.cmd` の一括入力だけは、カンマ、セミコロン、読点で区切る。
+設定例の表示名は空にし、プレースホルダを実際の判定規則に使わない。
 `configure.cmd` は Outlook COM から自分のアカウントを読み、社内ドメインの候補にする。
 COM で読めないときだけ手入力する。
-パートナーは初期設定で `partner_domains` と `partner_names` に複数指定できる。
-設定画面では、社内、顧客、パートナーの `*_domains[i]` と `*_names[i]` を、ラベル1つに対してアドレス複数という形で編集する。
-保存するときは、同じラベルを複数の `*_names[i]` に繰り返し、両方の配列を同じ順序、同じ件数で書く。
-件数が合わない設定は保存しない。
+パートナーは初期設定で `partner_values` と `partner_names` に複数指定できる。
+設定画面では、自分、同チーム、社内、顧客、パートナーの `*_emails` / `*_values` と `*_names` を、ラベル1つに対してアドレス複数という形で編集する。
+1つのラベルに複数のメールアドレスを登録できる。複数のチームや表示名は、ラベルを分けて登録する。
+カードの `ドメイン / メール` で一致方式を選ぶ。切り替えても値は変換しない。
+保存するときは、同じラベルを複数の `*_names[i]` に繰り返し、両方の配列を同じ順序で書く。新しいキーは増やさない。
+アドレスとラベルは index で対にする。アドレスより `*_names` が短い設定は保存しない。
+ラベルだけの行は、対応するアドレスが増えるまで `*_names` の末尾に残す。
+方式と値の形が合わない設定は、保存時にエラーにする。
+`match_mode` が無い設定は `domain` として読む。
+旧形式の `*_domains` と `internal_domain` は、読み込み時に `*_values` が空のときだけ一度移す。
+`*_values` に値があるときは上書きしない。移行後、保存時に旧キーを消す。
+保存後は最後に成功したメール断面から相手を分類し直し、Outlook を読み直さない。
+AI が使えるときは前回の要約を残し、AI が使えないときは AI を使わない要約を表示する。
 `*_names` は表示ラベルだけでなく送信者名の照合にも使う。
 ラベルを会社名にすると個人名の照合が弱くなるため、名前を別のキーに分けるかは未確認である。
 `configure.cmd` は最初に、顧客、チーム、社内、パートナーの4つを何のために分けるかを表示する。
@@ -140,6 +170,7 @@ COM で読めないときだけ手入力する。
 そのうえで、パートナーは複数社を登録できること、後からカードでも追加できることを表示する。
 `configure.cmd` はドメインを `;`、表示名を読点・カンマで区切って受け付ける。
 メールアドレスを貼った場合はドメインだけを取り出し、重複を除いて保存する。
+この変換は `configure.cmd` の入力だけで行う。設定画面は方式を切り替えても値を変換しない。
 入力後は、登録したドメイン数と表示名数をその場で表示する。
 設定後に個別のメールだけをパートナーにしたいときは、画面のカードを開いて
 `パートナー` を押す。送信者ごとの指定は `triage.json` に追加され、何件でも保持する。
@@ -244,7 +275,7 @@ client-setup が同じ変数を使っている場合は消さない。
 | `ai.context_probe_max_tokens` | 調べるときに最初に送る入力のトークン数 | `32768` |
 | `ai.profile_ttl_days` | 検査結果を使う日数 | `7` |
 | `ai.retry` | HTTP 5xx と 429 の再試行回数 | `1` |
-| `ai.classify_prompt_version` | 分類プロンプトの版 | `classify-v6` |
+| `ai.classify_prompt_version` | 分類プロンプトの版 | `classify-v7` |
 | `ai.daily_prompt_version` | 日次要約プロンプトの版 | `daily-v7` |
 | `ai.weekly_prompt_version` | 週次要約プロンプトの版 | `weekly-v8` |
 | `ai.split_prompt_version` | 分割候補プロンプトの版 | `split-v1` |

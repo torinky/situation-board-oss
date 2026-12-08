@@ -48,6 +48,8 @@ def _event(
     location: str | None = None,
     ticket_refs: list[str] | None = None,
     online_meeting: dict[str, str] | None = None,
+    entry_id: str | None = None,
+    store_id: str | None = None,
 ) -> CalendarEvent:
     return CalendarEvent(
         id=f"{start}|{subject}",
@@ -60,6 +62,8 @@ def _event(
         location=location,
         ticket_refs=ticket_refs or [],
         online_meeting=online_meeting,
+        entry_id=entry_id,
+        store_id=store_id,
     )
 
 
@@ -165,6 +169,51 @@ class ScheduleCalculationTest(unittest.TestCase):
         view = current["today"]["events"][0]
         self.assertEqual(view["ticket_refs"], [])
         self.assertIsNone(view["online_meeting"])
+
+    def test_event_view_has_local_action_when_ids_exist(self):
+        event = _event(
+            "2026-11-11T09:30:00+09:00",
+            "2026-11-11T10:00:00+09:00",
+            "A案件 定例",
+            entry_id="ENTRY-SECRET",
+            store_id="STORE-SECRET",
+        )
+        current = schedule.build(
+            self.config,
+            {
+                "status": "ok",
+                "as_of": "2026-11-11T09:10:00+09:00",
+                "events": [event],
+            },
+        )
+        view = current["today"]["events"][0]
+        self.assertEqual(
+            view["local_action"],
+            {
+                "kind": "open_event",
+                "entry_id": "ENTRY-SECRET",
+                "store_id": "STORE-SECRET",
+            },
+        )
+        self.assertNotIn("entry_id", view)
+        self.assertNotIn("store_id", view)
+
+    def test_event_view_omits_local_action_without_ids(self):
+        event = _event(
+            "2026-11-11T09:30:00+09:00",
+            "2026-11-11T10:00:00+09:00",
+            "A案件 定例",
+        )
+        current = schedule.build(
+            self.config,
+            {
+                "status": "ok",
+                "as_of": "2026-11-11T09:10:00+09:00",
+                "events": [event],
+            },
+        )
+        view = current["today"]["events"][0]
+        self.assertNotIn("local_action", view)
 
     def test_tentative_counts_when_enabled_on_normal_fixture(self):
         self.config["sources"]["outlook_calendar"]["count_tentative"] = True
@@ -407,7 +456,7 @@ class EffortAndViewTest(unittest.TestCase):
 
     def test_build_view_has_schedule_and_effort(self):
         view = build_view(self.config, force_dummy=True, skip_ai=True, summaries=False)
-        self.assertEqual(view["schema_version"], 16)
+        self.assertEqual(view["schema_version"], 20)
         self.assertEqual(view["schedule"]["status"], "disabled")
         self.assertEqual(view["default_effort_model"], "review")
         self.assertEqual(
@@ -561,6 +610,27 @@ class WeekTest(unittest.TestCase):
         self.assertIn("予定", summary["text"])
         self.assertGreater(summary["meetings"], 0)
 
+    def test_fallback_summaries_show_cause_only(self):
+        brief = digest.build_brief(
+            [],
+            {"threads": 0, "new": 0, "act": 0, "wait": 0, "read": 0},
+            ai_available=False,
+            fallback_cause="unavailable",
+        )
+        self.assertEqual(brief["status"], "fallback")
+        self.assertEqual(brief["notice"], "AI: unavailable")
+        self.assertEqual(brief["notice_cause"], "unavailable")
+        self.assertEqual(brief["unknowns"], [])
+        weekly = digest.build_weekly(
+            [],
+            {"threads": 0, "new": 0},
+            ai_available=False,
+            fallback_cause="disabled",
+        )
+        self.assertEqual(weekly["notice"], "AI を使わない設定です。")
+        self.assertEqual(weekly["notice_cause"], "disabled")
+        self.assertEqual(weekly["unknowns"], [])
+
     def test_failed_and_disabled_have_empty_week(self):
         failed = schedule.build(
             self.config,
@@ -618,7 +688,7 @@ class EffortModelTest(unittest.TestCase):
         thread = Thread(
             id="t1", subject="件名", excerpt="本文", category="act", effort_model="consult"
         )
-        entry = classification_entry(thread)
+        entry = classification_entry(thread, config=self.config)
         self.assertEqual(entry["effort_model"], "consult")
 
         view = {
@@ -633,9 +703,12 @@ class EffortModelTest(unittest.TestCase):
                     "effort_model": "consult",
                 }
             ],
-            "meta": {"prompt_versions": {"classify": LLMClient(self.config).prompt_version("classify")}},
+            "meta": {
+                "prompt_versions": {"classify": LLMClient(self.config).prompt_version("classify")},
+                "classification_context": entry["context_fingerprint"],
+            },
         }
-        cache = load_classification_cache(view)
+        cache = load_classification_cache(view, self.config)
         self.assertEqual(cache["t1"]["effort_model"], "consult")
         restored = Thread(id="t1", subject="件名", excerpt="本文", category="act")
         self.assertEqual(apply_classification_cache([restored], cache, self.config), ["t1"])
@@ -932,6 +1005,21 @@ class ScheduleUiContractTest(unittest.TestCase):
         ):
             self.assertIn(phrase, text)
 
+    def test_card_overlap_chip_ignores_single_event_cluster(self):
+        # A cluster of one event is not an overlap, so the card must not pass 1.
+        for path in (WEB_JS, MOCK_JS):
+            text = path.read_text(encoding="utf-8")
+            self.assertIn(
+                "line.appendChild(sched2StatusChips(e, isLive, isPast, count > 1 ? count : 0, false));",
+                text,
+                msg=str(path),
+            )
+            self.assertNotIn(
+                "line.appendChild(sched2StatusChips(e, isLive, isPast, cluster.events.length, false));",
+                text,
+                msg=str(path),
+            )
+
     def test_card_jump_does_not_fall_back_to_mail(self):
         text = WEB_JS.read_text(encoding="utf-8")
         self.assertNotIn("if (!revealThread(thread.id))", text)
@@ -944,7 +1032,7 @@ class ScheduleUiContractTest(unittest.TestCase):
         text = WEB_JS.read_text(encoding="utf-8")
         for phrase in (
             "function threadAvailability",
-            "このメールは一覧にありません。更新してください。",
+            "このメールは一覧にありません。一覧を更新してください。",
             "このメールは非表示です。HIDDEN で戻すとカードを開けます。",
             "このメールのカードを表示できません。",
             "function markControlDisabled",
@@ -959,7 +1047,7 @@ class ScheduleUiContractTest(unittest.TestCase):
         for phrase in (
             "function threadAvailability",
             "function markJumpDisabled",
-            "このメールは一覧にありません。更新してください。",
+            "このメールは一覧にありません。一覧を更新してください。",
             "このメールは非表示です。HIDDEN で戻すとカードを開けます。",
         ):
             self.assertIn(phrase, mock)

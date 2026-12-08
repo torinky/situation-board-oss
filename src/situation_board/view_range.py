@@ -57,10 +57,10 @@ def _summary_for(view: dict[str, Any], days: int, key: str) -> dict[str, Any] | 
     """AI の日次・週次要約を、表示期間の変更で捨てない。
 
     AI が成功していれば、その結果を正本にする。
-    期間ごとの決定的な要約は、AI がないときの代替に使う。
+    期間ごとの AI を使わずに作った要約は、AI がないときの代替に使う。
     """
     original = view.get(key)
-    if isinstance(original, dict) and original.get("status") == "ok":
+    if isinstance(original, dict) and original.get("status") in {"ok", "stale"}:
         return deepcopy(original)
     summaries = view.get("range_summaries")
     if isinstance(summaries, dict):

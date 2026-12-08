@@ -2,8 +2,8 @@
 status: active
 type: guide
 owner: torinky
-updated: 2026-11-18
-applies_to: v0.1.30
+updated: 2026-12-02
+applies_to: v0.1.50
 supersedes: []
 superseded_by: null
 ---
@@ -46,7 +46,8 @@ python3 run.py
 `serve` は `http://127.0.0.1:8765/` を開く。
 ポートが使用中なら、空きポートを自動で選ぶ。
 同じデータ置き場で1つだけ起動し、2回目の起動は既存の画面を開く。
-`--no-browser` を付けない場合は、起動後に既定のブラウザを開く。
+`--no-browser` を付けない場合は、起動後に画面を開く。
+Windows では Edge、Chrome の順にアプリウィンドウを試し、無ければ既定のブラウザを開く。
 
 ## 3. Windows（開発用）
 
@@ -54,8 +55,13 @@ python3 run.py
 
 ```bat
 scripts\install.cmd
-%LOCALAPPDATA%\SituationBoard\launcher.cmd
+%LOCALAPPDATA%\SituationBoard\SituationBoard.cmd
 ```
+
+日々の起動はスタートメニューかデスクトップの `SituationBoard` を使う。
+ショートカットが無いときは `SituationBoard.cmd` を使う。コンソールは開いたままにならない。
+画面を閉じるとサーバも止まる。サーバだけを止めたいときは `stop.cmd` を使う。
+起動準備の進み具合を見たいときは `launcher.cmd` を使う。
 
 `install.cmd` は管理者権限を使わず、`%LOCALAPPDATA%\SituationBoard` にアプリを展開する。
 `%EDGEAI_HOME%\bin\python\python\python.exe` がない場合は止まる。
@@ -95,7 +101,7 @@ AI を使う場合の設定は [ai-setup.md](ai-setup.md) を参照する。
 - SPLIT: 長いスレッドの分割候補
 - 下部: 件数、モデル、プロンプト版
 
-取れない値は `—`、古い値は `as of`、AI 不達は `AI: unavailable` と出る。
+取れない値は `—`、古い値は `as of`、AI 不達は `AI を使わない要約` と理由が出る。
 AI の文は AI の文と分かるように出し、確信度を添える。
 
 ## 6. 初回起動とログ

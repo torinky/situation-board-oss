@@ -2,8 +2,8 @@
 status: active
 type: guide
 owner: torinky
-updated: 2026-11-18
-applies_to: v0.1.34
+updated: 2026-12-07
+applies_to: v0.1.52
 supersedes: []
 superseded_by: null
 ---
@@ -19,12 +19,10 @@ SituationBoard を、インターネットにつながっていない Windows �
 配布は client-setup と同じ考え方にする。
 
 - 2種類の zip を共有フォルダに置く。
-- 展開して `setup.cmd` を実行する。
-- 管理者権限を使わない。
-- 導入先でダウンロードしない。
+- 管理者権限を使わず、導入先でダウンロードしない。
 - `manifest.json` の SHA-256 を展開前に照合する。
 - 導入先の `site` と `data` は更新で消さない。
-- 不具合のときはログ zip を持ち帰る。
+- 不具合のときはログ zip を持ち帰る。zip には `airgap-setup.json`、`airgap-latest.json`、`airgap-history.jsonl` が入る。
 
 ## 2. 配布物
 
@@ -55,62 +53,28 @@ Python が見つからないと表示されたら、`standalone` 版へ切り替
 導入先では作らない。
 ビルド機では `.ps1` を使ってよいが、配布物の中では `.ps1` を前提にしない。
 
-Windows のビルド機では `scripts\build.cmd` を使う。既定は standalone である。
+Windows のビルド機では `scripts\build.cmd` を使う。既定は client-setup と standalone の両方である。
+client-setup が `%LOCALAPPDATA%\EdgeAI` にある場合は、zip を指定しない。
 
 ```bat
 scripts\build.cmd
 scripts\build.cmd -ClientSetupZip C:\path\to\client-setup.zip
-scripts\build.cmd -Profile all
+scripts\build.cmd -Profile standalone
 ```
 
-client-setup が `%LOCALAPPDATA%\EdgeAI` に入っている場合は、zip を指定しない。
-client-setup が手元に無くても、`build.cmd` はビルド機の Python から runtime を作る。
 `build.cmd` は `build.ps1` を呼び、runtime を作ってから `scripts\package.py` を実行する。
-
-Linux / macOS の開発環境では、テストと文書検査を行う。
-
-```bash
-cd /path/to/situation-board
-PYTHONPATH=src python3 -m unittest discover -s tests
-python3 scripts/check_mock.py
-python3 scripts/docs_check.py
-python3 scripts/check_windows_constraints.py
-```
-
-client-setup の zip がある場合だけ、runtime とパッケージも作れる。
-
-```bash
-python3 scripts/build_runtime.py \
-  --client-setup-zip /path/to/client-setup.zip \
-  --python-version 3.14.7 \
-  --out build/runtime
-python3 scripts/package.py --version 0.1.34
-```
-
-`scripts/package.py` は次を行う。
-
-1. `src`、`config`、`fixtures/mock`、`docs`、`tests`、`run.py` を `app/` に複写する。
-2. `profile.json`、`install.py`、`install.cmd`、`setup.cmd`、利用者向け `README.md` を直下に置く。
-3. standalone だけ、`runtime/` と `runtime-manifest.json` を入れる。
-4. テストと `compileall` を実行する。失敗したら zip を作らない。
-5. アプリ側の全ファイルの SHA-256 を `manifest.json` に書く。
-6. runtime の全ファイルの SHA-256 を `runtime-manifest.json` に書く。
-7. zip を作り、manifest と runtime-manifest を再検査する。
-8. `dist/latest.json` と2つの `.sha256` を書く。
-
-`--skip-tests` は開発中の確認用である。
-出荷には使わない。
+`package.py` はテストと `compileall` を通し、全ファイルの SHA-256 を `manifest.json` に書く。
+`--skip-tests` は開発中の確認用である。出荷には使わない。
 `manifest.json` の `precheck.tests` が偽の品は、受入に使わない。
+パッケージの構成と確認の詳細は [release.md](release.md) を正本とする。
 
-確認する。
+Linux / macOS ではテストと文書検査だけを行う。
 
 ```bash
-python3 -m json.tool dist/latest.json
-sha256sum dist/situation-board-0.1.34-client-setup.zip
-sha256sum dist/situation-board-0.1.34-standalone.zip
-cat dist/situation-board-0.1.34-client-setup.sha256
-cat dist/situation-board-0.1.34-standalone.sha256
+PYTHONPATH=src python3 -m unittest discover -s tests && python3 scripts/check_mock.py && python3 scripts/check_ui_text.py && python3 scripts/check_ui_state.py && python3 scripts/docs_check.py && python3 scripts/check_harness.py && python3 scripts/check_windows_constraints.py
 ```
+
+確認は `dist/latest.json` と `dist/*.sha256` で行う。
 
 ## 4. Phase 1: 共有フォルダへ置く
 
@@ -181,7 +145,7 @@ setup.cmd
 10. 自己点検を実行する。自己点検は設定のコピーを使い、`ai.enabled=false`、
     `sources.outlook.mode=dummy` にする。実メールと AI は呼ばない。
 11. 結果を `logs\install-<日時>.json` と `install-history.jsonl` に残す。
-12. `configure.cmd` を呼び、Outlook、顧客・社内・チーム・パートナーの見分け方、AI の設定を対話で聞く。
+12. 初回だけ `configure.cmd` を呼び、Outlook、顧客・社内・チーム・パートナーの見分け方、AI の設定を対話で聞く。
     自分のメールとチームのメールは、Outlook の複数宛先をそのまま貼り付けられる。
 
 `setup.cmd` は次の順に進捗を出す。
@@ -215,10 +179,12 @@ Logs:      C:\Users\<user>\AppData\Local\SituationBoard\logs
 
 設定案内の最後に、表示データとAIキャッシュを初期状態に戻すか聞く。
 既定は `N` で、メール、設定、ログは消えない。
-`y` を選ぶと、`data/view.json`、`data/ai-cache.json`、`data/ai-profile.json`、`data/ai-fit.json` を
+`y` を選ぶと、`data/view.json`、`data/ai-cache.json`、`data/ai-profile.json` を
 `data/reset-YYYYmmdd-HHMMSS/` へ移動する。削除はしない。
 
-同じ版をもう一度実行したときは、複写を飛ばして設定案内だけを行う。
+同じ版をもう一度実行したときは、複写を飛ばし、設定案内を開かない。
+「設定はアプリの設定画面から変更できます」と表示して終わる。
+設定案内を開きたいときは `setup.cmd --configure` を使う。
 起動用ファイルは書き直すため、古い `configure.cmd` と `rollback.cmd` も更新される。
 複写の後で失敗した場合、残った `releases\<版>` の版数が同じなら、
 次回は複写を飛ばして自己点検からやり直す。
@@ -249,15 +215,19 @@ client-setup を後から入れても、Python は同じ場所の1つだけに�
 ## 7. Phase 4: 起動と受入
 
 ```bat
-%LOCALAPPDATA%\SituationBoard\launcher.cmd
+%LOCALAPPDATA%\SituationBoard\SituationBoard.cmd
 ```
 
 ブラウザが開き、`http://127.0.0.1:8765/` が表示される。
 ポートが使用中なら、空きポートを自動で選ぶ。
 2回目の起動は、既に動いている画面を開く。
 
-`launcher.cmd` はコンソールに起動準備を出す。
-コンソールを出したくないときは、`set SB_QUIET=1` を設定してから起動する。
+`SituationBoard.cmd` は `pythonw.exe` でランチャーを起動するため、コンソールは開いたままにならない。
+画面を閉じると、ランチャーがサーバも止める。
+サーバだけを止めたいときは `stop.cmd` を使う。
+更新は起動したままで実行でき、`update.cmd` が古い版を止め、必要なら新しい版を起動する。
+起動準備の進み具合や失敗理由を見たいときは、`launcher.cmd` を使う。
+`launcher.cmd` はコンソールに7段階の進捗を出す。
 最初はルールだけで表示を作り、画面が開いた後に AI の分類と要約をバックグラウンドで更新する。
 
 ```text
@@ -305,19 +275,59 @@ client-setup を後から入れても、Python は同じ場所の1つだけに�
 
 ## 9. Phase 5: 更新
 
-1. アプリを閉じる。
-2. 今と同じ profile の新しい版の zip を展開する。
-3. `setup.cmd` を実行する。
-4. `current.txt` が新しい版になる。
-5. `launcher.cmd` で起動する。
+### 9.1 更新の確認
+
+1. `update.cmd` を実行する。アプリは起動したままでよい。
+2. 表示された現在の版、新しい版、profile、zip の SHA-256 の先頭を確認する。
+3. `y` で続ける。
+
+```bat
+%LOCALAPPDATA%\SituationBoard\update.cmd
+```
+
+`update.cmd` は `site\config.json` の `update.manifest` を読む。
+署名はまだない。
+配布元の共有フォルダが正しいことを確認してから実行する。
+`update.enabled=false` でも、手動で実行したときは確認する。
+自動更新はしない。
+
+### 9.2 更新の動き
+
+- `latest.json` の schema、package、version を確認する。
+- インストール済みの `runtime.json` から profile を選ぶ。
+- zip の SHA-256 と大きさ、内側の `manifest.json` を確認する。
+- 共有フォルダの `latest.json` が途中で変わっていないか確認する。
+- 失敗したときは `current.txt` を変えない。
+- 成功したときだけ `current.txt` を切り替える。
+- 起動中の版が新しい版と違うときは、切り替えの前に古い版を止める。
+- 古い版を止められないときは更新を中止し、`current.txt` を変えない。
+- 更新の前に起動していたときは、更新の後に新しい版を起動する。
+- 起動し直さないときは `update.cmd --no-restart` を使う。
+- 更新前の設定は `site\config.json.bak-<timestamp>` に退避する。
+- 更新後に設定案内は開かない。追加された設定は、起動後の設定画面に出る。
 
 `site` と `data` は残る。
 古い release は `releases` に残る。
 standalone は `%LOCALAPPDATA%\EdgeAI\bin\python` に Python があれば再利用する。
 `runtime-id` が変わっても、`--force` を付けない限り既存を使う。
 新しい runtime を横に追加しない。
-同じ版をもう一度実行すると、複写を飛ばして設定案内だけを行う。
+更新中に古い画面が閉じ、新しい版の画面が開く。
+古い画面が残ったときは `stop.cmd` を実行してから `SituationBoard.cmd` で開き直す。
+
+### 9.3 zip を手で展開する場合
+
+共有フォルダを使わず、新しい zip を手で展開するときは、これまでどおり `setup.cmd` を使える。
+
+1. アプリは起動したままでよい。`setup.cmd` が古い版を止める。
+2. 今と同じ profile の新しい版の zip を展開する。
+3. `setup.cmd` を実行する。
+4. `current.txt` が新しい版になる。
+5. 更新の前に起動していたときは、`setup.cmd` が新しい版を起動する。
+   起動しないときは `launcher.cmd` で起動する。
+
+同じ版をもう一度実行すると、複写を飛ばし、設定案内も開かない。
 複写し直す場合は `setup.cmd --force` を使う。
+設定案内を開きたいときは `setup.cmd --configure` を使う。
 
 ## 10. Phase 6: 戻す
 
@@ -365,9 +375,16 @@ API キーは `site\config.json` に複写しない。
 - [ ] standalone の Python が `%LOCALAPPDATA%\EdgeAI\bin\python\python\python.exe` にある
 - [ ] client-setup がある PC で、Python が二重になっていない
 - [ ] `current.txt` が導入した版になった
+- [ ] 起動中に `update.cmd` を実行すると、古い版が止まり、新しい版が起動した
+- [ ] `logs\lifecycle-history.jsonl` に、版と停止方法だけが残った
 - [ ] `site\config.json` ができた
 - [ ] `runtime.json` の `source` が `client-setup` または `bundled` になった
 - [ ] `launcher.cmd` で画面が開いた
+- [ ] 画面を閉じると、`pythonw` のプロセスが残らなかった
+- [ ] 2回目の起動で、サーバが増えず、既存の画面が前に出た
+- [ ] `stop.cmd` でサーバを止められた
+- [ ] スタートメニューとデスクトップに `SituationBoard` のショートカットができた
+- [ ] 設定画面の「このアプリについて」で版数が読めた
 - [ ] `環境` が表示され、NO-GO の理由が読める
 - [ ] `更新` が完了した
 - [ ] `ログ` で zip のパスが出た
@@ -393,6 +410,4 @@ API キーは `site\config.json` に複写しない。
 
 - [release.md](release.md) — パッケージの構造と再作成
 - [logging.md](logging.md) — 持ち帰りログ
-- [getting-started.md](getting-started.md) — v0.1 の実装
 - [../reference/constraints.md](../reference/constraints.md) — エアギャップ先の制約
-- client-setup の配布手順と持ち込み手順 — 配布と runtime の参考元

@@ -71,13 +71,14 @@ Build them on a Windows machine outside the air gap, and carry only the finished
 Both are installed from `setup.cmd` in the extracted folder. Administrator rights are not required.
 
 On a Windows build machine, use `scripts\build.cmd`.
-With no arguments it builds the standalone zip, and finds the runtime Python in this order: `EDGEAI_HOME`, `%LOCALAPPDATA%\EdgeAI`, then the build machine's Python.
+With no arguments it builds both the client-setup and standalone zips, and finds the runtime Python in this order: `EDGEAI_HOME`, `%LOCALAPPDATA%\EdgeAI`, then the build machine's Python.
 When it uses the build machine's Python, it copies that tree into `build\runtime-src` and installs pywin32 only there.
-Add `-Profile all` when the client-setup zip is also needed.
+Add `-Profile standalone` or `-Profile client-setup` when only one is needed.
 
 ```bat
 scripts\build.cmd
-scripts\build.cmd -Profile all -ClientSetupZip C:\path\to\client-setup.zip
+scripts\build.cmd -ClientSetupZip C:\path\to\client-setup.zip
+scripts\build.cmd -Profile standalone
 ```
 
 On Linux / macOS, tests run, but the runtime needs the client-setup zip.

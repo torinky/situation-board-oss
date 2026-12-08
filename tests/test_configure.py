@@ -36,6 +36,38 @@ class ConfigureTest(unittest.TestCase):
         self.assertEqual(merged["ai"]["cache_days"], 30)
         self.assertEqual(merged["ai"]["model"], "qwen")
 
+    def test_defaults_path_for_prefers_home_copy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / "releases" / "0.1.50" / "config").mkdir(parents=True)
+            (home / "releases" / "0.1.50" / "config" / "config.example.json").write_text(
+                "{}", encoding="utf-8"
+            )
+            (home / "current.txt").write_text("0.1.50\n", encoding="utf-8")
+            (home / "config-defaults.json").write_text("{}", encoding="utf-8")
+            self.assertEqual(
+                configure.defaults_path_for(home),
+                home / "config-defaults.json",
+            )
+
+    def test_load_config_merges_home_defaults_and_keeps_unknown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / "site").mkdir()
+            (home / "config-defaults.json").write_text(
+                json.dumps({"app": {"port": 8765, "bind": "127.0.0.1"}}),
+                encoding="utf-8",
+            )
+            path = home / "site" / "config.json"
+            path.write_text(
+                json.dumps({"app": {"port": 9000}, "unknown": {"keep": True}}),
+                encoding="utf-8",
+            )
+            data = configure.load_config(path, home=home)
+            self.assertEqual(data["app"]["port"], 9000)
+            self.assertEqual(data["app"]["bind"], "127.0.0.1")
+            self.assertTrue(data["unknown"]["keep"])
+
     def test_write_config_makes_backup(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "site" / "config.json"
@@ -61,11 +93,41 @@ class ConfigureTest(unittest.TestCase):
                 (data_dir / name).write_text("{}", encoding="utf-8")
             target, moved = configure.reset_runtime(data_dir)
             self.assertIsNotNone(target)
-            self.assertEqual(set(moved), {"view.json", "ai-cache.json", "ai-profile.json", "ai-fit.json"})
+            self.assertEqual(set(moved), {"view.json", "ai-cache.json", "ai-profile.json"})
             self.assertFalse((data_dir / "view.json").exists())
+            self.assertTrue((data_dir / "ai-fit.json").exists())
             self.assertTrue((data_dir / "keep.txt").exists())
             self.assertTrue((target / "view.json").is_file())
             self.assertEqual(configure.reset_runtime(data_dir), (None, []))
+
+    def test_app_release_src_uses_installed_app_layout(self):
+        """配布物の app/src を指す。releases/<版>/src ではない。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            src = home / "releases" / "0.1.52" / "app" / "src"
+            src.mkdir(parents=True)
+            (home / "current.txt").write_text("0.1.52\n", encoding="utf-8")
+            self.assertEqual(configure.app_release_src(home), src)
+
+    def test_main_adds_release_app_src_to_sys_path(self):
+        """退避の前に、現行リリースの app/src を import 元へ入れる。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            src = home / "releases" / "0.1.52" / "app" / "src"
+            (src / "situation_board").mkdir(parents=True)
+            (src / "situation_board" / "__init__.py").write_text("", encoding="utf-8")
+            (home / "current.txt").write_text("0.1.52\n", encoding="utf-8")
+            (home / "site").mkdir()
+            (home / "site" / "config.json").write_text("{}", encoding="utf-8")
+            saved = list(sys.path)
+            try:
+                with mock.patch.object(configure, "ask_yes", return_value=False):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        code = configure.main(["--home", str(home)])
+                self.assertEqual(code, 0)
+                self.assertIn(str(src), sys.path)
+            finally:
+                sys.path[:] = saved
 
     def test_ask_list_keeps_and_clears(self):
         with mock.patch("builtins.input", side_effect=["a@example.invalid, b@example.invalid、a@example.invalid"]):
@@ -134,14 +196,14 @@ class ConfigureTest(unittest.TestCase):
             "sources": {"outlook": {"enabled": True}},
             "ai": {"enabled": False},
             "identity": {
-                "partner_domains": ["a-partner.example", "b-partner.example"],
+                "partner_values": ["a-partner.example", "b-partner.example"],
                 "partner_names": ["A社", "B社"],
             },
         }
         with mock.patch("builtins.input", side_effect=[""] * 15 + ["n"]):
             with contextlib.redirect_stdout(io.StringIO()):
                 updates = configure.ask_settings(data)
-        self.assertEqual(updates["identity"]["partner_domains"], ["a-partner.example", "b-partner.example"])
+        self.assertEqual(updates["identity"]["partner_values"], ["a-partner.example", "b-partner.example"])
         self.assertEqual(updates["identity"]["partner_names"], ["A社", "B社"])
 
     def test_ask_settings_calendar_and_preset_effort_models(self):

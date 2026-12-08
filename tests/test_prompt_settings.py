@@ -87,9 +87,13 @@ class PromptDefaultsTest(PromptSettingsTestCase):
         in_use = {item["id"]: item["in_use"] for item in view["tasks"]}
         self.assertFalse(in_use["split"])
         self.assertTrue(all(value for key, value in in_use.items() if key != "split"))
-        self.assertEqual(view["tasks"][0]["base_version"], "classify-v6")
+        self.assertEqual(view["tasks"][0]["base_version"], "classify-v7")
         self.assertEqual(view["tasks"][1]["base_version"], "daily-v7")
         self.assertEqual(view["tasks"][2]["base_version"], "weekly-v8")
+    def test_classify_v7_prompt_exposes_direction_and_open_items(self):
+        text = prompt_settings.load_prompt("classify-v7")
+        for key in ("latest_outbound", "latest_received", "open_items", "owner"):
+            self.assertIn(key, text)
 
     def test_persona_presets_exist_only_for_persona_tasks(self):
         view = prompt_settings.view(self.config)
@@ -591,12 +595,16 @@ class SettingsCoverageTest(PromptSettingsTestCase):
         }
         result = settings.validate_identity(value)
         self.assertEqual(result["me_emails"], ["me@example.invalid"])
-        self.assertEqual(result["customer_domains"], [
+        self.assertEqual(result["customer_values"], [
             "customer-a.example.invalid",
             "customer-b.example.invalid",
         ])
         self.assertEqual(result["customer_names"], ["顧客A", "顧客A"])
-        self.assertEqual(result["internal_domain"], "internal.example.invalid")
+        self.assertEqual(result["customer_match_mode"], "domain")
+        self.assertEqual(result["internal_match_mode"], "domain")
+        self.assertNotIn("me_match_mode", result)
+        self.assertNotIn("internal_domain", result)
+        self.assertEqual(result["internal_values"], ["internal.example.invalid"])
 
     def test_identity_rejects_duplicate_domain_and_empty_label(self):
         value = {
@@ -687,7 +695,7 @@ class SettingsCoverageTest(PromptSettingsTestCase):
         self.assertEqual(saved["app"]["port"], 9001)
         self.assertFalse(saved["sources"]["outlook"]["enabled"])
         self.assertTrue(saved["sources"]["outlook_calendar"]["count_tentative"])
-        self.assertEqual(saved["identity"]["customer_domains"], ["customer.example.invalid"])
+        self.assertEqual(saved["identity"]["customer_values"], ["customer.example.invalid"])
         self.assertEqual(saved["ai"]["persona"], "member")
         self.assertEqual(saved["ai"]["model"], "fixture-model")
         self.assertEqual(saved["ai"]["cache_days"], 3)

@@ -337,7 +337,7 @@ class LLMClient:
             return self.prompt_parts(task).version
         except (OSError, ValueError):
             defaults = {
-                "classify": "classify-v6",
+                "classify": "classify-v7",
                 "split": "split-v1",
                 "split_action": "split-action-v1",
                 "split_chain": "split-chain-v1",

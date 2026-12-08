@@ -17,24 +17,20 @@ description: SituationBoard の Python 変更を、テスト・モック検査�
 ```bash
 PYTHONPATH=src python3 -m unittest discover -s tests
 python3 scripts/check_mock.py
+python3 scripts/check_ui_text.py
+python3 scripts/check_ui_state.py
 python3 scripts/docs_check.py
+python3 scripts/check_harness.py
+python3 scripts/check_windows_constraints.py
 ```
 
-3つとも終了コード 0 を確認する。失敗を飛ばして「完了」と言わない。
+すべて終了コード 0 を確認する。失敗を飛ばして「完了」と言わない。
 
 ## 3. UI を変えたとき
 
-```bash
-python3 scripts/build_mock.py
-```
-
-`mock/dist/situation-board-mock.html` をブラウザで開き、次を見る。
-
-- 390 / 1440 / 1920 の幅で横スクロールが出ない。
-- 保存、リセット、折り畳み、期間変更が動く。
-- 会社名、実パス、メール本文、件名、スクリーンショットが出ていない。
-
-モックを変えたら、実装の前に利用者へ確認を求める。
+`mock-review` スキルを読み、その手順を実行する。
+320 / 390 / 985 / 1440 / 1920px、5状態、文言、操作、モックと本番の対応を確認する。
+モックを変えたら、実装の前に利用者へ確認を求める。`src` は承認後に変える。
 
 ## 4. 差分を見る
 

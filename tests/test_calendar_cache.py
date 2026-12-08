@@ -134,7 +134,44 @@ class CalendarCacheTest(unittest.TestCase):
         self.assertEqual(event.ticket_refs, [])
         self.assertIsNone(event.online_meeting)
 
+    def test_event_ids_round_trip(self):
+        result = CalendarLoadResult(
+            events=[
+                CalendarEvent(
+                    id="ev-open",
+                    start_at="2026-11-11T09:00:00+09:00",
+                    end_at="2026-11-11T09:30:00+09:00",
+                    subject="A案件 定例",
+                    entry_id="ENTRY-SECRET",
+                    store_id="STORE-SECRET",
+                )
+            ],
+            as_of="2026-11-11T09:10:00+09:00",
+        )
+        calendar_cache.save(self.config, result)
+        data = calendar_cache.load(self.config)
+        event = data["events"][0]
+        self.assertEqual(event.entry_id, "ENTRY-SECRET")
+        self.assertEqual(event.store_id, "STORE-SECRET")
+        self.assertEqual(event.id, "ev-open")
+
     def test_old_cache_without_links_reads_as_null(self):
+        path = calendar_cache.cache_path(self.config)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            '{"version":3,"as_of":"2026-11-11T09:10:00+09:00","events":'
+            '[{"id":"old","start_at":"2026-11-11T09:00:00+09:00",'
+            '"subject":"古い","private":false}]}',
+            encoding="utf-8",
+        )
+        data = calendar_cache.load(self.config)
+        event = data["events"][0]
+        self.assertEqual(event.ticket_refs, [])
+        self.assertIsNone(event.online_meeting)
+        self.assertIsNone(event.entry_id)
+        self.assertIsNone(event.store_id)
+
+    def test_old_cache_version_is_ignored(self):
         path = calendar_cache.cache_path(self.config)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(
@@ -144,9 +181,8 @@ class CalendarCacheTest(unittest.TestCase):
             encoding="utf-8",
         )
         data = calendar_cache.load(self.config)
-        event = data["events"][0]
-        self.assertEqual(event.ticket_refs, [])
-        self.assertIsNone(event.online_meeting)
+        self.assertEqual(data["events"], [])
+        self.assertEqual(data["status"], "na")
 
     def test_duplicate_events_are_collapsed(self):
         result = CalendarLoadResult(

@@ -28,7 +28,8 @@ Outlook Classic の予定表を、読み取りだけ行う。
 
 保存するのは、予定 ID のハッシュ、開始、終了、件名、場所、終日・仮・非公開の別、
 Teams の参加プロバイダーと URL、件名の明示番号。
-生の予定 ID と本文は保存しない。
+Outlook で開くための `EntryID` と `StoreID` は、ローカルの予定キャッシュにだけ保存する。
+ログと `view.json` には生の値を出さず、`view.json` では `local_action` の中だけに置く。
 
 Teams の参加 URL を直接返す COM のプロパティは無い。
 `AppointmentItem.Body` に埋め込まれた URL を探し、`https` と許可ホストだけを採用する。
@@ -83,3 +84,20 @@ Teams の参加 URL がある件数だけにする。
 - URL は `https` だけを採用する。`http`、許可外のホスト、壊れた URL は捨てる。
 - 実機の Outlook Classic で、HTML と plain の予定、繰り返し、終日、共有予定表を確認する。
   確認できるまで、URL が取れない予定があっても失敗にしない。
+
+## 8. Outlook で開く
+
+- 予定のレコードに `EntryID` と `StoreID` を足す。値は Outlook の
+  `AppointmentItem.EntryID` と、`Parent.StoreID` から読む。
+- 予定の `id` は従来どおり `GlobalAppointmentID` または `EntryID` のハッシュである。
+  `EntryID` と `StoreID` は表示用の ID ではない。
+- 画面には、`EntryID` があるときだけ
+  `local_action = {kind: "open_event", entry_id, store_id}` を出す。
+  生の `entry_id` と `store_id` を別のキーで出さない。
+- 開く処理はメールと同じ `open_mail` モードを使う。
+  `GetItemFromID(entry_id, store_id)` で予定1件を解決し、`Display()` で表示する。
+  メール用の COM 処理を複製しない。
+- 予定の作成、変更、削除、招待の送信、承諾、辞退はしない。
+- 非公開の予定も開ける。件名と場所は「予定あり」と `null` のままにし、ログにも出さない。
+- 失敗の理由コードは `docs/reference/log-schema.md` の `open_event` に従う。
+- 予定キャッシュの版は 3 とする。版が古いキャッシュは読まず、次の取得で作り直す。

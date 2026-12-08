@@ -31,7 +31,7 @@ class WindowsBuildEntryTest(unittest.TestCase):
         self.assertIn("Get-FileHash", text)
         self.assertIn("EDGEAI_HOME", text)
         self.assertIn("pack-distribute-", text)
-        self.assertIn('[string]$PackageProfile = "standalone"', text)
+        self.assertIn('[string]$PackageProfile = "all"', text)
 
     def test_build_cmd_is_ascii_crlf_and_calls_build_ps1(self):
         path = ROOT / "scripts" / "build.cmd"

@@ -2,7 +2,7 @@
 status: active
 type: guide
 owner: torinky
-updated: 2026-11-30
+updated: 2026-12-08
 applies_to: v0.1.47
 supersedes: []
 superseded_by: null
@@ -54,7 +54,18 @@ cd C:\dev\<repo>
 python -m venv .venv
 ```
 
-7. 検査を通す。
+7. ブラウザ確認（E2E）もローカルで動かす場合は、固定した版の Playwright と Chromium を入れる。
+   Playwright MCP は Node 側で動く別のもので、Python の `playwright` パッケージは入らない。
+   Playwright の版を上げたら、`playwright install chromium` をやり直す。
+   入れていない環境と CI では E2E を skip する。
+   E2E テストを変えたときは、この環境で1回実行し、skip を通過として数えない。
+
+```bat
+.venv\Scripts\python.exe -m pip install -e ".[e2e]"
+.venv\Scripts\python.exe -m playwright install chromium
+```
+
+8. 検査を通す。
 
 ```bat
 scripts\check.cmd
@@ -73,7 +84,7 @@ Windows 以外の環境にも clone を置く場合は、同じツリーを両�
 2. `scripts\check.cmd` を通す。
 3. 会社固有の値、実パス、メール本文、件名が差分に無いことを確認する。
 4. commit して push する。
-5. 配布するときは `scripts\build.cmd` を引数なしで実行する。既定は standalone。
+5. 配布するときは `scripts\build.cmd` を引数なしで実行する。既定は client-setup と standalone の両方。
 
 UI を変えたときは `python scripts\build_mock.py` でモックを作り、ブラウザで保存、リセット、狭い幅を確認する。
 Playwright MCP は `file://` を開けない。モックは HTTP で配る。
@@ -98,13 +109,14 @@ python -m http.server 8791 --directory mock\dist
 
 ## 5. 確認済みと未確認
 
-確認済み（2026-11-30、Windows 11）:
+確認済み（2026-12-08、Windows 11）:
 
 - Python 3.14.10、Node 24、git 2.45 で clone できた。
 - Developer Mode を有効にすると symlink が作れた。
 - `.cmd` は CRLF、`.py` は LF で checkout された。
 - `.venv` を作り、`scripts\check.cmd` が unittest、check_mock、docs_check、check_windows_constraints を通した。
-- OpenCode Desktop から `scripts\check.cmd` を実行できた（593 テスト、skip 3）。
+- OpenCode Desktop から `scripts\check.cmd` を実行できた（skip 3）。
+- Playwright Python 1.65.3 と Chromium 1255 を `.venv` に入れ、検索 E2E 2件が通った。
 - Playwright MCP で HTTPS のページと、HTTP で配ったモックを表示できた。
 - Context7 MCP が応答し、DCP プラグインとスキル、サブエージェントが動いた。
 

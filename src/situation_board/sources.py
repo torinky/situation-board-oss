@@ -142,14 +142,79 @@ def load_dummy(config: dict[str, Any]) -> MailLoadResult:
     )
 
 
+_SUPPORTED_FOLDER_ROLES = ("inbox", "sent")
+
+
+def _int_setting(value: Any, default: int, low: int, high: int) -> int:
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        number = default
+    return max(low, min(high, number))
+
+
+def _sent_window_days(config: dict[str, Any], inbox_days: int) -> int:
+    """送信済みの取得日数を決める。0 の設定は自動とみなす。
+
+    受信の窓、表示期間、AI 整理の期間のうち最も長いものを使い、
+    キャッシュ保持（最大30日）を超えないようにする。
+    """
+    cfg = source_config(config, "outlook")
+    cache_days = _int_setting(cfg.get("cache_days", 30), 30, 1, 30)
+    app = config.get("app")
+    app_cfg = app if isinstance(app, dict) else {}
+    display_days = _int_setting(app_cfg.get("display_days", 7), 7, 1, 90)
+    ai = config.get("ai")
+    ai_cfg = ai if isinstance(ai, dict) else {}
+    organize_days = _int_setting(ai_cfg.get("organize_days", 7), 7, 1, 30)
+    explicit = _int_setting(cfg.get("sent_overlap_days", 0), 0, 0, 30)
+    window = max(inbox_days, display_days, organize_days)
+    if explicit > 0:
+        window = max(window, explicit)
+    return max(0, min(cache_days, window))
+
+
+def _folder_roles(config: dict[str, Any]) -> list[str]:
+    """宣言されたフォルダ役割を、重複を除いてそのまま渡す。
+
+    対応する役割の判定はワーカーが行い、未対応の役割も監査に残す。
+    """
+    cfg = source_config(config, "outlook")
+    raw = cfg.get("folders")
+    if raw is None:
+        return list(_SUPPORTED_FOLDER_ROLES)
+    values = raw if isinstance(raw, (list, tuple)) else [raw]
+    roles: list[str] = []
+    for value in values:
+        role = str(value or "").strip().lower()
+        if role and role not in roles:
+            roles.append(role)
+    return roles
+
+
 def _worker_payload(config: dict[str, Any], *, overlap_days: int | None = None) -> dict[str, Any]:
     cfg = source_config(config, "outlook")
-    days = overlap_days if overlap_days is not None else cfg.get("overlap_days", 2)
+    days = overlap_days if overlap_days is not None else cfg.get("overlap_days", 7)
+    inbox_days = _int_setting(days, 7, 0, 30)
+    sent_days = _sent_window_days(config, inbox_days)
+    max_items = _int_setting(cfg.get("max_items_per_folder", 500), 500, 1, 500)
+    inbox_max = _int_setting(cfg.get("inbox_max_items", max_items), max_items, 1, 500)
+    sent_max = _int_setting(cfg.get("sent_max_items", max_items), max_items, 1, 500)
+    max_scanned = _int_setting(cfg.get("max_scanned_per_folder", 0), 0, 0, 10000)
     return {
         "mode": "collect",
-        "max_items_per_folder": int(cfg.get("max_items_per_folder", 500)),
+        # 旧ワーカーとの互換。受信の上限として読む。
+        "max_items_per_folder": max_items,
+        "inbox_max_items": inbox_max,
+        "sent_max_items": sent_max,
+        # 0 は自動（フォルダの取得上限の2倍）。
+        "max_scanned_per_folder": max_scanned,
         "body_excerpt_chars": int(cfg.get("body_excerpt_chars", 2000)),
-        "overlap_days": int(days),
+        # 旧ワーカーとの互換。受信の日数として読む。
+        "overlap_days": inbox_days,
+        "inbox_overlap_days": inbox_days,
+        "sent_overlap_days": sent_days,
+        "folders": _folder_roles(config),
         "exclude_sensitivity": [
             int(value)
             for value in cfg.get("exclude_sensitivity", [2, 3])
@@ -191,6 +256,59 @@ _PROGRESS_KEYS = {
     "elapsed_ms",
     "error",
 }
+
+_AUDIT_TOTAL_LOG_KEYS = (
+    "total",
+    "restricted",
+    "window_out",
+    "scanned",
+    "kept",
+    "cap_hit",
+    "non_mail",
+    "sensitivity",
+    "item_error",
+    "missing_entry_id",
+    "missing_conversation_id",
+    "missing_body",
+    "duplicates",
+    "sort_skipped",
+)
+_AUDIT_LOG_KEYS = (
+    "window_days",
+    "max_items",
+    "max_scanned",
+    "cap_reason",
+    *_AUDIT_TOTAL_LOG_KEYS,
+)
+
+
+def _audit_for_log(audit: dict[str, Any]) -> dict[str, Any]:
+    """監査をログ用に絞る。フォルダ名とパスは残さず、役割とハッシュと件数だけにする。"""
+    folders: list[dict[str, Any]] = []
+    for raw in audit.get("folders") or []:
+        if not isinstance(raw, dict):
+            continue
+        folder: dict[str, Any] = {"role": raw.get("role"), "path_hash": raw.get("path_hash")}
+        folder.update({key: raw.get(key) for key in _AUDIT_LOG_KEYS})
+        folders.append(folder)
+    totals_raw = audit.get("totals") if isinstance(audit.get("totals"), dict) else {}
+    totals = {key: totals_raw.get(key) for key in _AUDIT_TOTAL_LOG_KEYS}
+    logged: dict[str, Any] = {"folders": folders, "totals": totals}
+    scope_raw = audit.get("scope") if isinstance(audit.get("scope"), dict) else None
+    if scope_raw is not None:
+        logged["scope"] = {
+            key: [str(value) for value in scope_raw.get(key) or []]
+            for key in ("declared", "read", "unsupported")
+        }
+    by_role = audit.get("window_days_by_role")
+    if isinstance(by_role, dict):
+        logged["window_days_by_role"] = {
+            str(role): value for role, value in by_role.items()
+        }
+    for key in ("window_days", "max_items_per_folder"):
+        if key in audit:
+            logged[key] = audit.get(key)
+    return logged
 
 
 def _read_progress(path: Path) -> dict[str, Any] | None:
@@ -280,16 +398,17 @@ def load_live(config: dict[str, Any], *, overlap_days: int | None = None) -> Mai
         raise SourceError(code, detail)
 
     diagnostics = result.get("diagnostics")
+    audit = result.get("audit")
+    log_payload: dict[str, Any] = {
+        "as_of": result.get("as_of"),
+        "message_count": len(result.get("messages") or []),
+    }
     if isinstance(diagnostics, list):
-        outlook_diag.append(
-            config,
-            "collect",
-            {
-                "as_of": result.get("as_of"),
-                "message_count": len(result.get("messages") or []),
-                "messages": diagnostics[:100],
-            },
-        )
+        log_payload["messages"] = diagnostics[:100]
+    if isinstance(audit, dict):
+        log_payload["audit"] = _audit_for_log(audit)
+    if isinstance(diagnostics, list) or isinstance(audit, dict):
+        outlook_diag.append(config, "collect", log_payload)
 
     messages: list[MailMessage] = []
     for raw in result.get("messages", []):
@@ -301,6 +420,7 @@ def load_live(config: dict[str, Any], *, overlap_days: int | None = None) -> Mai
                 subject=str(raw.get("subject") or ""),
                 sender_name=str(raw.get("sender_name") or ""),
                 sender_email=str(raw.get("sender_email") or ""),
+                sender_smtp_resolved=bool(raw.get("sender_smtp_resolved")),
                 to=[str(x) for x in raw.get("to") or []],
                 cc=[str(x) for x in raw.get("cc") or []],
                 received_at=iso_or_none(raw.get("received_at")),
@@ -313,6 +433,16 @@ def load_live(config: dict[str, Any], *, overlap_days: int | None = None) -> Mai
                 entry_id=raw.get("entry_id"),
                 store_id=raw.get("store_id"),
                 folder=str(raw.get("folder") or "inbox"),
+                folder_path=(
+                    raw.get("folder_path")
+                    if isinstance(raw.get("folder_path"), str) and raw.get("folder_path")
+                    else None
+                ),
+                folder_name=(
+                    raw.get("folder_name")
+                    if isinstance(raw.get("folder_name"), str) and raw.get("folder_name")
+                    else None
+                ),
                 is_from_me=bool(raw.get("is_from_me")),
                 due_hint=raw.get("due_hint") if isinstance(raw.get("due_hint"), str) else None,
                 internet_message_id_hash=(
@@ -320,6 +450,29 @@ def load_live(config: dict[str, Any], *, overlap_days: int | None = None) -> Mai
                     if isinstance(raw.get("internet_message_id_hash"), str)
                     else None
                 ),
+                in_reply_to_hash=(
+                    raw.get("in_reply_to_hash")
+                    if isinstance(raw.get("in_reply_to_hash"), str)
+                    else None
+                ),
+                references_hashes=[
+                    str(value)
+                    for value in raw.get("references_hashes") or []
+                    if isinstance(value, str) and value
+                ],
+                conversation_index_hash=(
+                    raw.get("conversation_index_hash")
+                    if isinstance(raw.get("conversation_index_hash"), str)
+                    else None
+                ),
+                list_id_hash=(
+                    raw.get("list_id_hash")
+                    if isinstance(raw.get("list_id_hash"), str)
+                    else None
+                ),
+                auto_submitted=bool(raw.get("auto_submitted")),
+                precedence_bulk=bool(raw.get("precedence_bulk")),
+                forwarded=bool(raw.get("forwarded")),
                 last_modified_at=(
                     raw.get("last_modified_at") if isinstance(raw.get("last_modified_at"), str) else None
                 ),
@@ -335,6 +488,7 @@ def load_live(config: dict[str, Any], *, overlap_days: int | None = None) -> Mai
         error_code=None,
         is_dummy=False,
         detail="outlook com",
+        audit=audit if isinstance(audit, dict) else None,
     )
 
 
@@ -463,6 +617,8 @@ def load_calendar(
                 online_meeting=None
                 if private
                 else calendar_links.online_meeting_of(raw.get("online_meeting")),
+                entry_id=str(raw.get("entry_id") or "") or None,
+                store_id=str(raw.get("store_id") or "") or None,
             )
         )
     events.sort(key=lambda event: event.start_at or "")

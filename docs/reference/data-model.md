@@ -2,8 +2,8 @@
 status: active
 type: reference
 owner: torinky
-updated: 2026-11-30
-applies_to: v0.1.45
+updated: 2026-12-06
+applies_to: v0.1.50
 supersedes: []
 superseded_by: null
 ---
@@ -97,6 +97,13 @@ CREATE TABLE mail_item (
   store_id TEXT NOT NULL,
   entry_id TEXT NOT NULL,
   internet_message_id_hash TEXT,
+  in_reply_to_hash TEXT,             -- 親メールの InternetMessageID のハッシュ
+  references_hashes_json TEXT,       -- 新しい順、最大20件
+  conversation_index_hash TEXT,
+  list_id_hash TEXT,
+  auto_submitted INTEGER NOT NULL DEFAULT 0,
+  precedence_bulk INTEGER NOT NULL DEFAULT 0,
+  forwarded INTEGER NOT NULL DEFAULT 0,
   conversation_id TEXT,
   conversation_topic TEXT,
   folder_id TEXT,
@@ -144,8 +151,12 @@ CREATE INDEX idx_mail_item_internet_id ON mail_item(internet_message_id_hash);
 
 ```sql
 CREATE TABLE mail_thread (
-  id TEXT PRIMARY KEY,               -- conversation_id または正規化件名のハッシュ
-  topic TEXT,
+  id TEXT PRIMARY KEY,               -- ConversationID、返信ヘッダ、ConversationTopic、正規化件名、メッセージ ID のハッシュ
+  topic TEXT,                        -- 表示用の件名
+  conversation_topic TEXT,           -- Outlook の ConversationTopic。まとめ方の手掛かり
+  thread_key_kind TEXT,              -- conversation_id | conversation_topic | subject | message_id | merged_conversation_topic | reference | manual
+  merge_guard TEXT,                  -- まとめたときの検査。まとめていなければ NULL
+  merged_from_count INTEGER NOT NULL DEFAULT 0,
   participants_json TEXT,
   first_message_at TEXT,
   last_message_at TEXT,
@@ -163,6 +174,48 @@ CREATE TABLE mail_thread (
 CREATE INDEX idx_mail_thread_status_priority
   ON mail_thread(status, priority DESC, last_message_at DESC);
 ```
+
+スレッドのまとめ方は、手動の指定、`In-Reply-To`、`References`、`ConversationID`、
+返信の印がある `ConversationTopic`、返信の印がある正規化件名、メッセージ ID の順である。
+返信ヘッダの親が範囲にないときは、`References` の次の親を探す。
+`ConversationID` が同じメールは、手動の分割指定がない限り同じスレッドにする。
+返信ヘッダで別の `ConversationID` につなぐときは、参加者、相手、14日以内（設定可）、向き、
+StoreID、チケット番号、`List-Id`、転送を検査する。
+`ConversationTopic` と件名でまとめるときは、生の件名が返信の印を持つことを必須にする。
+返信の印がないメール、転送だけのメール、自動返信は、返信ヘッダがない限り件名でまとめない。
+`thread_key_kind` は `conversation_id`、`conversation_topic`、`subject`、
+`message_id`、`merged_conversation_topic`、`reference`、`manual` のどれかである。
+`reference` は返信ヘッダでつないだスレッド、`manual` は利用者が分割・統合したスレッドである。
+`merge_guard` はまとめたときの検査名だけを持ち、件名や本文を持たない。
+`merged_from_count` はまとめる前の単位の数である。
+`In-Reply-To`、`References` などは #75 でコード上は取得し、生値は保存しない。Windows 実機でのプロパティタグの確認は未確認である。
+
+### 3.5.1 手動の分割・統合と別アドレス
+
+`triage.json` の `thread_override` は、利用者が確定した分割・統合だけを持つ。
+
+```json
+{
+  "version": 2,
+  "thread_override": {
+    "messages": {"mail:<hash>": "mail:thread:<hash>"},
+    "aliases": {"mail:thread:<old>": "mail:thread:<new>"}
+  }
+}
+```
+
+- `messages` は、メールをどのスレッドへ置くかの指定である。キーは `mail:<hash>` で、生の EntryID や Message-ID ではない。
+- `aliases` は、統合前のスレッド ID から統合後の ID への別名である。
+- 分割の新しいスレッド ID は、選んだメール ID を並べた文字列の SHA-1 先頭8文字から作る。
+  件名、本文、アドレスは ID に入れない。
+- 統合では、元スレッドのメールをすべて統合先へ割り当て、旧 ID を別名に残す。
+- トリアージ、工数、ベースラインの参照は別名をたどる。下書きは未実装であり、実装時に同じ規則を使う。
+- 両方に判断があり、内容が食い違うときは新しい判断を残さず、そのスレッドを未判定に戻す。
+  画面には「判断が競合したため、未判定に戻しました」と出す。
+- 分割・統合の直後だけ、直前の `triage.json` とベースラインをメモリに保持し、取り消しに使う。
+  再起動をまたぐ取り消し履歴は保存しない。
+- 別アドレスは `site/config.json` の `identity.address_aliases` に `{別アドレス: 代表アドレス}` で置く。
+  相手分類とスレッド統合だけに使い、`view.json` とログには出さない。
 
 ### 3.6 `external_issue`
 
@@ -238,293 +291,12 @@ CREATE INDEX idx_record_category ON record(primary_category);
 元データは `mail_item`、`mail_thread`、`external_issue` に残る。
 分類は `classification` から結合する。
 
-### 3.8 `classification`
+## 4. AI と作業層のテーブル
 
-AI と決定的ルールによる分類のキャッシュ。
+分類、差分、AI キャッシュ、要約、分割候補、作業単位、下書き、予定、イベント、`app_meta` は
+[data-model/ai-and-work.md](data-model/ai-and-work.md) を参照する。
 
-```sql
-CREATE TABLE classification (
-  record_id TEXT PRIMARY KEY,
-  source TEXT NOT NULL,
-  source_id TEXT NOT NULL,
-  content_hash TEXT NOT NULL,
-  primary_category TEXT NOT NULL,
-  secondary_tags_json TEXT,
-  confidence REAL,
-  reason TEXT,
-  model TEXT,
-  prompt_version TEXT NOT NULL,
-  classified_at TEXT NOT NULL
-);
-CREATE INDEX idx_classification_category
-  ON classification(primary_category, confidence DESC);
-```
-
-`content_hash` が変わったら再分類する。
-AI が落ちた場合は、決定的なカテゴリだけを入れる。
-
-### 3.9 `diff`
-
-前回の起動時から変わったもの。
-
-```sql
-CREATE TABLE diff (
-  id INTEGER PRIMARY KEY,
-  record_id TEXT NOT NULL,
-  change_type TEXT NOT NULL,         -- new | updated | waiting | needs_reply | deadline | resolved | classified | split_suggested | work_item_linked | draft_created | digest_updated | schedule_conflict
-  changed_at TEXT NOT NULL,
-  previous_state_json TEXT,
-  current_state_json TEXT,
-  ai_json TEXT,
-  model TEXT,
-  prompt_version TEXT,
-  created_at TEXT NOT NULL,
-  UNIQUE(record_id, change_type, changed_at)
-);
-CREATE INDEX idx_diff_changed ON diff(changed_at DESC);
-```
-
-### 3.10 `ai_cache`
-
-同じ内容を何度も分類・要約しないためのキャッシュ。
-
-```sql
-CREATE TABLE ai_cache (
-  key TEXT PRIMARY KEY,              -- hash(kind, record_id, content_hash, prompt_version)
-  kind TEXT NOT NULL,                -- classification | split | daily | weekly | draft | annotation
-  record_id TEXT,
-  content_hash TEXT,
-  prompt_version TEXT NOT NULL,
-  model TEXT,
-  result_json TEXT NOT NULL,
-  created_at TEXT NOT NULL
-);
-CREATE INDEX idx_ai_cache_kind ON ai_cache(kind, created_at DESC);
-```
-
-### 3.11 `digest`
-
-1日要約と1週間要約。
-
-```sql
-CREATE TABLE digest (
-  id INTEGER PRIMARY KEY,
-  kind TEXT NOT NULL,                -- daily | weekly
-  period_start TEXT NOT NULL,
-  period_end TEXT NOT NULL,
-  generated_at TEXT NOT NULL,
-  model TEXT,
-  prompt_version TEXT NOT NULL,
-  body_json TEXT NOT NULL,
-  status TEXT NOT NULL,              -- ok | fallback | error
-  UNIQUE(kind, period_start, period_end)
-);
-CREATE INDEX idx_digest_period ON digest(kind, period_end DESC);
-```
-
-`body_json` には、見出し、overview、activity、report、insights、work、bullet、counts、unknowns を入れる。
-本文の全文やメールアドレスは入れない。
-v0.1.7 の暫定保存 `data/digests.json` も同じ形を使う。
-
-### 3.12 `split_suggestion`
-
-チェーンメールの分割候補。
-
-```sql
-CREATE TABLE split_suggestion (
-  id INTEGER PRIMARY KEY,
-  source_record_id TEXT NOT NULL,
-  source_message_id TEXT,
-  content_hash TEXT NOT NULL,
-  topics_json TEXT NOT NULL,
-  model TEXT,
-  prompt_version TEXT NOT NULL,
-  created_at TEXT NOT NULL,
-  status TEXT NOT NULL               -- suggested | accepted | dismissed
-);
-CREATE INDEX idx_split_source ON split_suggestion(source_record_id);
-```
-
-`topics_json` の各要素は、見出し、抜粋、種類、誰が動くか、期限候補、既存チケット候補、確信度を持つ。
-採用・却下は人が行う。
-
-### 3.13 `work_item`
-
-ローカルの作業単位。チケットそのものではなく、外部チケットへの個人の注釈である。
-人間が見る番号は持たない。`id` は内部 ID であり、画面にもメールにも出さない。
-
-```sql
-CREATE TABLE work_item (
-  id INTEGER PRIMARY KEY,
-  external_system TEXT,              -- redmine | gitlab | NULL
-  external_id TEXT,                  -- 12345, 45
-  external_url TEXT,
-  title TEXT NOT NULL,
-  local_status TEXT NOT NULL,        -- inbox | open | waiting | blocked | done | archived
-  next_action TEXT,
-  due_at TEXT,
-  priority INTEGER NOT NULL DEFAULT 0,
-  effort_minutes INTEGER,
-  source_excerpt TEXT,
-  tags_json TEXT,
-  legacy_ref TEXT,                   -- 旧ローカル番号。移行専用。画面に出さない
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL,
-  closed_at TEXT,
-  CHECK (
-    (external_system IS NULL AND external_id IS NULL) OR
-    (external_system IS NOT NULL AND external_id IS NOT NULL)
-  ),
-  UNIQUE(external_system, external_id)
-);
-CREATE INDEX idx_work_item_status_due ON work_item(local_status, due_at);
-CREATE INDEX idx_work_item_updated ON work_item(updated_at DESC);
-CREATE INDEX idx_work_item_external ON work_item(external_system, external_id);
-```
-
-`source_excerpt` は、選択部分から作ったときの短い抜粋である。
-本文全体を保存しない。
-
-`legacy_ref` は、旧版の `SB-YYYY-NNN` を移行したときだけ入れる。
-新しい作業単位には付けない。
-画面、メール、`data.json` の表示用フィールドには出さない。
-
-### 3.14 `work_item_link`
-
-メールと作業単位の多対多の紐づけ。
-
-```sql
-CREATE TABLE work_item_link (
-  id INTEGER PRIMARY KEY,
-  work_item_id INTEGER NOT NULL REFERENCES work_item(id) ON DELETE CASCADE,
-  source TEXT NOT NULL,              -- outlook | redmine | gitlab | organization_ai | local
-  kind TEXT NOT NULL,                -- origin | split | update | reply | related | attachment
-  source_id TEXT NOT NULL,           -- mail_item.id, mail_thread.id, record.id
-  source_url TEXT,
-  excerpt TEXT,
-  linked_at TEXT NOT NULL,
-  UNIQUE(work_item_id, source, source_id, kind)
-);
-CREATE INDEX idx_work_item_link_item ON work_item_link(work_item_id);
-CREATE INDEX idx_work_item_link_source ON work_item_link(source, source_id);
-```
-
-`kind='split'` のときは、`excerpt` に分割した部分を残す。
-1つのメールが複数の作業単位に `split` で紐づくことを許す。
-
-### 3.15 `draft`
-
-返信の下書き。送信はしない。
-
-```sql
-CREATE TABLE draft (
-  id INTEGER PRIMARY KEY,
-  work_item_id INTEGER REFERENCES work_item(id) ON DELETE SET NULL,
-  external_system TEXT,              -- redmine | gitlab
-  external_id TEXT,                  -- 件名に載せる番号
-  source_message_id TEXT,
-  kind TEXT NOT NULL,                -- ack | answer | request | status | decline | schedule
-  subject TEXT NOT NULL,
-  body TEXT NOT NULL,
-  status TEXT NOT NULL,              -- suggested | copied | created_in_outlook | discarded
-  model TEXT,
-  prompt_version TEXT,
-  created_at TEXT NOT NULL
-);
-CREATE INDEX idx_draft_item ON draft(work_item_id, created_at DESC);
-```
-
-`body` はローカルの DB にだけ保存する。
-ログに全文を残さない。
-`status='created_in_outlook'` は、`Display()` に成功したときだけ付ける。
-`external_system` と `external_id` が空の下書きは作らない。
-
-### 3.16 `work_item_event`
-
-作業単位の変更履歴。追跡と検証に使う。
-
-```sql
-CREATE TABLE work_item_event (
-  id INTEGER PRIMARY KEY,
-  work_item_id INTEGER NOT NULL REFERENCES work_item(id) ON DELETE CASCADE,
-  at TEXT NOT NULL,
-  kind TEXT NOT NULL,                -- created | linked | split | status | due | draft | note | issue_opened
-  detail_json TEXT
-);
-CREATE INDEX idx_work_item_event_item ON work_item_event(work_item_id, at DESC);
-```
-
-### 3.17 `calendar_event`
-
-予定表の読み取り結果。デモ後。
-書き込みはしない。
-
-```sql
-CREATE TABLE calendar_event (
-  id TEXT PRIMARY KEY,               -- 予定IDのハッシュ。生の ID は保存しない
-  subject TEXT NOT NULL,             -- 非公開・機密は「予定あり」
-  start_at TEXT NOT NULL,
-  end_at TEXT NOT NULL,
-  is_all_day INTEGER NOT NULL DEFAULT 0,
-  is_private INTEGER NOT NULL DEFAULT 0,
-  is_tentative INTEGER NOT NULL DEFAULT 0,
-  location TEXT,                     -- 非公開・機密は NULL
-  online_meeting_provider TEXT,      -- teams。無ければ NULL
-  online_meeting_url TEXT,           -- https の参加 URL。無ければ NULL
-  ticket_refs_json TEXT,             -- 件名の明示番号。無ければ NULL
-  source_id TEXT,
-  last_seen_at TEXT NOT NULL
-);
-CREATE INDEX idx_calendar_start ON calendar_event(start_at);
-```
-
-予定の本文、参加者、主催者、添付は保存しない。
-件名、時刻、場所、終日・仮・非公開の別、Teams の参加 URL、件名の明示番号だけを保存する。
-本文は Teams の参加 URL を抽出するためだけに読み、保存しない。
-非公開・機密の予定は、Outlook ワーカーの時点で件名を「予定あり」にし、場所、参加 URL、
-チケット番号を落とす。本文も読まない。
-アプリ本体は、非公開の予定の元の件名と場所を受け取らない。
-
-C1 では SQLite ではなく `data/calendar-cache.json` に同じ項目を保存する。
-`organizer`、`busy_status`、`recurrence_state` は持たない。
-必要になったとき、外側の予定への参照だけを足す。
-キャッシュの版は 2 に上げる。旧キャッシュは新しい項目を `null` として読む。
-
-### 3.18 `event`
-
-検証用のローカル計測。外部に送らない。
-
-```sql
-CREATE TABLE event (
-  id INTEGER PRIMARY KEY,
-  at TEXT NOT NULL,
-  kind TEXT NOT NULL,                -- open | refresh | open_mail | classify_view | split_view | split_accept | daily_view | weekly_view | source_open | work_item_link | issue_open_new | draft_create | draft_open | ai_feedback | error
-  detail_json TEXT
-);
-CREATE INDEX idx_event_at ON event(at DESC);
-```
-
-### 3.19 `app_meta`
-
-```sql
-CREATE TABLE app_meta (
-  key TEXT PRIMARY KEY,
-  value TEXT
-);
-```
-
-- `last_success_outlook`: 最後に成功したメール取得時刻。
-- `last_success_redmine`: 最後に成功した Redmine 取得時刻。
-- `last_success_gitlab`: 最後に成功した GitLab 取得時刻。
-- `last_build`: 最後に `data.json` を書いた時刻。
-- `last_daily_digest`: 最後に日次要約を生成した時刻。
-- `last_weekly_digest`: 最後に週次要約を生成した時刻。
-- `prompt_version`: 現在のプロンプト版。
-- `installed_version`: 実行中の版。
-- `ticket_system`: `redmine` または `gitlab`。
-- `ticket_id_format`: `prefixed` または `native`。
-
-## 4. 保持期間
+## 5. 保持期間
 
 | データ | 既定 | 備考 |
 |---|---|---|
@@ -548,15 +320,24 @@ CREATE TABLE app_meta (
 削除は取得の最後に、バッチで行う。
 `VACUUM` は月1回まで。頻繁に実行しない。
 
-## 5. 表示データとの関係
+## 6. 表示データとの関係
 
-v0.1 の画面が読む表示データは `view.json` の schema_version 16 であり、契約は
+v0.1 の画面が読む表示データは `view.json` の schema_version 20 であり、契約は
 [view-schema.md](view-schema.md) を正本とする。
 0.1.41 の実装は 12、0.1.42 は 13、0.1.43 は 14、0.1.44 は 15、0.1.45 は 16 である。
 15 では、分類の定義を `workflow.categories` に持ち、`view.json` の `categories` と
 分類別の `counts` に反映する。長期的な `category` テーブルの案は変えない。
 16 では、回答の返信を完了とは別に示す `answered_by_reply`、`answer_source`、
 `answer_basis` を `threads` に足す。
+17 では、最後に送った宛先 `last_to`、`last_cc` と最新の受信 `latest_received_*` を足す。
+18 では、最新メッセージの `folder_path`、`folder_name` を `threads` に、
+抽出の監査 `audit` を `sources` に足す。フォルダは `mail_folder`、メッセージの所属は
+`mail_item.folder_id` が受ける。
+19 では、予定に Outlook で開く `local_action` を足す。予定表への書き込みは行わない。
+20 では、最後に送った宛先のアドレス `last_to_emails`、`last_cc_emails` を `threads` に足す。
+メール詳細から相手を分類するときに、表示名だけでなく住所も設定へ入れられるようにするためである。
+住所は `mail-cache.json` にある `to` / `cc` から作り、小文字にそろえる。取れない要素は空文字にし、表示名だけの登録は残す。
+学習した住所を別のファイルにためる案は、ADR-0140 で今は採らない。
 
 v0.1.7 では、SQLite の `digest` テーブルをまだ作っていない。
 日次要約は `data/digests.json` に日付ごとに保存し、週次はその7日分から作る。
@@ -565,6 +346,10 @@ SQLite を入れるときは、このファイルから `digest` テーブルへ
 
 メールは `data/mail-cache.json` に30日分を残す。
 件名、宛先、短い本文、期限、チケット番号だけを持ち、添付と全文は持たない。
+返信関係は `in_reply_to_hash`、`references_hashes`、`conversation_index_hash`、
+`list_id_hash`、`auto_submitted`、`precedence_bulk`、`forwarded` を持つ。
+ハッシュは `InternetMessageID` と同じ正規化と SHA-1 を使い、生のヘッダは持たない。
+未知の新しい版のキャッシュは読まず、上書きもしない。更新を戻したときに新しい項目を失わないためである。
 表示期間を広げるときは、このキャッシュから `view.json` を作り直さずに絞る。
 SQLite を入れるときは、`mail_item` と `mail_thread` へ移す。
 
@@ -582,7 +367,7 @@ SQLite を入れるときは、`calendar_event` へ移す。
 表示用の `data.json`（schema_version 2）の旧案は、現在の実装ではない。
 現在の実装は、この旧案ではなく `view.json` を書く。
 
-## 6. マイグレーション
+## 7. マイグレーション
 
 - `PRAGMA user_version` を使う。現行は `2`。
 - v1 の `ticket`、`ticket_link`、`ticket_event`、`ticket_seq_*` は v2 で廃止する。
@@ -599,16 +384,19 @@ SQLite を入れるときは、`calendar_event` へ移す。
 - 古いアプリで新しい DB を開かない。`schema_version` が高ければ起動を拒否する。
 - 移行の履歴は `src/situation_board/migrations/` に置く。
 
-## 7. 索引の方針
+## 8. 検索索引
 
-- デモでは全文検索を入れない。
-- 件名、送信者、日付、状態、優先度、外部チケット番号で絞る。
-- 外部チケット番号は完全一致の索引を張る。件名の部分一致より先に引く。
-- 分類は `primary_category` と `confidence` で絞る。
-- 日本語の全文検索が必要になったら、FTS5 の trigram か、外部の検索ライブラリを検討する。
-  ただし、依存と DB サイズが増えるため、デモ後にする。
+- 表示用の `view.json` とは別に `app_data_dir(config)/search.sqlite3` を作り、メール（完了・非表示を含む）、BRIEF、WEEK、分割候補、予定を索引する。
+- `search_document` は `id`、`search_key`、`kind`、`subject`、`excerpt`、`sender`、`folder`、`category`、`ticket`、`due`、`at`、`hidden`、`unread`、`message_count`、`content_hash`、`updated_at` を持つ。`id` と `search_key` は同じ値で画面の `data-search-key` と一致し、`kind` は `mail`、`brief`、`weekly`、`split`、`schedule`、`hidden` は完了・非表示のメールで 1 になる。`at` はメールの最終受信、分割候補の受信、予定の開始を並べるための ISO 時刻で、値が無い行は空にする。
+- 索引に入れるのはメタデータと抜粋だけ。メール本文の全体と添付は保存しない。
+- FTS5 の `search_fts` は `subject`、`excerpt`、`sender`、`folder`、`category`、`ticket`、`due` を索引する。`trigram`、`unicode61` の順に試し、使えなければ `LIKE` だけにする。2文字以下の語と、項目を絞った検索は `LIKE` で補い、対象は指定された項目だけにする。
+- `content_hash` が変わった行だけを更新し、`view.json` から消えた id は索引から消す。`schema_version` が変わった DB は索引だけを作り直す。
+- `GET /api/search` は `q`、`limit`、`scopes`、`fields`、`sort` を受ける。`scopes` は `mail`、`brief`、`weekly`、`split`、`schedule`、`hidden` のカンマ区切りで、`hidden` は種類ではなく完了・非表示を含める指定である。`fields` は `subject`、`excerpt`、`sender`、`folder`、`category`、`ticket`、`due` のカンマ区切りで、指定が無ければすべて、未知の値は無視する。`sort` は `relevance`、`newest`、`due` のいずれかで、省略時と未知の値は `relevance` にする。
+- `relevance` は FTS5 の `bm25`、`LIKE` では更新の新しい順にする。`newest` は `at` の新しい順、`due` は `due` の近い順にし、空の値は最後へ置く。並び順が同じ行は関連度で決める。
+- 応答は `schema_version` 3 の独立した契約を返す。`results[]` は `id`、`key`、`kind`、`title`、`subject`、`excerpt`、`sender`、`folder`、`category`、`ticket`、`due`、`at`、`hidden`、`unread`、`message_count`、`matched` を持ち、`sort` に実際に使った並び順を返す。
+- `state` は索引が空なら `empty`、DB の失敗なら `error` とし、0件と混同しない。0件は `ready` と `count: 0` で返す。
 
-## 8. テスト用 fixture
+## 9. テスト用 fixture
 
 - `fixtures/sample_data.json` は匿名の `data.json`。
 - 実在の人名、メールアドレス、件名、会社名、チケット番号を使わない。

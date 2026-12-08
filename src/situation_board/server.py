@@ -8,16 +8,19 @@
 from __future__ import annotations
 
 import atexit
+import hashlib
 import hmac
 import json
+import os
+import re
 import secrets
 import signal
 import subprocess
 import sys
 import threading
 import time
-import webbrowser
 from contextlib import contextmanager
+from copy import deepcopy
 from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -25,10 +28,13 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
 
-from . import __version__, ai_tune, calendar_cache, change_baseline, doctor, schedule, settings, triage
+from . import __version__, airgap_log, ai_tune, calendar_cache, change_baseline, config_defaults, doctor, maintenance, outlook_diag, schedule, search as search_store, settings, triage
+from .browser import open_window
 from .build import build_view, load_view, write_view
 from .config import app_data_dir, is_windows, load_config
+from .llm import LLMClient
 from .llm_tasks import load_classification_cache
+from .models import MailLoadResult
 from .instance import InstanceLock, clear_endpoint, wait_endpoint, write_endpoint
 from .view_range import filter_view
 from .logging_util import (
@@ -51,6 +57,27 @@ def _script_json(value: Any) -> str:
     return text.replace("</", "<\\/").replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
 
 
+def _classification_signature(config: dict[str, Any]) -> str:
+    """スレッドの分類を変える設定だけを、比較用の文字列にする。"""
+    workflow = config.get("workflow") if isinstance(config.get("workflow"), dict) else {}
+    identity = config.get("identity") if isinstance(config.get("identity"), dict) else {}
+    legacy_keys = {
+        "internal_domain",
+        "internal_domains",
+        "customer_domains",
+        "partner_domains",
+    }
+    identity = {key: value for key, value in identity.items() if key not in legacy_keys}
+    categories = workflow.get("categories") if isinstance(workflow.get("categories"), list) else []
+    return json.dumps(
+        {"identity": identity, "categories": categories},
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    )
+
+
 REFRESH_STEPS: tuple[tuple[str, str], ...] = (
     ("load", "メール取得"),
     ("thread", "スレッド化"),
@@ -67,6 +94,224 @@ def _refresh_steps() -> list[dict[str, str]]:
         {"id": step_id, "label": label, "status": "pending", "detail": ""}
         for step_id, label in REFRESH_STEPS
     ]
+
+
+OPEN_MAIL_TIMEOUT_SECONDS = 20
+AUDIT_TOTAL_KEYS = (
+    "total",
+    "restricted",
+    "window_out",
+    "scanned",
+    "kept",
+    "cap_hit",
+    "non_mail",
+    "sensitivity",
+    "item_error",
+    "missing_entry_id",
+    "missing_conversation_id",
+    "missing_body",
+    "duplicates",
+)
+OPEN_MAIL_REASONS = (
+    "unsupported_platform",
+    "dummy_data",
+    "bad_request",
+    "worker_start",
+    "worker_timeout",
+    "worker_output",
+    "outlook_not_running",
+    "item_not_found",
+    "store_mismatch",
+    "display_denied",
+    "com_error",
+    "unknown",
+)
+OPEN_MAIL_MESSAGES = {
+    "unsupported_platform": "この環境では Outlook を開けません。Windows のデスクトップで開いてください。",
+    "dummy_data": "デモデータのメールは Outlook で開けません。実データの画面で開いてください。",
+    "bad_request": "メールの指定が足りないため開けません。画面を更新して、もう一度開いてください。",
+    "worker_start": "Outlook を開く処理を開始できませんでした。少し待って、もう一度開いてください。",
+    "worker_timeout": "Outlook の応答が時間内に返りませんでした。Outlook の状態を確認して、もう一度開いてください。",
+    "worker_output": "Outlook の応答を読めませんでした。もう一度開いてください。",
+    "outlook_not_running": "Outlook を認識できませんでした。Outlook が起動しているか確認して、もう一度開いてください。",
+    "item_not_found": "このメールが見つかりません。削除または移動された可能性があります。一覧を更新して、もう一度開いてください。",
+    "store_mismatch": "このメールの保存場所が変わりました。一覧を更新して、もう一度開いてください。",
+    "display_denied": "Outlook がこのメールの表示を許可しませんでした。Outlook のセキュリティ設定を確認して、もう一度開いてください。",
+    "com_error": "Outlook とのやり取りでエラーが起きました。Outlook の状態を確認して、もう一度開いてください。",
+    "unknown": "Outlook で開けませんでした。原因は分かりません。Outlook の状態を確認して、もう一度開いてください。",
+}
+OPEN_EVENT_MESSAGES = {
+    "unsupported_platform": "この環境では Outlook を開けません。Windows のデスクトップで開いてください。",
+    "dummy_data": "デモデータの予定は Outlook で開けません。実データの画面で開いてください。",
+    "bad_request": "予定の指定が足りないため開けません。画面を更新して、もう一度開いてください。",
+    "worker_start": "Outlook を開く処理を開始できませんでした。少し待って、もう一度予定を開いてください。",
+    "worker_timeout": "Outlook の応答が時間内に返りませんでした。Outlook の状態を確認して、もう一度予定を開いてください。",
+    "worker_output": "Outlook の応答を読めませんでした。もう一度予定を開いてください。",
+    "outlook_not_running": "Outlook を認識できませんでした。Outlook が起動しているか確認して、もう一度予定を開いてください。",
+    "item_not_found": "この予定が見つかりません。削除または移動された可能性があります。カレンダーを更新して、もう一度開いてください。",
+    "store_mismatch": "この予定の保存場所が変わりました。カレンダーを更新して、もう一度開いてください。",
+    "display_denied": "Outlook がこの予定の表示を許可しませんでした。Outlook のセキュリティ設定を確認して、もう一度開いてください。",
+    "com_error": "Outlook とのやり取りでエラーが起きました。Outlook の状態を確認して、もう一度予定を開いてください。",
+    "unknown": "Outlook で予定を開けませんでした。原因は分かりません。Outlook の状態を確認して、もう一度予定を開いてください。",
+}
+OPEN_EVENT_REASONS = OPEN_MAIL_REASONS
+_WORKER_OPEN_MAIL_REASONS = frozenset(
+    {"bad_request", "outlook_not_running", "item_not_found", "display_denied", "com_error"}
+)
+_OPEN_MAIL_STAGES = frozenset({"outlook", "item_resolve", "display"})
+_OPEN_MAIL_MESSAGE_CLASSES = frozenset(
+    {"note", "appointment", "meeting", "schedule", "report", "ndr", "recall", "task", "post", "other"}
+)
+_OPEN_MAIL_FOLDERS = frozenset({"inbox", "sent", "drafts", "outbox", "deleted", "other"})
+_HRESULT_RE = re.compile(r"0x[0-9A-F]{8}")
+_EXCEPTION_RE = re.compile(r"[A-Za-z_][\w.]{0,80}")
+
+
+def _safe_int(value: Any, *, maximum: int = 600_000) -> int | None:
+    try:
+        return max(0, min(int(value), maximum))
+    except (TypeError, ValueError):
+        return None
+
+
+def _safe_choice(value: Any, allowed: frozenset[str]) -> str | None:
+    text = str(value or "")
+    return text if text in allowed else None
+
+
+def _safe_attempt(value: Any) -> dict[str, Any] | None:
+    """ワーカーの試行を、記録してよい項目だけに絞る。"""
+    if not isinstance(value, dict):
+        return None
+    stage = _safe_choice(value.get("stage"), _OPEN_MAIL_STAGES)
+    if stage is None:
+        return None
+    attempt: dict[str, Any] = {
+        "stage": stage,
+        "has_store_id": bool(value.get("has_store_id")),
+        "ok": bool(value.get("ok")),
+        "recovered": bool(value.get("recovered")),
+        "elapsed_ms": _safe_int(value.get("elapsed_ms")),
+    }
+    error = _safe_choice(value.get("error"), frozenset(OPEN_MAIL_REASONS))
+    if error:
+        attempt["error"] = error
+    hresult = str(value.get("com_hresult") or "")
+    if _HRESULT_RE.fullmatch(hresult):
+        attempt["com_hresult"] = hresult
+    exception = str(value.get("exception") or "")
+    if _EXCEPTION_RE.fullmatch(exception):
+        attempt["exception"] = exception
+    return attempt
+
+
+def _run_open_mail_worker(payload: dict[str, Any]) -> tuple[dict[str, Any], int | None, int | None]:
+    """open_mail ワーカーを起動し、安全な結果だけを返す。
+
+    返り値は (結果, ワーカーの所要時間, タイムアウト秒)。
+    標準出力が JSON でない、起動できない、時間切れ、のどれかを区別する。
+    """
+    started = time.perf_counter()
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-m", "situation_board.outlook_worker"],
+            input=json.dumps(payload, ensure_ascii=False),
+            capture_output=True,
+            text=True,
+            timeout=OPEN_MAIL_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        elapsed = int((time.perf_counter() - started) * 1000)
+        return {"ok": False, "error": "worker_timeout"}, elapsed, OPEN_MAIL_TIMEOUT_SECONDS
+    except OSError as exc:
+        elapsed = int((time.perf_counter() - started) * 1000)
+        return {"ok": False, "error": "worker_start", "exception": type(exc).__name__}, elapsed, None
+    except Exception as exc:  # noqa: BLE001
+        elapsed = int((time.perf_counter() - started) * 1000)
+        return {"ok": False, "error": "worker_start", "exception": type(exc).__name__}, elapsed, None
+    elapsed = int((time.perf_counter() - started) * 1000)
+    try:
+        result = json.loads(proc.stdout or "{}")
+    except (ValueError, json.JSONDecodeError):
+        return {"ok": False, "error": "worker_output"}, elapsed, None
+    if not isinstance(result, dict):
+        return {"ok": False, "error": "worker_output"}, elapsed, None
+    if not bool(result.get("ok")):
+        code = _safe_choice(result.get("error"), _WORKER_OPEN_MAIL_REASONS) or "unknown"
+        safe: dict[str, Any] = {"ok": False, "error": code}
+        if code == "item_not_found" and result.get("subreason") == "deleted_or_moved":
+            safe["subreason"] = "deleted_or_moved"
+        message_class = _safe_choice(result.get("message_class"), _OPEN_MAIL_MESSAGE_CLASSES)
+        if message_class:
+            safe["message_class"] = message_class
+        folder = _safe_choice(result.get("folder"), _OPEN_MAIL_FOLDERS)
+        if folder:
+            safe["folder"] = folder
+        safe["attempts"] = result.get("attempts") if isinstance(result.get("attempts"), list) else []
+        return safe, elapsed, None
+    return {
+        "ok": True,
+        "recovered": bool(result.get("recovered")),
+        "attempts": result.get("attempts") if isinstance(result.get("attempts"), list) else [],
+        "message_class": _safe_choice(result.get("message_class"), _OPEN_MAIL_MESSAGE_CLASSES),
+        "folder": _safe_choice(result.get("folder"), _OPEN_MAIL_FOLDERS),
+    }, elapsed, None
+
+
+def _log_open_mail(
+    config: dict[str, Any],
+    *,
+    entry_id: str,
+    store_id: str,
+    result: dict[str, Any],
+    attempts: list[dict[str, Any]],
+    worker_elapsed_ms: int | None,
+    timeout_seconds: int | None,
+    event_name: str = "open_mail",
+) -> None:
+    """開く操作の結果を1件だけ記録する。ID はハッシュ、例外は種類だけにする。"""
+    fields: dict[str, Any] = {
+        "ok": bool(result.get("ok")),
+        "attempt_count": len(attempts),
+        "attempts": attempts,
+        "has_entry_id": bool(entry_id),
+        "has_store_id": bool(store_id),
+        "entry_hash": None,
+        "store_hash": None,
+        "worker_elapsed_ms": worker_elapsed_ms,
+    }
+    try:
+        salt = outlook_diag.get_salt(config)
+        if entry_id:
+            fields["entry_hash"] = outlook_diag.diag_hash(salt, entry_id)
+        if store_id:
+            fields["store_hash"] = outlook_diag.diag_hash(salt, store_id)
+    except Exception:  # noqa: BLE001
+        # ハッシュを作れなくても、操作は止めない。
+        pass
+    reason = _safe_choice(result.get("error"), frozenset(OPEN_MAIL_REASONS))
+    if reason:
+        fields["reason"] = reason
+    exception = str(result.get("exception") or "")
+    if _EXCEPTION_RE.fullmatch(exception):
+        fields["exception"] = exception
+    if result.get("recovered"):
+        fields["recovered"] = True
+    if result.get("subreason") == "deleted_or_moved":
+        fields["subreason"] = "deleted_or_moved"
+    message_class = _safe_choice(result.get("message_class"), _OPEN_MAIL_MESSAGE_CLASSES)
+    if message_class:
+        fields["message_class"] = message_class
+    folder = _safe_choice(result.get("folder"), _OPEN_MAIL_FOLDERS)
+    if folder:
+        fields["folder"] = folder
+    if timeout_seconds is not None:
+        fields["timeout_seconds"] = timeout_seconds
+    try:
+        EventLogger(config).event(event_name, **fields)
+    except OSError:
+        pass
 
 
 def _lock_stats() -> dict[str, int]:
@@ -106,6 +351,105 @@ def _display_days(config: dict[str, Any]) -> int:
         return 7
 
 
+def _record_airgap_view(config: dict[str, Any], view: dict[str, Any] | None) -> None:
+    """画面の組み立て結果から、メールと AI の最後の状態を残す。"""
+    if not isinstance(view, dict):
+        return
+    try:
+        meta = view.get("meta") if isinstance(view.get("meta"), dict) else {}
+        counts = view.get("counts") if isinstance(view.get("counts"), dict) else {}
+        threads = view.get("threads") if isinstance(view.get("threads"), list) else []
+        sources = view.get("sources") if isinstance(view.get("sources"), list) else []
+        mail = next(
+            (item for item in sources if isinstance(item, dict) and item.get("name") == "mail"),
+            {},
+        )
+        status = str(mail.get("status") or "skip")
+        result = "ok" if status == "go" else "fail" if status == "nogo" else "skip"
+        reason = str(mail.get("error_code") or "").strip() or None
+        thread_count = len(threads)
+        message_counts: list[int] = []
+        for thread in threads:
+            if not isinstance(thread, dict):
+                continue
+            try:
+                count = int(thread.get("message_count"))
+            except (TypeError, ValueError):
+                continue
+            if count > 0:
+                message_counts.append(count)
+        item_count = sum(message_counts) if message_counts else thread_count
+        details: dict[str, Any] = {
+            "source": str(meta.get("source") or "unknown"),
+            "status": status,
+            "item_count": item_count,
+            "message_count": item_count,
+            "thread_count": thread_count,
+            "folder_count": counts.get("folders"),
+            "com_error": reason,
+            "as_of": view.get("as_of"),
+        }
+        audit = mail.get("audit") if isinstance(mail.get("audit"), dict) else None
+        if audit is not None:
+            folders = audit.get("folders") if isinstance(audit.get("folders"), list) else []
+            totals = audit.get("totals") if isinstance(audit.get("totals"), dict) else {}
+            details["audit"] = {
+                "window_days": audit.get("window_days"),
+                "folder_count": len(folders),
+                "totals": {
+                    key: totals[key]
+                    for key in AUDIT_TOTAL_KEYS
+                    if key in totals
+                },
+            }
+        airgap_log.record(
+            config,
+            "airgap.mail",
+            result,
+            reason,
+            details,
+        )
+        metrics = meta.get("metrics") if isinstance(meta.get("metrics"), dict) else {}
+        ai = metrics.get("ai") if isinstance(metrics.get("ai"), dict) else {}
+        enabled = bool(ai.get("enabled"))
+        calls = int(ai.get("calls") or 0)
+        success = int(ai.get("success") or 0)
+        failure = int(ai.get("failure") or 0)
+        fallbacks = ai.get("fallback_reasons") if isinstance(ai.get("fallback_reasons"), list) else []
+        fallback = str(fallbacks[0]) if fallbacks else None
+        if not enabled:
+            ai_result = "skip"
+            ai_reason = "ai_disabled"
+        elif failure and not success:
+            ai_result = "fail"
+            ai_reason = fallback or "endpoint_unreachable"
+        elif failure or fallback:
+            ai_result = "warn"
+            ai_reason = fallback or "fallback_rule"
+        elif calls or success:
+            ai_result = "ok"
+            ai_reason = None
+        else:
+            ai_result = "skip"
+            ai_reason = None
+        airgap_log.record(
+            config,
+            "airgap.ai",
+            ai_result,
+            ai_reason,
+            {
+                "enabled": enabled,
+                "task": "build",
+                "status": ai_result,
+                "fallback_reason": fallback,
+                "latency_ms": ai.get("latency_ms"),
+                "calls": calls,
+            },
+        )
+    except Exception:  # noqa: BLE001 - 記録で画面を止めない
+        pass
+
+
 class ViewState:
     def __init__(
         self,
@@ -126,6 +470,8 @@ class ViewState:
         self.lock_stats: dict[str, int] = _lock_stats()
         self.run_lock_stats: dict[str, int] = _lock_stats()
         self.view: dict[str, Any] = {}
+        # 設定保存時に使う、最後に成功したメール断面。
+        self.last_mail_result: MailLoadResult | None = None
         self.error: str | None = None
         self.last_run: dict[str, Any] | None = None
         self.events = EventLogger(config)
@@ -155,9 +501,11 @@ class ViewState:
         # この起動中の比較基準は固定する。ビルドのたびに進めるとゲージが 0 になる。
         self.change_baseline: dict[str, Any] | None = change_baseline.load(config) or cached_view
         self.changes_seen = False
-        self.ai_cache = load_classification_cache(cached_view)
+        self._manual_undo: dict[str, Any] | None = None
+        self.ai_cache = load_classification_cache(cached_view, config)
         self.organize_stop = threading.Event()
         self.organize_thread: threading.Thread | None = None
+        self.refresh_thread: threading.Thread | None = None
         self.organizer_progress: Callable[[str, str, str], None] | None = None
         self.last_summary_at = 0.0
         self.organize_wake = threading.Event()
@@ -223,12 +571,14 @@ class ViewState:
         summaries: bool = True,
         previous_view: dict[str, Any] | None = None,
         organize_days: int | None = None,
+        preserve_summaries_on_failure: bool = False,
     ) -> dict[str, Any]:
         # ビルド中も、完了・スパムの操作と画面表示は止めない。
         # ビルド同士だけを直列化し、view の差し替えは最後に短くロックする。
         self.run_lock_stats = _lock_stats()
         with self._build_guard():
             recorder = RunRecorder(self.config, "build", source="dummy" if self.force_dummy else "outlook")
+            mail_result_holder: dict[str, Any] = {}
             try:
                 with recorder.stage("build"):
                     view = build_view(
@@ -242,6 +592,8 @@ class ViewState:
                         previous_view=previous_view,
                         change_baseline=self.change_baseline,
                         organize_days=organize_days,
+                        mail_result_holder=mail_result_holder,
+                        preserve_summaries_on_failure=preserve_summaries_on_failure,
                     )
                 # ビルド中に利用者が完了・スパム・工数を変えている可能性がある。
                 # 最新の triage.json を反映してから画面の view を差し替える。
@@ -250,6 +602,9 @@ class ViewState:
                 triage.apply_effort(view, latest_state, self.config)
                 with self._state_lock("refresh"):
                     self.view = view
+                    used_mail_result = mail_result_holder.get("result")
+                    if isinstance(used_mail_result, MailLoadResult):
+                        self.last_mail_result = used_mail_result
                     self.error = None
                     try:
                         write_view(self.config, view)
@@ -273,10 +628,12 @@ class ViewState:
                         view=view,
                     )
                     result = self.view
+                _record_airgap_view(self.config, view)
                 # 次の起動では、今回の最後の表示を基準にする。
                 # この起動中の self.change_baseline は変えない。
                 if self.changes_seen:
                     self._save_changes_baseline(view)
+                self._log_summary_event(view)
             except Exception as exc:
                 cached = load_view(self.config)
                 with self._state_lock("refresh_error"):
@@ -412,6 +769,166 @@ class ViewState:
             "view": view,
         }
 
+    def _thread_by_id(self, thread_id: str) -> dict[str, Any]:
+        thread_id = str(thread_id or "")
+        for item in self.view.get("threads") or []:
+            if isinstance(item, dict) and str(item.get("id") or "") == thread_id:
+                return item
+        raise ValueError("thread_id")
+
+    def _manual_rebuild(self, days: int | None) -> dict[str, Any]:
+        """手動の分割・統合の後、最後のメール断面から作り直す。"""
+        try:
+            ai_available = LLMClient(self.config).enabled()
+        except Exception:  # noqa: BLE001 - 設定の不備で操作を止めない
+            ai_available = False
+        try:
+            return self._rebuild_from_mail_snapshot(
+                days,
+                ai_available=ai_available,
+                classification_changed=True,
+            )
+        except ValueError:
+            # まだメールを読んでいない画面でも、状態だけは反映する。
+            state = triage.load(self.config)
+            with self._state_lock("triage"):
+                triage.apply_state(self.view, state, reset_summaries=False)
+                triage.apply_effort(self.view, state, self.config)
+                write_view(self.config, self.view)
+                self.error = None
+                return self.view_for(days)
+
+    def _remember_manual_undo(self) -> None:
+        self._manual_undo = {
+            "triage": deepcopy(triage.load(self.config)),
+            "baseline": deepcopy(self.change_baseline),
+        }
+
+    def split_thread(
+        self, thread_id: str, message_ids: list[Any], days: int | None = None
+    ) -> dict[str, Any]:
+        thread = self._thread_by_id(thread_id)
+        known = {
+            str(item.get("id") or "")
+            for item in thread.get("messages") or []
+            if isinstance(item, dict) and item.get("id")
+        }
+        selected = [str(value) for value in message_ids or [] if str(value)]
+        if not selected or any(value not in known for value in selected):
+            raise ValueError("message_ids")
+        if len(set(selected)) >= len(known):
+            raise ValueError("all_messages")
+        new_id = "mail:thread:" + hashlib.sha1(
+            ("split:" + ",".join(sorted(set(selected)))).encode("utf-8")
+        ).hexdigest()[:8]
+        self._remember_manual_undo()
+        triage.set_message_threads(
+            self.config, {message_id: new_id for message_id in set(selected)}
+        )
+        view = self._manual_rebuild(days)
+        self._wake_summary()
+        increment_usage(self.config, "triage")
+        return {
+            "ok": True,
+            "view": view,
+            "thread_id": new_id,
+            "notice": "スレッドを分けました。取り消せます。",
+            "undo": True,
+        }
+
+    def merge_threads(
+        self, source_id: str, target_id: str, days: int | None = None
+    ) -> dict[str, Any]:
+        if not source_id or not target_id or source_id == target_id:
+            raise ValueError("thread_id")
+        source = self._thread_by_id(source_id)
+        self._thread_by_id(target_id)
+        message_ids = [
+            str(item.get("id"))
+            for item in source.get("messages") or []
+            if isinstance(item, dict) and item.get("id")
+        ]
+        if not message_ids:
+            raise ValueError("message_ids")
+        self._remember_manual_undo()
+        state, conflict = triage.merge_thread_records(
+            self.config, [source_id], target_id, message_ids
+        )
+        if self.change_baseline:
+            change_baseline.apply_aliases(
+                self.change_baseline, triage.thread_aliases(state)
+            )
+            try:
+                change_baseline.save(self.config, self.change_baseline)
+            except OSError:
+                pass
+        view = self._manual_rebuild(days)
+        self._wake_summary()
+        increment_usage(self.config, "triage")
+        return {
+            "ok": True,
+            "view": view,
+            "thread_id": target_id,
+            "conflict": bool(conflict),
+            "notice": (
+                "判断が競合したため、未判定に戻しました。"
+                if conflict
+                else "スレッドを統合しました。取り消せます。"
+            ),
+            "undo": True,
+        }
+
+    def undo_manual(self, days: int | None = None) -> dict[str, Any]:
+        undo = self._manual_undo
+        if not isinstance(undo, dict):
+            raise ValueError("no_undo")
+        triage.save(self.config, undo.get("triage") or triage.empty())
+        self.change_baseline = undo.get("baseline")
+        if self.change_baseline:
+            try:
+                change_baseline.save(self.config, self.change_baseline)
+            except OSError:
+                pass
+        self._manual_undo = None
+        view = self._manual_rebuild(days)
+        self._wake_summary()
+        return {
+            "ok": True,
+            "view": view,
+            "notice": "分割・統合を取り消しました。",
+            "undo": False,
+        }
+
+    def set_address_alias(
+        self, alias: str, canonical: str, days: int | None = None
+    ) -> dict[str, Any]:
+        alias = str(alias or "").strip().lower()
+        canonical = str(canonical or "").strip().lower()
+        if not alias or "@" not in alias:
+            raise ValueError("alias")
+        identity = self.config.get("identity") if isinstance(self.config.get("identity"), dict) else {}
+        aliases = dict(identity.get("address_aliases") or {})
+        if canonical:
+            if "@" not in canonical or canonical == alias:
+                raise ValueError("canonical")
+            aliases[alias] = canonical
+        else:
+            aliases.pop(alias, None)
+        if len(aliases) > 100:
+            raise ValueError("too_many_aliases")
+        path = settings.user_config_path(self.config)
+        settings.write_user_config(path, {"identity": {"address_aliases": aliases}})
+        identity = dict(self.config.get("identity") or {})
+        identity["address_aliases"] = aliases
+        self.config["identity"] = identity
+        view = self._manual_rebuild(days)
+        self._wake_summary()
+        return {
+            "ok": True,
+            "view": view,
+            "notice": "別アドレスを登録しました。" if canonical else "別アドレスの登録を消しました。",
+        }
+
     def set_thread_effort(
         self,
         thread_id: str,
@@ -477,9 +994,117 @@ class ViewState:
             "view": view,
         }
 
+    def _rebuild_from_mail_snapshot(
+        self,
+        days: int | None,
+        *,
+        ai_available: bool,
+        classification_changed: bool,
+    ) -> dict[str, Any]:
+        """最後のメール断面から、Outlook を読まずに表示を作り直す。"""
+        if self.last_mail_result is None:
+            raise ValueError("no_mail_snapshot")
+        previous_view = self.view
+        # 分類を変えない保存では要約を作り直さない。
+        # AI が使えないまま分類が変わるときだけ、AI を使わない要約を出す。
+        keep_previous = ai_available or not classification_changed
+        view = build_view(
+            self.config,
+            force_dummy=self.force_dummy,
+            skip_ai=keep_previous,
+            ai_cache=self.ai_cache,
+            previous_view=previous_view,
+            change_baseline=self.change_baseline,
+            mail_result=self.last_mail_result,
+            reuse_calendar=True,
+            preserve_summaries=ai_available,
+        )
+        preserved_summaries = {
+            key: deepcopy(view[key])
+            for key in ("brief", "weekly", "range_summaries", "report_lines")
+            if key in view and view[key] is not None
+        }
+        latest_state = triage.load(self.config)
+        triage.apply_state(view, latest_state, reset_summaries=False)
+        triage.apply_effort(view, latest_state, self.config)
+        # apply_state は範囲要約と報告3行を作り直すため、保存前の要約へ戻す。
+        view.update(preserved_summaries)
+        self._log_summary_event(view)
+        with self._state_lock("settings-apply"):
+            # 書き込みに失敗したときは、古い view を残す。
+            write_view(self.config, view)
+            self.view = view
+            self.error = None
+            filtered = self.view_for(days)
+            # 期間で絞る処理は報告3行を作り直すため、保存の応答でも前回の要約を残す。
+            for key in ("brief", "weekly", "range_summaries", "report_lines"):
+                if key in view and view[key] is not None:
+                    filtered[key] = deepcopy(view[key])
+            return filtered
+
+    def _log_classify_event(self, view: dict[str, Any] | None, identity: dict[str, Any]) -> None:
+        """分類の結果を、値を持たない件数だけで記録する。"""
+        team = identity.get("team") if isinstance(identity.get("team"), dict) else {}
+        addresses = team.get("addresses") if isinstance(team.get("addresses"), list) else []
+        names = team.get("names") if isinstance(team.get("names"), list) else []
+        threads = view.get("threads") if isinstance(view, dict) else []
+        threads = [item for item in threads if isinstance(item, dict)] if isinstance(threads, list) else []
+        source_counts: dict[str, int] = {}
+        classified_team = 0
+        for thread in threads:
+            if str(thread.get("counterpart") or "") == "team":
+                classified_team += 1
+            source = str(thread.get("decided_by") or "rule")
+            source_counts[source] = source_counts.get(source, 0) + 1
+        messages = self.last_mail_result.messages if self.last_mail_result is not None else []
+        resolved = sum(1 for message in messages if getattr(message, "sender_smtp_resolved", False))
+        self.events.event(
+            "classify",
+            team_emails_count=len(addresses),
+            team_names_count=len(names),
+            classified_team=classified_team,
+            classified_total=len(threads),
+            source=source_counts,
+            sender_smtp_resolved=resolved,
+            sender_smtp_total=len(messages),
+        )
+
+    def _log_summary_event(self, view: dict[str, Any] | None) -> None:
+        """要約の様式と理由を、本文を持たずに記録する。"""
+        if not isinstance(view, dict):
+            return
+        brief = view.get("brief") if isinstance(view.get("brief"), dict) else {}
+        weekly = view.get("weekly") if isinstance(view.get("weekly"), dict) else {}
+        meta = view.get("meta") if isinstance(view.get("meta"), dict) else {}
+        metrics = meta.get("metrics") if isinstance(meta.get("metrics"), dict) else {}
+        ai = metrics.get("ai") if isinstance(metrics.get("ai"), dict) else {}
+        brief_status = str(brief.get("status") or "unknown")
+        weekly_status = str(weekly.get("status") or "unknown")
+        if brief_status == "ok" and weekly_status == "ok":
+            status = "ok"
+        elif brief_status == "ok" or weekly_status == "ok":
+            status = "partial"
+        elif "fallback" in {brief_status, weekly_status}:
+            status = "fallback"
+        else:
+            status = "stale"
+        reasons = ai.get("fallback_reasons") if isinstance(ai.get("fallback_reasons"), list) else []
+        self.events.event(
+            "summary",
+            status=status,
+            brief_status=brief_status,
+            weekly_status=weekly_status,
+            notice_cause=brief.get("notice_cause") or weekly.get("notice_cause"),
+            ai_available=bool(brief_status == "ok" or weekly_status == "ok"),
+            fallback_reasons=[str(reason) for reason in reasons[:10]],
+        )
+
     def save_settings(self, payload: dict[str, Any], days: int | None = None) -> dict[str, Any]:
         before = settings.settings_view(self.config)
+        identity_before = settings.identity_diagnostics(self.config)
+        classification_before = _classification_signature(self.config)
         old_port = int((before.get("connection") or {}).get("port") or 0)
+        backup_created = settings.user_config_path(self.config).is_file()
         result = settings.save_settings(self.config, payload)
         meta = self.config.get("_meta") if isinstance(self.config.get("_meta"), dict) else {}
         explicit = bool(meta.get("explicit_config"))
@@ -487,23 +1112,96 @@ class ViewState:
         root = Path(str(meta.get("root") or "."))
         self.config = load_config(path, root=root)
         self.events = EventLogger(self.config)
-        # 勤務時間・分類・工数の変更は、Outlook の再取得を待たずに画面へ反映する。
-        # 手元のカレンダーキャッシュから作り直すので、外部には接続しない。
-        if self.view:
-            state = triage.load(self.config)
-            calendar = calendar_cache.load(self.config)
-            with self._state_lock("settings"):
-                self.view["categories"] = result.get("categories") or []
-                self.view["effort_models"] = result.get("effort_models") or []
-                self.view["default_effort_model"] = schedule.default_effort_model_id(self.config)
-                triage.apply_state(self.view, state, reset_summaries=False)
-                triage.apply_effort(self.view, state, self.config)
-                self.view["schedule"] = schedule.build(
-                    self.config,
-                    calendar,
-                    threads=self.view.get("threads") or [],
+        identity_after = settings.identity_diagnostics(self.config)
+        missing = result.get("missing_keys") if isinstance(result.get("missing_keys"), list) else []
+        unknown = config_defaults.unknown_keys_for_config(self.config)
+        sections = sorted({str(key).split(".", 1)[0] for key in missing})
+        airgap_log.record(
+            self.config,
+            "airgap.config",
+            "warn" if missing else "ok",
+            "missing_keys_present" if missing else ("unknown_keys_present" if unknown else None),
+            {
+                "missing_keys_count": len(missing),
+                "unknown_keys_count": len(unknown),
+                "missing_sections": sections,
+                "backup_created": backup_created,
+                "identity_keys": identity_after["keys_present"],
+                "identity_legacy_keys": identity_after["legacy_present"],
+            },
+        )
+        classification_changed = classification_before != _classification_signature(self.config)
+        try:
+            ai_available = LLMClient(self.config).enabled()
+        except Exception:  # noqa: BLE001 - 設定の不備で保存を止めない
+            ai_available = False
+        if not classification_changed:
+            summary_refresh = "not_needed"
+        elif ai_available:
+            summary_refresh = "started"
+        else:
+            summary_refresh = "unavailable"
+        # 最後のメール断面があれば、Outlook を読まずに分類し直す。
+        # 相手と一致方式は保存の応答に反映し、AI と新着は裏の更新で後から反映する。
+        applied_immediately = False
+        applied_view: dict[str, Any] | None = None
+        apply_reason: str | None = None
+        if self.last_mail_result is not None:
+            try:
+                applied_view = self._rebuild_from_mail_snapshot(
+                    days,
+                    ai_available=ai_available,
+                    classification_changed=classification_changed,
                 )
-                write_view(self.config, self.view)
+                applied_immediately = True
+            except Exception as exc:  # noqa: BLE001 - 失敗時は従来の反映へ戻す
+                apply_reason = "rebuild_failed"
+                self.events.event(
+                    "settings_apply_failed", error=type(exc).__name__
+                )
+        else:
+            apply_reason = "no_mail_snapshot"
+        if not applied_immediately:
+            # 断面が無い、または作り直せないときは、従来どおり手元の値だけを更新する。
+            if self.view:
+                state = triage.load(self.config)
+                calendar = calendar_cache.load(self.config)
+                with self._state_lock("settings"):
+                    self.view["categories"] = result.get("categories") or []
+                    self.view["effort_models"] = result.get("effort_models") or []
+                    self.view["default_effort_model"] = schedule.default_effort_model_id(self.config)
+                    triage.apply_state(self.view, state, reset_summaries=False)
+                    triage.apply_effort(self.view, state, self.config)
+                    self.view["schedule"] = schedule.build(
+                        self.config,
+                        calendar,
+                        threads=self.view.get("threads") or [],
+                    )
+                    write_view(self.config, self.view)
+        after = settings.settings_view(self.config)
+        identity = after.get("identity") if isinstance(after.get("identity"), dict) else {}
+        self._log_classify_event(applied_view if applied_view is not None else self.view, identity)
+        match_modes: dict[str, int] = {}
+        for group in settings.PAIR_GROUPS:
+            entry = identity.get(group) if isinstance(identity.get(group), dict) else {}
+            mode = str(entry.get("match_mode") or "domain")
+            match_modes[mode] = match_modes.get(mode, 0) + 1
+        self.events.event(
+            "settings_apply",
+            applied=applied_immediately,
+            reason=None if applied_immediately else apply_reason,
+            classification_changed=classification_changed,
+            summary_refresh=summary_refresh,
+            match_modes=match_modes,
+            identity_keys_before=identity_before["keys_present"],
+            identity_legacy_before=identity_before["legacy_present"],
+            identity_keys_after=identity_after["keys_present"],
+            identity_legacy_after=identity_after["legacy_present"],
+            identity_migrated=(
+                identity_before["legacy_present"] > 0
+                and identity_after["legacy_present"] == 0
+            ),
+        )
         organize = result.get("organize") if isinstance(result.get("organize"), dict) else {}
         workday = result.get("workday") if isinstance(result.get("workday"), dict) else {}
         connection = result.get("connection") if isinstance(result.get("connection"), dict) else {}
@@ -525,7 +1223,12 @@ class ViewState:
         )
         increment_usage(self.config, "settings")
         # 画面を数分待たせない。再整理は裏で始め、始められなければ自動整理に任せる。
-        started = self.start_refresh("settings") is not None
+        started = self.start_refresh(
+            "settings",
+            summaries=classification_changed and ai_available,
+            previous_view=self.view,
+            preserve_summaries_on_failure=ai_available or not classification_changed,
+        ) is not None
         # 間隔や表示方法の変更を、次の待ちに入れずに反映する。
         self.organize_wake.set()
         self.start_organizer(self.organizer_progress)
@@ -534,8 +1237,74 @@ class ViewState:
             "settings": settings.settings_view(self.config),
             "refresh_started": started,
             "restart_required": restart_required,
-            "view": self.view_for(days),
+            "applied_immediately": applied_immediately,
+            "apply_reason": None if applied_immediately else apply_reason,
+            "summary_refresh": summary_refresh,
+            "view": applied_view if applied_view is not None else self.view_for(days),
         }
+
+    def reset_display(self) -> dict[str, Any]:
+        """表示データを退避し、画面を作り直す。削除はしない。"""
+        target, moved = maintenance.reset_display_data(app_data_dir(self.config))
+        started = False
+        if moved:
+            with self._state_lock("settings-reset"):
+                self.view = {}
+            started = self.start_refresh("settings-reset") is not None
+        self.events.event(
+            "settings_reset",
+            moved=len(moved),
+            folder=target.name if target else None,
+            refresh_started=started,
+        )
+        increment_usage(self.config, "settings_reset")
+        return {
+            "ok": True,
+            "moved": moved,
+            "folder": target.name if target else None,
+            "refresh_started": started,
+        }
+
+    def detect_outlook_account(self) -> dict[str, Any]:
+        """Outlook の自分のアカウントを、読み取り専用の別プロセスで調べる。"""
+        if not is_windows():
+            return {"ok": False, "error": "unsupported_platform"}
+        if self.force_dummy:
+            return {"ok": False, "error": "dummy_data"}
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-m", "situation_board.outlook_worker"],
+                input=json.dumps({"mode": "account"}, ensure_ascii=False),
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+            result = json.loads(proc.stdout or "{}")
+        except Exception as exc:  # noqa: BLE001
+            result = {"ok": False, "error": type(exc).__name__}
+        if not isinstance(result, dict):
+            result = {"ok": False, "error": "bad_response"}
+        emails = result.get("emails") if isinstance(result.get("emails"), list) else []
+        names = result.get("names") if isinstance(result.get("names"), list) else []
+        result["emails"] = [str(value) for value in emails if str(value)]
+        result["names"] = [str(value) for value in names if str(value)]
+        self.events.event(
+            "outlook_account",
+            ok=bool(result.get("ok")),
+            emails=len(result["emails"]),
+            error=result.get("error"),
+        )
+        increment_usage(self.config, "outlook_account")
+        return result
+
+    def stop_background(self, timeout: float = 5.0) -> None:
+        """テストや終了時に、裏の更新と自動整理を止めて待つ。"""
+        self.organize_stop.set()
+        self.organize_wake.set()
+        for thread in (self.organize_thread, self.refresh_thread):
+            if thread is not None and thread.is_alive():
+                thread.join(timeout=timeout)
 
     def clear_triage(self, days: int | None = None) -> dict[str, Any]:
         state = triage.clear_statuses(self.config)
@@ -611,6 +1380,10 @@ class ViewState:
         self,
         reason: str = "refresh",
         progress: Callable[[str, str, str], None] | None = None,
+        *,
+        summaries: bool = True,
+        previous_view: dict[str, Any] | None = None,
+        preserve_summaries_on_failure: bool = False,
     ) -> int | None:
         with self.refresh_lock:
             if self.refresh_job.get("status") == "running":
@@ -642,7 +1415,13 @@ class ViewState:
                         pass
 
             try:
-                self.refresh(reason, progress=report)
+                self.refresh(
+                    reason,
+                    progress=report,
+                    summaries=summaries,
+                    previous_view=previous_view,
+                    preserve_summaries_on_failure=preserve_summaries_on_failure,
+                )
                 with self.refresh_lock:
                     self.refresh_job["status"] = "done" if self.error is None else "error"
                     self.refresh_job["error"] = self.error
@@ -653,7 +1432,9 @@ class ViewState:
                     self.refresh_job["error"] = type(exc).__name__
                     self.refresh_job["finished_at"] = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
-        threading.Thread(target=run, daemon=True, name="sb-refresh").start()
+        thread = threading.Thread(target=run, daemon=True, name="sb-refresh")
+        self.refresh_thread = thread
+        thread.start()
         return job_id
 
     def _organize_settings(self) -> dict[str, Any]:
@@ -790,6 +1571,10 @@ class ViewState:
                     pass
 
         try:
+            try:
+                ai_available = LLMClient(self.config).enabled()
+            except Exception:  # noqa: BLE001 - 設定の不備で整理を止めない
+                ai_available = False
             self.refresh(
                 "organize",
                 progress=report,
@@ -797,6 +1582,7 @@ class ViewState:
                 summaries=summaries,
                 previous_view=self.view,
                 organize_days=settings["days"],
+                preserve_summaries_on_failure=ai_available,
             )
             with self.refresh_lock:
                 self.refresh_job["status"] = "done" if self.error is None else "error"
@@ -872,6 +1658,9 @@ class Handler(BaseHTTPRequestHandler):
     state: ViewState
     web_dir: Path
     auth_token: str = ""
+    shutdown_event: threading.Event | None = None
+    heartbeat_touch: Callable[[str], None] | None = None
+    heartbeat_leave: Callable[[str], None] | None = None
     _status_log_lock = threading.Lock()
     _last_status_log = 0.0
     _security_headers = {
@@ -974,8 +1763,8 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         if path in {"/", "/index.html"} and self._exchange_token():
             return
-        # 死活確認だけは、Cookie を配る前でも読めるようにする。
-        if path != "/healthz" and not self._token_ok():
+        # 死活確認とアイコンだけは、Cookie を配る前でも読めるようにする。
+        if path not in {"/healthz", "/favicon.ico"} and not self._token_ok():
             self._reject_unauthenticated()
             return
         if path in {"/", "/index.html"}:
@@ -989,6 +1778,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/app.js":
             self._asset("app.js", "application/javascript; charset=utf-8")
+            return
+        if path == "/favicon.ico":
+            self._asset("favicon.ico", "image/x-icon")
             return
         if path == "/data.js":
             view = self.state.view_for()
@@ -1013,6 +1805,89 @@ class Handler(BaseHTTPRequestHandler):
             except (TypeError, ValueError):
                 days = None
             self._json(HTTPStatus.OK, self.state.view_for(days))
+            return
+        if path == "/api/search":
+            params = parse_qs(urlparse(self.path).query)
+            text = (params.get("q") or [""])[0]
+            raw_limit = (params.get("limit") or [None])[0]
+            try:
+                limit = int(raw_limit) if raw_limit is not None else 20
+            except (TypeError, ValueError):
+                limit = 20
+            limit = max(1, min(50, limit))
+            raw_offset = (params.get("offset") or [None])[0]
+            try:
+                offset = int(raw_offset) if raw_offset is not None else 0
+            except (TypeError, ValueError):
+                offset = 0
+            offset = max(0, offset)
+            raw_scopes = (params.get("scopes") or [None])[0]
+            raw_fields = (params.get("fields") or [None])[0]
+            raw_sort = (params.get("sort") or [None])[0]
+            sort = (
+                raw_sort
+                if raw_sort in ("relevance", "newest", "due")
+                else "relevance"
+            )
+            scopes = (
+                [item.strip() for item in raw_scopes.split(",") if item.strip()]
+                if raw_scopes is not None
+                else None
+            )
+            fields = (
+                [item.strip() for item in raw_fields.split(",") if item.strip()]
+                if raw_fields is not None
+                else None
+            )
+            # 検索は保存済みの view.json 全体を対象にする。
+            # 表示期間や非表示の絞り込みで、探せる過去のスレッドを減らさない。
+            saved_view = load_view(self.state.config)
+            view = saved_view if isinstance(saved_view, dict) else (self.state.view_for(None) or {})
+            started = time.perf_counter()
+            try:
+                synced = search_store.sync_index(self.state.config, view)
+                if synced.get("state") == "error":
+                    raise RuntimeError("search index sync failed")
+                result = search_store.search(
+                    self.state.config,
+                    text,
+                    limit=limit,
+                    offset=offset,
+                    scopes=scopes,
+                    fields=fields,
+                    sort=sort,
+                )
+            except Exception as exc:  # noqa: BLE001 - 画面には JSON だけを返す
+                self.state.events.event(
+                    "search",
+                    query_length=len(text),
+                    hits=0,
+                    limit=limit,
+                    offset=offset,
+                    index_state="error",
+                    error=type(exc).__name__,
+                    sort=sort,
+                    duration_ms=int((time.perf_counter() - started) * 1000),
+                )
+                self._json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "search_failed"})
+                return
+            self.state.events.event(
+                "search",
+                query_length=len(text),
+                hits=int(result.get("total") or 0),
+                limit=limit,
+                offset=offset,
+                index_state=str(result.get("state") or ""),
+                index_mode=str(result.get("mode") or ""),
+                scope_count=len(scopes) if scopes else 0,
+                field_count=len(fields) if fields else 0,
+                sort=sort,
+                duration_ms=int((time.perf_counter() - started) * 1000),
+            )
+            if result.get("state") == "error":
+                self._json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "search_failed"})
+                return
+            self._json(HTTPStatus.OK, result)
             return
         if path == "/api/refresh/status":
             self._json(HTTPStatus.OK, self.state.refresh_status())
@@ -1060,6 +1935,29 @@ class Handler(BaseHTTPRequestHandler):
         if not self._origin_ok():
             self._json(HTTPStatus.FORBIDDEN, {"error": "origin"})
             return
+        if path == "/api/heartbeat":
+            payload = self._read_json() or {}
+            touch = getattr(self, "heartbeat_touch", None)
+            if touch is not None:
+                touch(str(payload.get("id") or "default")[:80])
+            self._json(HTTPStatus.OK, {"ok": True})
+            return
+        if path == "/api/leave":
+            payload = self._read_json() or {}
+            leave = getattr(self, "heartbeat_leave", None)
+            if leave is not None:
+                leave(str(payload.get("id") or "default")[:80])
+            self._json(HTTPStatus.OK, {"ok": True})
+            return
+        if path == "/api/shutdown":
+            # 応答を返してから止める。URL と起動トークンは本文に入れない。
+            self._json(HTTPStatus.ACCEPTED, {"ok": True})
+            event = getattr(self, "shutdown_event", None)
+            if event is not None:
+                event.set()
+            else:
+                threading.Thread(target=self.server.shutdown, daemon=True).start()
+            return
         if path == "/api/refresh":
             view = self.state.refresh("refresh")
             self._json(
@@ -1096,12 +1994,67 @@ class Handler(BaseHTTPRequestHandler):
             )
             self._json(HTTPStatus.OK, {"ok": True})
             return
+        if path == "/api/client-event":
+            payload = self._read_json() or {}
+            name = str(payload.get("event") or "")
+            # 画面から受け取るのは、件数と真偽値だけ。検索語、件名、本文、宛先は受けない。
+            if name == "search_filter":
+                panels = payload.get("panels")
+                counts: dict[str, int] = {}
+                if isinstance(panels, dict):
+                    for key in ("action", "brief", "weekly", "split", "schedule", "act", "wait", "read", "hidden"):
+                        if key in panels:
+                            try:
+                                counts[key] = max(0, int(panels.get(key) or 0))
+                            except (TypeError, ValueError):
+                                counts[key] = 0
+                self.state.events.event(
+                    "search_filter",
+                    panels=counts,
+                    zero_panels=sum(1 for value in counts.values() if value == 0),
+                    total=max(0, int(payload.get("total") or 0)),
+                )
+            elif name == "search_ime":
+                self.state.events.event(
+                    "search_ime",
+                    composition_guard=bool(payload.get("composition_guard")),
+                    search_deferred=max(0, int(payload.get("search_deferred") or 0)),
+                )
+            else:
+                self._json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "unknown_event"})
+                return
+            self._json(HTTPStatus.OK, {"ok": True})
+            return
         if path == "/api/logs/bundle":
             try:
                 result = bundle_logs(self.state.config)
                 self._json(HTTPStatus.OK, result)
             except Exception as exc:  # noqa: BLE001
                 self._json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": type(exc).__name__})
+            return
+        if path == "/api/settings/reset-display":
+            payload = self._read_json()
+            if payload is None or payload.get("confirm") is not True:
+                self._json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "confirm_required"})
+                return
+            try:
+                result = self.state.reset_display()
+            except OSError as exc:
+                self._json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": type(exc).__name__})
+                return
+            self._json(HTTPStatus.OK, result)
+            return
+        if path == "/api/settings/account":
+            result = self.state.detect_outlook_account()
+            if result.get("ok"):
+                status = HTTPStatus.OK
+            elif result.get("error") == "unsupported_platform":
+                status = HTTPStatus.NOT_IMPLEMENTED
+            elif result.get("error") == "dummy_data":
+                status = HTTPStatus.BAD_REQUEST
+            else:
+                status = HTTPStatus.BAD_GATEWAY
+            self._json(status, result)
             return
         if path in {"/api/triage", "/api/triage/case"}:
             payload = self._read_json()
@@ -1134,6 +2087,76 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 result = self.state.set_thread_status(
                     thread_id, status, reason, days=self._payload_days(payload)
+                )
+            except ValueError as exc:
+                self._json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                return
+            except OSError as exc:
+                self._json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": type(exc).__name__})
+                return
+            self._json(HTTPStatus.OK, result)
+            return
+        if path == "/api/thread/split":
+            payload = self._read_json()
+            if payload is None:
+                self._json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "bad_request"})
+                return
+            thread_id = str(payload.get("thread_id") or "")
+            raw_ids = payload.get("message_ids")
+            message_ids = [str(value) for value in raw_ids] if isinstance(raw_ids, list) else []
+            try:
+                result = self.state.split_thread(
+                    thread_id, message_ids, days=self._payload_days(payload)
+                )
+            except ValueError as exc:
+                self._json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                return
+            except OSError as exc:
+                self._json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": type(exc).__name__})
+                return
+            self._json(HTTPStatus.OK, result)
+            return
+        if path == "/api/thread/merge":
+            payload = self._read_json()
+            if payload is None:
+                self._json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "bad_request"})
+                return
+            source_id = str(payload.get("source_id") or "")
+            target_id = str(payload.get("target_id") or "")
+            try:
+                result = self.state.merge_threads(
+                    source_id, target_id, days=self._payload_days(payload)
+                )
+            except ValueError as exc:
+                self._json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                return
+            except OSError as exc:
+                self._json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": type(exc).__name__})
+                return
+            self._json(HTTPStatus.OK, result)
+            return
+        if path == "/api/thread/undo":
+            payload = self._read_json() or {}
+            try:
+                result = self.state.undo_manual(days=self._payload_days(payload))
+            except ValueError as exc:
+                self._json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                return
+            except OSError as exc:
+                self._json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": type(exc).__name__})
+                return
+            self._json(HTTPStatus.OK, result)
+            return
+        if path == "/api/address-alias":
+            payload = self._read_json()
+            if payload is None:
+                self._json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "bad_request"})
+                return
+            alias = str(payload.get("alias") or "")
+            canonical = str(payload.get("canonical") or "")
+            try:
+                result = self.state.set_address_alias(
+                    alias, canonical, days=self._payload_days(payload)
                 )
             except ValueError as exc:
                 self._json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
@@ -1227,6 +2250,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/open-mail":
             self._open_mail()
             return
+        if path == "/api/open-event":
+            self._open_event()
+            return
         if path == "/api/ai/calibration/start":
             if not self.state.start_tune():
                 self._json(HTTPStatus.CONFLICT, {"ok": False, "error": "running"})
@@ -1271,37 +2297,82 @@ class Handler(BaseHTTPRequestHandler):
         return value if isinstance(value, dict) else None
 
     def _open_mail(self) -> None:
+        self._open_local_item(event_name="open_mail", messages=OPEN_MAIL_MESSAGES)
+
+    def _open_event(self) -> None:
+        self._open_local_item(event_name="open_event", messages=OPEN_EVENT_MESSAGES)
+
+    def _open_local_item(self, *, event_name: str, messages: dict[str, str]) -> None:
+        entry_id = ""
+        store_id = ""
+        attempts: list[dict[str, Any]] = []
+        worker_elapsed_ms: int | None = None
+        timeout_seconds: int | None = None
         if not is_windows():
-            self._json(HTTPStatus.NOT_IMPLEMENTED, {"ok": False, "error": "unsupported_platform"})
-            return
-        if self.state.force_dummy:
-            self._json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "dummy_data"})
-            return
-        try:
-            length = int(self.headers.get("Content-Length") or "0")
-            payload = json.loads(self.rfile.read(length) or b"{}")
-        except (ValueError, json.JSONDecodeError):
-            self._json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "bad_request"})
-            return
-        if not isinstance(payload, dict) or not payload.get("entry_id"):
-            self._json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "bad_request"})
-            return
-        payload = {**payload, "mode": "open_mail"}
-        try:
-            proc = subprocess.run(
-                [sys.executable, "-m", "situation_board.outlook_worker"],
-                input=json.dumps(payload, ensure_ascii=False),
-                capture_output=True,
-                text=True,
-                timeout=20,
-                check=False,
-            )
-            result = json.loads(proc.stdout or "{}")
-        except Exception as exc:  # noqa: BLE001
-            result = {"ok": False, "error": type(exc).__name__}
-        increment_usage(self.state.config, "open_mail")
-        EventLogger(self.state.config).event("open_mail", ok=bool(result.get("ok")), error=result.get("error"))
-        self._json(HTTPStatus.OK if result.get("ok") else HTTPStatus.BAD_GATEWAY, result)
+            result: dict[str, Any] = {"ok": False, "error": "unsupported_platform"}
+            status = HTTPStatus.NOT_IMPLEMENTED
+        elif self.state.force_dummy:
+            result = {"ok": False, "error": "dummy_data"}
+            status = HTTPStatus.BAD_REQUEST
+        else:
+            payload = self._read_json()
+            if payload is None or not payload.get("entry_id"):
+                result = {"ok": False, "error": "bad_request"}
+                status = HTTPStatus.BAD_REQUEST
+            else:
+                entry_id = str(payload.get("entry_id") or "")
+                store_id = str(payload.get("store_id") or "")
+                worker_payload = {
+                    **payload,
+                    "entry_id": entry_id,
+                    "store_id": store_id,
+                    "mode": "open_mail",
+                }
+                raw, worker_elapsed_ms, timeout_seconds = _run_open_mail_worker(worker_payload)
+                raw_attempts = raw.get("attempts")
+                if isinstance(raw_attempts, list):
+                    attempts = [
+                        attempt
+                        for attempt in (_safe_attempt(value) for value in raw_attempts[:6])
+                        if attempt is not None
+                    ]
+                result = {"ok": bool(raw.get("ok"))}
+                for key in ("message_class", "folder", "exception"):
+                    if raw.get(key):
+                        result[key] = raw[key]
+                if result["ok"]:
+                    if raw.get("recovered"):
+                        result["recovered"] = True
+                else:
+                    code = _safe_choice(raw.get("error"), frozenset(OPEN_MAIL_REASONS)) or "unknown"
+                    result["error"] = code
+                    if code == "item_not_found" and raw.get("subreason") == "deleted_or_moved":
+                        result["subreason"] = "deleted_or_moved"
+                status = HTTPStatus.OK if result["ok"] else HTTPStatus.BAD_GATEWAY
+                try:
+                    increment_usage(self.state.config, event_name)
+                except OSError:
+                    pass
+        _log_open_mail(
+            self.state.config,
+            entry_id=entry_id,
+            store_id=store_id,
+            result=result,
+            attempts=attempts,
+            worker_elapsed_ms=worker_elapsed_ms,
+            timeout_seconds=timeout_seconds,
+            event_name=event_name,
+        )
+        if not result["ok"]:
+            code = _safe_choice(result.get("error"), frozenset(OPEN_MAIL_REASONS)) or "unknown"
+            result["error"] = code
+            result["message"] = messages[code]
+            response = {key: value for key, value in result.items() if key != "exception"}
+        else:
+            response = {"ok": True}
+            if result.get("recovered"):
+                response["recovered"] = True
+        self._json(status, response)
 
     def log_message(self, fmt: str, *args: Any) -> None:
         path = urlparse(self.path).path
@@ -1328,24 +2399,55 @@ def serve(
         raise SystemExit(
             f"bind は 127.0.0.1 か localhost だけを使えます（指定: {bind}）。"
         )
+    started_at = time.monotonic()
     data_dir = app_data_dir(config)
     lock = InstanceLock(data_dir / "instance.lock")
     endpoint = data_dir / "instance.json"
     if not lock.acquire():
         existing = wait_endpoint(endpoint)
+        mode = None
         if existing:
             print("既に起動しています。画面を開きます。", flush=True)
             if open_browser:
-                webbrowser.open(existing)
+                mode = open_window(existing)
+                if mode == "none":
+                    print(
+                        "  画面を開けませんでした。launcher.cmd から開き直してください。",
+                        flush=True,
+                    )
             else:
                 print(f"  {existing}", flush=True)
         else:
             print("既に起動しています。画面の URL を読めませんでした。", flush=True)
+        airgap_log.record(
+            config,
+            "airgap.startup",
+            "skip",
+            "second_instance",
+            {
+                "port": None,
+                "port_available": None,
+                "bind": bind,
+                "second_instance": True,
+                "view_source": None,
+                "item_count": None,
+            },
+            int((time.monotonic() - started_at) * 1000),
+        )
+        if mode is not None:
+            airgap_log.record(
+                config,
+                "airgap.window",
+                "ok" if mode != "none" else "fail",
+                "browser_fallback" if mode == "browser" else "app_window_failed" if mode == "none" else None,
+                {"mode": mode, "browser": None, "reused_process": None},
+            )
         return
     atexit.register(lock.release)
     atexit.register(clear_endpoint, endpoint)
 
     explicit_port = port is not None
+    port_fallback = False
     chosen_port = int(port) if explicit_port else int(app_cfg.get("port") or 8765)
     web_dir = Path(__file__).resolve().parent / "web"
     ensure_logs(config)
@@ -1381,6 +2483,39 @@ def serve(
     print("環境を確認しています（簡易）。", flush=True)
     doctor_result = doctor.run_checks(config, quick=True, progress=doctor_progress)
     save_doctor(config, doctor_result)
+    doctor_checks: dict[str, Any] = {
+        "com": None,
+        "mcp": None,
+        "ai": None,
+        "shared": None,
+        "permissions": None,
+    }
+    for item in doctor_result.get("checks") or []:
+        if not isinstance(item, dict):
+            continue
+        check_id = str(item.get("id") or "")
+        if check_id == "admin":
+            check_id = "permissions"
+        if check_id in doctor_checks:
+            doctor_checks[check_id] = {
+                "status": item.get("status"),
+                "reason": item.get("error_code") or None,
+            }
+    doctor_summary = doctor_result.get("summary") if isinstance(doctor_result.get("summary"), dict) else {}
+    doctor_result_name = (
+        "fail"
+        if int(doctor_summary.get("nogo") or 0)
+        else "warn"
+        if int(doctor_summary.get("warn") or 0)
+        else "ok"
+    )
+    airgap_log.record(
+        config,
+        "airgap.doctor",
+        doctor_result_name,
+        "doctor_nogo" if doctor_result_name == "fail" else "doctor_warn" if doctor_result_name == "warn" else None,
+        {"summary": doctor_summary, "checks": doctor_checks},
+    )
     first_run = first_run_info(config)
     if not first_run:
         print("初回の持ち帰りログを作っています ...", flush=True)
@@ -1400,10 +2535,67 @@ def serve(
         except Exception:  # noqa: BLE001 - 検査で起動を止めない
             pass
 
+    shutdown_event = threading.Event()
+    heartbeat_clients: dict[str, float] = {}
+    heartbeat_lock = threading.Lock()
+    heartbeat_seen = False
+    heartbeat_started = time.monotonic()
+    heartbeat_empty_since: float | None = None
+    managed_window = os.environ.get("SB_MANAGED_WINDOW") == "1"
+
+    def _env_seconds(name: str, default: float) -> float:
+        try:
+            return max(1.0, float(os.environ.get(name, default)))
+        except (TypeError, ValueError):
+            return default
+
+    heartbeat_timeout = _env_seconds("SB_HEARTBEAT_TIMEOUT", 180.0)
+    leave_grace = _env_seconds("SB_HEARTBEAT_LEAVE_GRACE", 3.0)
+
+    def heartbeat_touch(client_id: str) -> None:
+        nonlocal heartbeat_seen, heartbeat_empty_since
+        with heartbeat_lock:
+            heartbeat_clients[client_id] = time.monotonic()
+            heartbeat_seen = True
+            heartbeat_empty_since = None
+
+    def heartbeat_leave(client_id: str) -> None:
+        with heartbeat_lock:
+            heartbeat_clients.pop(client_id, None)
+
+    def watch_heartbeat() -> None:
+        nonlocal heartbeat_empty_since
+        while not shutdown_event.wait(1.0):
+            now = time.monotonic()
+            with heartbeat_lock:
+                stale = [key for key, seen in heartbeat_clients.items() if now - seen > heartbeat_timeout]
+                for key in stale:
+                    heartbeat_clients.pop(key, None)
+                active = bool(heartbeat_clients)
+            if active:
+                heartbeat_empty_since = None
+                continue
+            if heartbeat_seen:
+                if heartbeat_empty_since is None:
+                    heartbeat_empty_since = now
+                elif now - heartbeat_empty_since >= leave_grace:
+                    shutdown_event.set()
+                    return
+            elif now - heartbeat_started >= heartbeat_timeout:
+                shutdown_event.set()
+                return
+
     handler = type(
         "BoundHandler",
         (Handler,),
-        {"state": state, "web_dir": web_dir, "auth_token": secrets.token_urlsafe(32)},
+        {
+            "state": state,
+            "web_dir": web_dir,
+            "auth_token": secrets.token_urlsafe(32),
+            "shutdown_event": shutdown_event,
+            "heartbeat_touch": heartbeat_touch,
+            "heartbeat_leave": heartbeat_leave,
+        },
     )
     httpd = None
     try:
@@ -1415,6 +2607,7 @@ def serve(
             )
         httpd = ThreadingHTTPServer((bind, 0), handler)
         chosen_port = int(httpd.server_address[1])
+        port_fallback = True
         print(
             f"ポート {app_cfg.get('port') or 8765} は使用中です。"
             f"空きポート {chosen_port} を使います。",
@@ -1423,7 +2616,33 @@ def serve(
     httpd.daemon_threads = True
     base_url = f"http://{bind}:{chosen_port}/"
     token_url = f"{base_url}?token={handler.auth_token}"
-    write_endpoint(endpoint, token_url)
+    write_endpoint(endpoint, token_url, __version__)
+
+    def wait_for_shutdown() -> None:
+        shutdown_event.wait()
+        httpd.shutdown()
+
+    threading.Thread(target=wait_for_shutdown, daemon=True).start()
+    if managed_window:
+        threading.Thread(target=watch_heartbeat, daemon=True).start()
+    startup_view = state.view if isinstance(state.view, dict) else {}
+    startup_meta = startup_view.get("meta") if isinstance(startup_view.get("meta"), dict) else {}
+    startup_counts = startup_view.get("counts") if isinstance(startup_view.get("counts"), dict) else {}
+    airgap_log.record(
+        config,
+        "airgap.startup",
+        "warn" if port_fallback else "ok",
+        "port_in_use" if port_fallback else None,
+        {
+            "port": chosen_port,
+            "port_available": not port_fallback,
+            "bind": bind,
+            "second_instance": False,
+            "view_source": startup_meta.get("source"),
+            "item_count": startup_counts.get("threads"),
+        },
+        int((time.monotonic() - started_at) * 1000),
+    )
 
     def stop_on_signal(signum, frame):  # noqa: ANN001 - signal handler
         raise SystemExit(0)
@@ -1453,12 +2672,34 @@ def serve(
         print(f"  warning: {state.error}")
     print("", flush=True)
     if open_browser_now:
-        threading.Timer(0.6, lambda: webbrowser.open(token_url)).start()
+        def open_startup_window() -> None:
+            mode = open_window(token_url)
+            airgap_log.record(
+                config,
+                "airgap.window",
+                "ok" if mode != "none" else "fail",
+                "browser_fallback" if mode == "browser" else "app_window_failed" if mode == "none" else None,
+                {"mode": mode, "browser": None, "reused_process": None},
+            )
+            if mode == "none":
+                print(
+                    "  画面を開けませんでした。上の URL をブラウザで開いてください。",
+                    flush=True,
+                )
+
+        threading.Timer(0.6, open_startup_window).start()
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        airgap_log.record(
+            config,
+            "airgap.shutdown",
+            "ok",
+            "normal",
+            {"uptime_s": int(time.monotonic() - started_at)},
+        )
         httpd.server_close()
         clear_endpoint(endpoint)
         lock.release()

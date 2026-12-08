@@ -63,12 +63,37 @@ class LayoutTest(unittest.TestCase):
         text = CSS.read_text(encoding="utf-8")
         self.assertIn("flex-direction: column", text)
 
+    def test_panel_header_wraps_instead_of_squeezing_the_question(self):
+        # 幅が足りないときに nowrap のままだと、問いが1文字幅まで縮み、
+        # パネルヘッダだけが縦に伸びる。
+        body = _block(".sb-panel-head")
+        self.assertIn("flex-wrap: wrap", body)
+        self.assertIn("gap: var(--sb-space-1) var(--sb-space-3)", body)
+
+    def test_identity_names_are_edited_as_labels(self):
+        # 表示名は「山田 太郎」のように空白を含む。タグ入力で分割しない。
+        text = JS.read_text(encoding="utf-8")
+        self.assertNotIn("function identityTagList", text)
+        self.assertIn("function identityLabelGroups", text)
+        self.assertIn("card.appendChild(identityLabelGroups(draft, group));", text)
+        self.assertIn("labelGroup.label = labelInput.value;", text)
+
+    def test_fallback_summary_shows_mode_in_header_once(self):
+        for path in (JS, MOCK_JS):
+            text = path.read_text(encoding="utf-8")
+            self.assertIn("AI を使わない要約", text)
+            self.assertNotIn("AI を使わずに作った要約", text)
+            self.assertNotIn("AI は未接続", text)
+        self.assertIn("if (w.status === 'stale')", JS.read_text(encoding="utf-8"))
+
     def test_split_does_not_open_first_item_and_has_fold_controls(self):
         text = JS.read_text(encoding="utf-8")
         self.assertNotIn("if (index === 0) { item.open = true; }", text)
         self.assertIn("topics.slice(0, 3)", text)
         self.assertIn("もっと見る（残り ' + (topics.length - 3)", text)
-        self.assertIn("'もう見ない'", text)
+        self.assertIn("split-more:", text)
+        self.assertIn("'閉じる'", text)
+        self.assertNotIn("'もう見ない'", text)
         self.assertIn("sb-quote-toggle", text)
 
     def test_completion_candidate_is_visible_without_opening(self):
@@ -78,6 +103,14 @@ class LayoutTest(unittest.TestCase):
         self.assertIn("完了候補", text)
         self.assertIn("is-completion-chip", text)
         self.assertIn("sb-completion-mark", text)
+
+    def test_folder_display_matches_mock(self):
+        text = JS.read_text(encoding="utf-8")
+        css = CSS.read_text(encoding="utf-8")
+        self.assertIn("function folderChip", text)
+        self.assertIn("kv(dl, 'フォルダ'", text)
+        self.assertIn("isDefaultInbox", text)
+        self.assertIn(".sb-chip.is-folder", css)
         self.assertIn("sb-completion-btn", text)
         self.assertIn("sb-completion-hint", text)
         self.assertIn("completion_source", text)
@@ -107,10 +140,27 @@ class LayoutTest(unittest.TestCase):
 
     def test_card_direction_uses_to_and_from(self):
         text = JS.read_text(encoding="utf-8")
-        self.assertIn("fromMe ? 'TO' : 'FROM'", text)
-        self.assertIn("FROM ' + show(t.last_from)", text)
+        self.assertIn("'sb-chip is-to', 'TO'", text)
+        self.assertIn("'sb-chip is-from', 'FROM'", text)
+        self.assertIn("toChip.title = '最新の送信先'", text)
+        self.assertIn("fromChip.title = '最新の送信者'", text)
         self.assertIn("caseLabels.join('、')", text)
         self.assertNotIn("strings(t.case_labels).slice(0, 2).forEach", text)
+
+    def test_wait_card_shows_recipients_and_latest_received(self):
+        text = JS.read_text(encoding="utf-8")
+        css = CSS.read_text(encoding="utf-8")
+        self.assertIn("最新の送信先", text)
+        self.assertIn("最新の受信", text)
+        self.assertIn("strings(t.last_to)", text)
+        self.assertIn("strings(t.last_cc)", text)
+        self.assertIn("sb-latest-toggle", text)
+        self.assertIn("もっと見る", text)
+        self.assertIn("animateHeight", text)
+        self.assertNotIn("kv(dl, '相手'", text)
+        self.assertIn(".sb-latest-toggle", css)
+        self.assertIn("min-height: 44px", css)
+        self.assertIn("overflow-wrap: anywhere", css)
 
     def test_app_does_not_use_sbjs_add_helper(self):
         app = (ROOT / "src" / "situation_board" / "web" / "app.js").read_text(encoding="utf-8")
@@ -152,6 +202,33 @@ class LayoutTest(unittest.TestCase):
         self.assertIn("sb-bg-status", app)
         self.assertIn("lock_wait", (ROOT / "src" / "situation_board" / "server.py").read_text(encoding="utf-8"))
 
+    def test_settings_toast_and_decision_labels_are_plain(self):
+        app = APP.read_text(encoding="utf-8")
+        self.assertIn("設定を保存しました。分類は次回の更新で反映されます。", app)
+        self.assertIn("設定を保存しました。AI 要約を更新しています。", app)
+        self.assertIn("設定を保存しました。AI を使わない要約を表示しています。", app)
+        self.assertIn("AI 要約は後で更新します", app)
+        self.assertIn("summary_refresh === 'started'", app)
+        text = JS.read_text(encoding="utf-8")
+        self.assertIn("本文の語句で判定", text)
+        self.assertIn("AI の見立て", text)
+        self.assertIn("判定の理由: ", text)
+
+    def test_removed_ai_less_summary_phrase(self):
+        paths = [ROOT / "AGENTS.md", ROOT / "README.md"]
+        for folder in ("src", "tests", "docs", "mock", "config"):
+            paths.extend(
+                path
+                for path in (ROOT / folder).rglob("*")
+                if path.is_file() and path.suffix in {".py", ".md", ".js", ".json"}
+            )
+        old_label = "決定的" + "な要約"
+        old_short = "決定的" + "要約"
+        for path in paths:
+            text = path.read_text(encoding="utf-8")
+            self.assertNotIn(old_label, text, str(path))
+            self.assertNotIn(old_short, text, str(path))
+
     def test_split_explains_action_and_can_complete_thread(self):
         text = JS.read_text(encoding="utf-8")
         self.assertIn("function topicActionText", text)
@@ -169,6 +246,71 @@ class LayoutTest(unittest.TestCase):
         self.assertIn("自動整理中", app)
         self.assertIn("自動整理の進み具合", app)
         self.assertIn("ポートの変更は再起動後に反映されます", app)
+
+    def test_settings_match_mode_and_compact_layout(self):
+        text = JS.read_text(encoding="utf-8")
+        css = CSS.read_text(encoding="utf-8")
+        for phrase in (
+            "function identityModeSwitch",
+            "function identityMatchModeOf",
+            "out[groupId].match_mode = identityMatchModeOf(value)",
+            "out[groupId].match_mode = identityMatchModeOf(raw)",
+            "sb-settings-mode-btn",
+            "sb-settings-mode-static",
+            "メールアドレス",
+            "name@example.invalid",
+            "同じドメインの相手を、このグループとして扱います。",
+            "メールアドレスが完全に一致する相手だけを、このグループとして扱います。",
+            "sb-settings-panels",
+            "sb-settings-nav",
+            "キャンセル",
+        ):
+            self.assertIn(phrase, text)
+        for phrase in (
+            "height: min(720px, calc(100vh - 2rem))",
+            "grid-template-columns: 13rem minmax(0, 1fr)",
+            ".sb-settings-panels {",
+            "overflow-y: auto",
+            ".sb-settings-mode-btn.is-selected",
+            ".sb-settings-nav-btn.is-selected",
+            "min-height: 44px",
+            "@media (max-width: 760px)",
+            "@media (max-width: 640px)",
+        ):
+            self.assertIn(phrase, css)
+
+    def test_schedule_open_event_uses_backend_action(self):
+        text = JS.read_text(encoding="utf-8")
+        for phrase in (
+            "function sched2OpenEventButton",
+            "action.kind !== 'open_event'",
+            "typeof window.SB_OPEN_EVENT !== 'function'",
+            "window.SB_OPEN_EVENT(action)",
+            "button.title = 'Outlook で開く'",
+            "button.setAttribute('aria-label', 'Outlook で開く')",
+            "icon('external')",
+            "sched2OpenEventButton(e, 'sb-sched2-card-open')",
+        ):
+            self.assertIn(phrase, text)
+        self.assertGreaterEqual(text.count("sched2OpenEventButton("), 5)
+        # 生の ID は action の中だけに置き、DOM や表示文へ出さない。
+        self.assertNotIn("entry_id", text)
+        self.assertNotIn("store_id", text)
+
+    def test_schedule_short_card_expands_for_open_action(self):
+        text = CSS.read_text(encoding="utf-8")
+        for phrase in (
+            ".sb-sched2-eventopen",
+            ".sb-sched2-event:hover .sb-sched2-eventopen",
+            ".sb-sched2-event:focus-within .sb-sched2-eventopen",
+            "min-height: 60px",
+            "z-index: 60 !important",
+            "min-height: 32px",
+            "inset: -6px -2px",
+            ".sb-sched2-card-open",
+            ".sb-sched2-actions .sb-sched-open::after",
+        ):
+            self.assertIn(phrase, text)
 
     def test_literal_icon_names_are_defined(self):
         # icon() は未知の名前を黙って代替アイコンにしない。ここで落とす。

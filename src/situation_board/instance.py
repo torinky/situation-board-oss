@@ -62,12 +62,21 @@ class InstanceLock:
             pass
         finally:
             handle.close()
+            if sys.platform == "win32":
+                try:
+                    self.path.unlink()
+                except OSError:
+                    pass
 
 
-def write_endpoint(path: Path, url: str) -> None:
-    """起動中の画面の URL を書く。URL には起動トークンが入る。"""
+def write_endpoint(path: Path, url: str, version: str = "") -> None:
+    """起動中の画面の URL と版を書く。URL には起動トークンが入る。
+
+    ``version`` を省略したときは空文字を書く。0.1.52 より前の
+    ``instance.json`` と同じ形で、読む側は空文字を「版不明」として扱う。
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
-    data = {"pid": os.getpid(), "url": url}
+    data = {"pid": os.getpid(), "version": version, "url": url}
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
     os.replace(tmp, path)
@@ -77,13 +86,19 @@ def write_endpoint(path: Path, url: str) -> None:
         pass
 
 
-def read_endpoint(path: Path) -> str:
+def read_endpoint_data(path: Path) -> dict[str, object]:
+    """``instance.json`` を読む。壊れているときは空の辞書を返す。"""
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return ""
+        return {}
     if not isinstance(data, dict):
-        return ""
+        return {}
+    return data
+
+
+def read_endpoint(path: Path) -> str:
+    data = read_endpoint_data(path)
     return str(data.get("url") or "")
 
 

@@ -16,7 +16,8 @@ import unicodedata
 from pathlib import Path
 from typing import Any
 
-from . import prompt_settings
+from . import config_defaults, prompt_settings
+from .config import LEGACY_IDENTITY_DOMAIN_KEYS
 from .categories import (
     BUILTIN_IDS,
     MAX_CATEGORIES,
@@ -26,22 +27,29 @@ from .categories import (
     normalize_categories,
 )
 from .logging_util import logs_dir
-from .schedule import effort_model_options
+from .schedule import default_effort_model_id, effort_model_options
 
 HHMM = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
 MIN_EFFORT_MINUTES = 5
 MAX_EFFORT_MINUTES = 480
 DOMAIN_RE = re.compile(r"^[a-z0-9][a-z0-9.-]*$")
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+$")
 ENV_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 PAIR_GROUPS = ("internal", "customer", "partner")
 IDENTITY_KEYS = {
     "me": ("me_emails", "me_names"),
     "team": ("team_emails", "team_names"),
-    "internal": ("internal_domains", "internal_names"),
-    "customer": ("customer_domains", "customer_names"),
-    "partner": ("partner_domains", "partner_names"),
+    "internal": ("internal_values", "internal_names"),
+    "customer": ("customer_values", "customer_names"),
+    "partner": ("partner_values", "partner_names"),
 }
+MATCH_MODE_KEYS = {
+    "internal": "internal_match_mode",
+    "customer": "customer_match_mode",
+    "partner": "partner_match_mode",
+}
+MATCH_MODES = {"domain", "email"}
 MAX_IDENTITY_ITEMS = 100
 ORGANIZE_DISPLAYS = {"compact", "panel", "off"}
 
@@ -61,6 +69,7 @@ def settings_view(config: dict[str, Any]) -> dict[str, Any]:
             "end": str(workday.get("end") or "18:00"),
         },
         "effort_models": effort_model_options(config),
+        "default_effort_model": default_effort_model_id(config),
         "prompts": prompt_settings.view(config),
         "identity": _identity_view(config),
         "connection": {
@@ -86,6 +95,7 @@ def settings_view(config: dict[str, Any]) -> dict[str, Any]:
             "env_mode": str(logging.get("env_mode") or "ask"),
         },
         "organize": _organize_view(config),
+        "missing_keys": config_defaults.missing_keys_for_config(config),
     }
 
 
@@ -103,6 +113,10 @@ def save_settings(config: dict[str, Any], payload: dict[str, Any]) -> dict[str, 
         },
         "sources": {"outlook_calendar": {"workday": workday}},
     }
+    if "default_effort_model" in payload:
+        updates["workflow"]["default_effort_model"] = validate_default_effort_model(
+            payload.get("default_effort_model"), effort
+        )
     if "prompts" in payload:
         updates["ai"] = validate_prompts(payload.get("prompts"), config)
     if "identity" in payload:
@@ -130,12 +144,14 @@ def save_settings(config: dict[str, Any], payload: dict[str, Any]) -> dict[str, 
         "categories": categories,
         "workday": workday,
         "effort_models": effort,
+        "default_effort_model": default_effort_model_id(merged),
         "prompts": prompt_settings.view(merged),
         "identity": _identity_view(merged),
         "connection": settings_view(merged)["connection"],
         "ai": settings_view(merged)["ai"],
         "logging": settings_view(merged)["logging"],
         "organize": settings_view(merged)["organize"],
+        "missing_keys": config_defaults.missing_keys_for_config(merged),
     }
 
 
@@ -260,12 +276,55 @@ def _identity_view(config: dict[str, Any]) -> dict[str, Any]:
     view: dict[str, Any] = {}
     for group, (address_key, name_key) in IDENTITY_KEYS.items():
         addresses = identity.get(address_key) if isinstance(identity.get(address_key), list) else []
+        if not any(str(value) for value in addresses):
+            for legacy in LEGACY_IDENTITY_DOMAIN_KEYS.get(group, ()):
+                value = identity.get(legacy)
+                if isinstance(value, list):
+                    addresses = value
+                elif isinstance(value, str):
+                    addresses = [value]
+                else:
+                    continue
+                if any(str(item) for item in addresses):
+                    break
         names = identity.get(name_key) if isinstance(identity.get(name_key), list) else []
+        address_list = [str(value) for value in addresses if str(value)]
+        name_list = [str(value) for value in names if str(value)]
+        if group in PAIR_GROUPS:
+            count = max(len(address_list), len(name_list))
+            address_list = [
+                address_list[index] if index < len(address_list) else ""
+                for index in range(count)
+            ]
+            name_list = [
+                name_list[index] if index < len(name_list) else ""
+                for index in range(count)
+            ]
+            while count and not address_list[-1] and not name_list[-1]:
+                address_list.pop()
+                name_list.pop()
+                count -= 1
         view[group] = {
-            "addresses": [str(value) for value in addresses if str(value)],
-            "names": [str(value) for value in names if str(value)],
+            "addresses": address_list,
+            "names": name_list,
         }
+        if group in MATCH_MODE_KEYS:
+            view[group]["match_mode"] = _match_mode(identity.get(MATCH_MODE_KEYS[group]))
     return view
+
+
+def _match_mode(value: Any) -> str:
+    """保存済みの一致方式。不明・未設定は domain として読む。"""
+    text = str(value or "domain").strip().lower()
+    return "email" if text == "email" else "domain"
+
+
+def _clean_match_mode(value: Any) -> str:
+    """保存する一致方式。不明な値は受け付けない。"""
+    text = str(value or "domain").strip().lower()
+    if text not in MATCH_MODES:
+        raise ValueError("identity_match_mode")
+    return text
 
 
 def _clean_label(value: Any) -> str:
@@ -284,6 +343,15 @@ def _clean_domain(value: Any) -> str:
         return ""
     if CONTROL_RE.search(text) or not DOMAIN_RE.match(text) or len(text) > 253:
         raise ValueError("identity_domain")
+    return text
+
+
+def _clean_email(value: Any) -> str:
+    text = str(value or "").strip().lower()
+    if not text:
+        return ""
+    if CONTROL_RE.search(text) or len(text) > 254 or not EMAIL_RE.match(text):
+        raise ValueError("identity_email_mode_invalid")
     return text
 
 
@@ -324,10 +392,12 @@ def validate_identity(value: Any) -> dict[str, Any]:
         result[IDENTITY_KEYS[group][1]] = names
 
     seen_domains: set[str] = set()
+    seen_emails: set[str] = set()
     for group in PAIR_GROUPS:
         raw = value.get(group)
         if not isinstance(raw, dict):
             raise ValueError("identity")
+        mode = _clean_match_mode(raw.get("match_mode"))
         addresses_raw = raw.get("addresses")
         names_raw = raw.get("names")
         if not isinstance(addresses_raw, list) or not isinstance(names_raw, list):
@@ -335,30 +405,41 @@ def validate_identity(value: Any) -> dict[str, Any]:
         count = max(len(addresses_raw), len(names_raw))
         if count > MAX_IDENTITY_ITEMS:
             raise ValueError("identity_limit")
+        if len(names_raw) < len(addresses_raw):
+            raise ValueError("identity_label_empty")
         addresses: list[str] = []
         names: list[str] = []
         label_only: list[str] = []
-        for index in range(count):
-            address_raw = addresses_raw[index] if index < len(addresses_raw) else ""
-            name_raw = names_raw[index] if index < len(names_raw) else ""
-            domain = _clean_domain(address_raw)
+        for index in range(len(addresses_raw)):
+            address_raw = addresses_raw[index]
+            name_raw = names_raw[index]
+            address = _clean_email(address_raw) if mode == "email" else _clean_domain(address_raw)
             label = _clean_label(name_raw)
-            if domain and not label:
+            if address and not label:
                 raise ValueError("identity_label_empty")
-            if not domain:
+            if not address:
                 if label:
                     label_only.append(label)
                 continue
-            if domain in seen_domains:
-                raise ValueError("identity_domain_duplicate")
-            seen_domains.add(domain)
-            addresses.append(domain)
+            if mode == "email":
+                if address in seen_emails:
+                    raise ValueError("identity_email_mode_duplicate")
+                seen_emails.add(address)
+            else:
+                if address in seen_domains:
+                    raise ValueError("identity_domain_duplicate")
+                seen_domains.add(address)
+            addresses.append(address)
             names.append(label)
-        # 旧設定の表示名だけの項目は、対応するアドレスが増えるまで末尾に残す。
+        # アドレスより後ろに置かれた表示名は、ラベルだけの行として残す。
+        for name_raw in names_raw[len(addresses_raw):]:
+            label = _clean_label(name_raw)
+            if label:
+                label_only.append(label)
         names.extend(label_only)
         result[IDENTITY_KEYS[group][0]] = addresses
         result[IDENTITY_KEYS[group][1]] = names
-    result["internal_domain"] = (result.get("internal_domains") or [""])[0]
+        result[MATCH_MODE_KEYS[group]] = mode
     return result
 
 
@@ -592,6 +673,15 @@ def validate_effort(value: Any, config: dict[str, Any]) -> list[dict[str, Any]]:
     ]
 
 
+def validate_default_effort_model(value: Any, models: list[dict[str, Any]]) -> str:
+    """既定の工数モデルが、保存する一覧に含まれることを確かめる。"""
+    model_id = str(value or "").strip()
+    allowed = {str(item["id"]) for item in models}
+    if model_id not in allowed:
+        raise ValueError("effort_default")
+    return model_id
+
+
 def user_config_path(config: dict[str, Any]) -> Path:
     meta = config.get("_meta") if isinstance(config.get("_meta"), dict) else {}
     raw = meta.get("user_config_path")
@@ -610,6 +700,25 @@ def _read_existing(path: Path) -> dict[str, Any]:
     except (OSError, ValueError):
         return {}
     return value if isinstance(value, dict) else {}
+
+
+def identity_diagnostics(config: dict[str, Any]) -> dict[str, Any]:
+    """保存済みの相手分類のキー構成を、値を持たずに返す。"""
+    path = user_config_path(config)
+    user = _read_existing(path)
+    identity = user.get("identity") if isinstance(user.get("identity"), dict) else {}
+    new_keys = [key for pair in IDENTITY_KEYS.values() for key in pair]
+    legacy_keys = [key for keys in LEGACY_IDENTITY_DOMAIN_KEYS.values() for key in keys]
+    modes: dict[str, int] = {}
+    for group in PAIR_GROUPS:
+        mode = _match_mode(identity.get(MATCH_MODE_KEYS[group]))
+        modes[mode] = modes.get(mode, 0) + 1
+    return {
+        "has_identity": bool(identity),
+        "keys_present": sum(1 for key in new_keys if key in identity),
+        "legacy_present": sum(1 for key in legacy_keys if key in identity),
+        "match_modes": modes,
+    }
 
 
 def _source(config: dict[str, Any], name: str) -> dict[str, Any]:
@@ -645,7 +754,33 @@ def write_user_config(path: Path, updates: dict[str, Any]) -> None:
         identity = merged.get("identity") if isinstance(merged.get("identity"), dict) else {}
         identity = copy.deepcopy(identity)
         allowed = {key for pair in IDENTITY_KEYS.values() for key in pair}
-        allowed.add("internal_domain")
+        allowed.update(MATCH_MODE_KEYS.values())
+        allowed.add("address_aliases")
+        # 旧形式の値は、新しいキーが空のときだけ一度移す。
+        for group, legacy_keys in LEGACY_IDENTITY_DOMAIN_KEYS.items():
+            new_key = IDENTITY_KEYS[group][0]
+            current = identity.get(new_key)
+            if isinstance(current, list) and any(str(value).strip() for value in current):
+                continue
+            for legacy in legacy_keys:
+                value = identity.get(legacy)
+                if isinstance(value, str):
+                    migrated = [value] if value.strip() else []
+                elif isinstance(value, list):
+                    migrated = [str(item) for item in value if str(item).strip()]
+                else:
+                    continue
+                if migrated:
+                    identity[new_key] = copy.deepcopy(migrated)
+                    break
+        # 移行後、旧形式のキーは保存時に消す。
+        for legacy in (
+            "internal_domain",
+            "internal_domains",
+            "customer_domains",
+            "partner_domains",
+        ):
+            identity.pop(legacy, None)
         for key in allowed:
             if key in identity_updates:
                 identity[key] = copy.deepcopy(identity_updates[key])
@@ -706,6 +841,7 @@ def write_user_config(path: Path, updates: dict[str, Any]) -> None:
 
 
 __all__ = [
+    "identity_diagnostics",
     "save_settings",
     "settings_view",
     "user_config_path",

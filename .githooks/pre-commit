@@ -1,0 +1,36 @@
+#!/bin/sh
+# Commit 前に、ステージされた UI ファイルの日本語を検査する。
+# 初回だけ `python3 scripts/install_git_hooks.py` を実行する。
+set -eu
+
+root=$(git rev-parse --show-toplevel)
+cd "$root"
+
+files=$(git diff --cached --name-only --diff-filter=ACMR -- \
+  'src/situation_board/web/*.js' \
+  'src/situation_board/web/*.html' \
+  'mock/*.js' \
+  'mock/*.html')
+
+if [ -z "$files" ]; then
+  exit 0
+fi
+
+if [ -x "$root/.venv/Scripts/python.exe" ]; then
+  py="$root/.venv/Scripts/python.exe"
+elif [ -x "$root/.venv/bin/python" ]; then
+  py="$root/.venv/bin/python"
+elif command -v python3 >/dev/null 2>&1; then
+  py=python3
+elif command -v python >/dev/null 2>&1; then
+  py=python
+else
+  echo "UI text: Python が見つかりません。コミットを中止します。" >&2
+  exit 1
+fi
+
+echo "UI text: ステージされた画面の文言を検査します。"
+if ! "$py" scripts/check_ui_text.py; then
+  echo "UI text: 検査に失敗しました。文言を直すか、理由を書いて ui-text: ignore を付けてください。" >&2
+  exit 1
+fi

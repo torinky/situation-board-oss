@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-label="SituationBoard">
+  <rect x="16" y="16" width="480" height="480" rx="104" fill="#0b121b" stroke="#1e3a4c" stroke-width="8"/>
+  <path d="M104 112H408" stroke="#2c5570" stroke-width="8" stroke-linecap="round"/>
+  <path d="M200 200V400M328 200V400" stroke="#1e3a4c" stroke-width="4" opacity="0.45"/>
+  <rect x="96" y="184" width="80" height="232" rx="26" fill="#5fd4ff"/>
+  <rect x="224" y="248" width="80" height="168" rx="26" fill="#a9b8ff"/>
+  <rect x="352" y="304" width="80" height="112" rx="26" fill="#2c5570"/>
+  <path d="M111 238L130 257L157 222" fill="none" stroke="#041018" stroke-width="14" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

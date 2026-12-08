@@ -36,13 +36,26 @@ MVP は、メールの3分類、チェーンメール分割の候補、1日要�
   類似度だけの自動紐づけと、自動分割はしない。候補を出し、人が確定する。
 - **予定は読むだけ。** 作成、変更、削除、招待、承諾、辞退をしない。自動で時間を割り当てない。
 - **取れない値を偽らない。** `—`、`unknown`、`0` を区別する。古い値には `as of` を付ける。
+- **画面の状態は1か所で持つ。** `src/situation_board/web/sb.js` の `UI_STATE` に、
+  スクロール位置、`details` の開閉キー、選択中の ID だけを置く。`details` には安定した
+  `data-state-key` を付ける。全体再読み込みと `innerHTML` を使わない。
+  `python3 scripts/check_ui_state.py` で検査し、状態に件名、本文、アドレスを入れない。
+- **UI テキストは `docs/reference/ui-text-guidelines.md` を正とする。**
+  画面の文言を変えたら `python3 scripts/check_ui_text.py` を通す。
+  ボタンは動詞の終止形にし、直訳風を避け、エラーには原因と次の行動を書く。
+  機械が見ない意味と文脈は、人の目で確認する。
+  初回は `python3 scripts/install_git_hooks.py` を実行し、コミット前の検査を有効にする。
+  `scripts\check.cmd` も同じ設定を行い、配布前は `package.py` の事前検査で `--strict` を通す。
 - **本文をログに残さない。** 件名、本文、宛先、下書き、`view.json`、`site/config.json`、`ai-cache.json` を残さない。
   残すのは件数、分類、処理時間、AI の使用、失敗理由、環境確認、操作回数だけ。
   初回起動時は持ち帰り zip を作り、画面とコンソールにパスを出す。
+- **エアギャップ先の観測ログも持ち帰り前提で作る。** 実装の観測に必要なのは、件数、真偽値、理由コード、ハッシュ、所要時間、プロンプト版だけ。
+  ホスト名、ユーザー名、実パス、共有名、メールアドレス、件名、本文、生の EntryID/StoreID を持ち帰らない。
+  持ち帰り zip に入る要約の入れ子も同じ規則で検査する。
 - **テストは匿名 fixture で回す。** 実データをテストに使わない。
 - **件名から作るローカル状態のキーは、保存時にハッシュする。** 案件名や送信者アドレスをそのまま残さない。
 - **壊してはいけない表示の不変条件は、統合テストで固定する。** AI の日次・週次要約は、
-  非表示、表示期間の変更、起動時の再構築で決定的な要約に置き換えない。
+  非表示、表示期間の変更、起動時の再構築で AI を使わずに作った要約に置き換えない。
   置き換えてよいのは AI がないときだけとする。
 
 ## ドキュメントの書き方
@@ -56,6 +69,8 @@ MVP は、メールの3分類、チェーンメール分割の候補、1日要�
 - 公開する文書には、現在の仕様と操作だけを書く。観測記録は `docs/research/`、計画は `docs/plans/`、
   決定は `docs/decisions/`、振り返りは `docs/retrospectives/` に置く。
   共有する文書から履歴を外すときは、消す前に非公開の文書へ移す。
+- issue の一覧、進捗、チェックリストを docs に置かない。issue は GitHub で管理し、
+  docs は仕様、決定、振り返りを管理する。
 
 ## 実装の順序
 
@@ -65,18 +80,21 @@ MVP は、メールの3分類、チェーンメール分割の候補、1日要�
 3. データ契約を変えるときは `docs/reference/data-model.md` を先に更新する。
 4. メールの取得は、COM を別プロセスに隔離する。サーバプロセスから直接 COM を呼ばない。
 5. 外部チケット番号の解析と紐づけは、DB のトランザクションで行う。ローカル番号を採番しない。
-6. 開発の主環境は Windows ネイティブとする。変更したら `scripts\check.cmd` を1回実行し、unittest、check_mock、docs_check、check_windows_constraints を CI と同じ順に通す。
-   Linux と macOS では `PYTHONPATH=src python3 -m unittest discover -s tests`、`python3 scripts/check_mock.py`、`python3 scripts/docs_check.py`、`python3 scripts/check_windows_constraints.py` を通す。
-   UI を変えたときは、`python3 scripts/build_mock.py` で `mock/dist/situation-board-mock.html` を作り、
-   ブラウザで保存、リセット、狭い幅を確認する。契約テストと `check_mock.py` だけを確認済みと呼ばない。
+6. 開発の主環境は Windows ネイティブとする。変更したら `scripts\check.cmd` を1回実行し、unittest、check_mock、check_ui_text、check_ui_state、docs_check、check_harness、check_windows_constraints を CI と同じ順に通す。
+   Linux と macOS では `PYTHONPATH=src python3 -m unittest discover -s tests`、`python3 scripts/check_mock.py`、`python3 scripts/check_ui_text.py`、`python3 scripts/check_ui_state.py`、`python3 scripts/docs_check.py`、`python3 scripts/check_harness.py`、`python3 scripts/check_windows_constraints.py` を通す。
+   UI を変えたときは `mock-review` スキルに従い、`python3 scripts/build_mock.py` で
+   `mock/dist/situation-board-mock.html` を作り、320 / 390 / 985 / 1440 / 1920px で
+   保存、リセット、開閉、文言を確認する。契約テストと `check_mock.py` だけを確認済みと呼ばない。
    モックを変えたら、実装の前に利用者へ確認を求める。使うのは利用者であり、エージェントではない。
    配置の指示は、どのパネルの隣かを1枚のモックで示して確認する。言葉だけで推測しない。
 7. 会社情報、実パス、メール本文、件名が差分に入っていないか grep する。
 8. 更新機構を変えたら、クリーンなプロファイルで初回インストールと更新を通す。
-9. 配布パッケージは `scripts\build.cmd` を引数なしで実行する。既定で standalone（Python 同梱）ができる。
-   client-setup も要るときは `-Profile all` を使う。client-setup が既にある配布先には Python を置かない。
-10. 配布パッケージを作ったら、変更をコミットし、`origin/main` へプッシュする。`git status` が clean で、`git log -1 origin/main` が HEAD と一致するまでを完了とする。
+9. 配布パッケージは `scripts\build.cmd` を引数なしで実行する。既定で client-setup と standalone（Python 同梱）の両方ができる。
+   片方だけ要るときは `-Profile client-setup` または `-Profile standalone` を使う。client-setup が既にある配布先には Python を置かない。
+10. 配布パッケージを作ったら、変更をコミットする。プッシュは、利用者に確認して同意を得てから行う。
+    CI はプッシュごとに走り、予算を消費する。作業中はローカルにコミットをまとめ、区切りでプッシュの時期を相談する。
     プッシュ後は CI と Public sync の結果を確認する。失敗が環境要因なら、理由を振り返りに残す。
+    エアギャップ検証用の配布パッケージには、従来どおりバージョンを含める。タグ付けと Public sync は別に確認する。
 
 ## 共有キットと共有する変更
 
@@ -100,7 +118,9 @@ MVP は、メールの3分類、チェーンメール分割の候補、1日要�
 - 週の最後の作業。小さな修正だけの場合は軽量でよい。
 
 証拠は `python3 scripts/retro_evidence.py --since <開始点>` で集める。
-5問に答え、学びを `local`、`reusable`、`retire` に分ける。
+5問と AI エージェントの問いに答え、学びを `local`、`reusable`、`retire` に分ける。
+様式は `python3 scripts/check_retrospective.py --latest` で検査する。
+パッケージ前は `python3 scripts/check_retrospective.py --latest --require-covers` を通す。
 `reusable` は AGENTS、ADR、設計文書、スキル、チェックのどれか1か所へ移す。同じ内容を複製しない。
 次の行動は最大3つとし、完了条件と期限を書く。行動が無い場合は理由を書く。
 実データ、件名、本文、宛先、実パスを振り返りに書かない。

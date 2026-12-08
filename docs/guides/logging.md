@@ -2,8 +2,8 @@
 status: active
 type: guide
 owner: torinky
-updated: 2026-11-16
-applies_to: v0.1.15
+updated: 2026-12-05
+applies_to: v0.1.50
 supersedes: []
 superseded_by: null
 ---
@@ -89,6 +89,14 @@ PYTHONPATH=src python3 -m situation_board doctor
 - `events.jsonl` の `lock_wait`。状態ロックとビルドロックの待ちが1秒以上なら残る。
 - `events.jsonl` の `browser`。`fetch` と `Promise` の有無。古いブラウザで操作が止まったときの手掛かりになる。
 - `events.jsonl` の `client_error`。画面の未捕捉例外。操作が無反応なときの手掛かりになる。
+- `events.jsonl` の `open_event`。予定を開く操作の成否と理由コード。
+- `events.jsonl` の `settings_apply`。設定の適用結果、分類が変わったか、要約の再作成、一致方式の件数。
+- `events.jsonl` の `classify`。チームのメール数・表示名数、チームに分類した件数、分類元の件数、SMTP を解決できた送信者数。
+- `events.jsonl` の `summary`。要約の様式、理由、AI の可否、フォールバックの理由。本文は出さない。
+- `events.jsonl` の `search_filter`。パネルごとの表示件数と0件のパネル数。検索語は出さない。
+- `events.jsonl` の `search_ime`。変換中に検索を止めたかと、止めた回数。
+- `outlook-diagnostics.jsonl` の `thread_decision` と `thread_decisions_summary`。分類の判断材料と件数。
+- `outlook-diagnostics.jsonl` の `collect` の `audit`。フォルダごとの件数と `path_hash`。実パスは入らない。
   画面フッターの `LOCK 待ち` と `/api/refresh/status` の `locks` も見る。
 - `run-history.jsonl` の `counts` と `quality` の推移。対象が増えているか、偏っているか。
 - `ai.logical_calls` と `ai.cache_hits`。AI を毎回呼ぶ必要があるか。

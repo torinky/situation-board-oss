@@ -18,15 +18,17 @@
   "identity": {
     "me_emails": [],
     "me_names": ["自分"],
-    "team_names": ["部下B", "上長C"],
+    "team_names": [],
     "team_emails": [],
-    "customer_names": ["顧客A"],
-    "customer_domains": [],
+    "customer_names": [],
+    "customer_values": [],
+    "customer_match_mode": "domain",
     "partner_names": [],
-    "partner_domains": [],
-    "internal_names": ["他部門D"],
-    "internal_domains": [],
-    "internal_domain": ""
+    "partner_values": [],
+    "partner_match_mode": "domain",
+    "internal_names": [],
+    "internal_values": [],
+    "internal_match_mode": "domain"
   },
   "environment": {
     "edgeai_home": "%LOCALAPPDATA%\\EdgeAI",

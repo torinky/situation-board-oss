@@ -37,7 +37,7 @@ TASKS: list[dict[str, Any]] = [
         "id": "classify",
         "label": "分類",
         "where": "3分類、重要度、期限",
-        "base_default": "classify-v6",
+        "base_default": "classify-v7",
         "in_use": True,
         "persona": True,
     },

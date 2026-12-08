@@ -97,7 +97,7 @@ superseded_by: null
 4. 直したら、同じ検査をもう一度通す。
 
 必須コマンドは `PYTHONPATH=src python3 -m unittest discover -s tests`、
-`python3 scripts/check_mock.py`、`python3 scripts/docs_check.py` である。
+`python3 scripts/check_mock.py`、`python3 scripts/check_ui_text.py`、`python3 scripts/docs_check.py` である。
 Windows の開発機では `scripts\check.cmd` を1回実行する。
 
 ## 8. 報告の形

@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
+import shutil
 import sys
 from pathlib import Path
 
@@ -89,10 +91,14 @@ def build(root: Path) -> Path:
         if needle not in html:
             raise SystemExit(f"mock/index.html に想定の行がない: {needle}")
 
+    init_text = (root / "src" / "situation_board" / "__init__.py").read_text(encoding="utf-8")
+    match = re.search(r'__version__\s*=\s*"([^"]+)"', init_text)
+    version = match.group(1) if match else "mock"
     data_js = (
         "window.SB_FIXTURES = " + _script_json(fixtures) + ";\n"
         "window.SB_FIXTURE_NAMES = " + _script_json(names) + ";\n"
         "window.SB_DATA = window.SB_FIXTURES.normal;\n"
+        "window.SB_META = " + _script_json({"version": version}) + ";\n"
     )
     html = html.replace(link, "<style>\n" + css + SWITCHER_CSS + "</style>")
     html = html.replace(data_tag, "<script>\n" + data_js + "</script>")
@@ -106,6 +112,9 @@ def build(root: Path) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
     out = out_dir / "situation-board-mock.html"
     out.write_text(html, encoding="utf-8", newline="\n")
+    favicon = mock / "favicon.ico"
+    if favicon.is_file():
+        shutil.copy2(favicon, out_dir / "favicon.ico")
     return out
 
 

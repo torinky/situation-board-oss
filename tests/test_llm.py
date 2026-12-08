@@ -11,15 +11,16 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
-from situation_board import ai_fit, llm  # noqa: E402
+from situation_board import ai_fit, llm, llm_tasks, outlook_diag  # noqa: E402
 from situation_board.build import build_view  # noqa: E402
 from situation_board.config import load_config  # noqa: E402
 from situation_board.llm import LLMCall, LLMClient, extract_json  # noqa: E402
-from situation_board.classify import completion_evidence  # noqa: E402
+from situation_board.classify import build_threads, completion_evidence  # noqa: E402
 from situation_board.llm_tasks import (  # noqa: E402
     _apply_classification,
     _date_literal_in_text,
@@ -28,6 +29,8 @@ from situation_board.llm_tasks import (  # noqa: E402
     _valid_ai_due,
     apply_classification_cache,
     assist_split_chain,
+    classification_context_fingerprint,
+    classification_entry,
     classify_threads,
     daily_brief,
     judge_split_actions,
@@ -491,7 +494,7 @@ class LLMTest(unittest.TestCase):
     def test_classify_packs_by_context_budget(self):
         self.config["ai"].update(
             {
-                "context_window": 3000,
+                "context_window": 4000,
                 "context_margin_tokens": 300,
                 "max_tokens_classify": 800,
             }
@@ -631,6 +634,31 @@ class LLMTest(unittest.TestCase):
         self.assertEqual(view["weekly"]["status"], "fallback")
         self.assertIn("起動時はルール", view["meta"]["coverage_note"])
 
+    def test_settings_save_reuses_cache_and_rule_counterpart_wins(self):
+        cache = {}
+        build_view(self.config, force_dummy=True, ai_cache=cache)
+        self.assertTrue(cache)
+        # キャッシュの相手より、送信者ルールの分類を優先する。
+        for entry in cache.values():
+            if isinstance(entry, dict):
+                entry["counterpart"] = "team"
+        second = build_view(
+            self.config,
+            force_dummy=True,
+            skip_ai=True,
+            preserve_summaries=True,
+            ai_cache=cache,
+        )
+        self.assertEqual(second["meta"]["metrics"]["ai"]["calls"], 0)
+        after_by_id = {thread["id"]: thread for thread in second["threads"]}
+        counterparts = []
+        for thread_id in cache:
+            after = after_by_id[thread_id]
+            # キャッシュは戻っているが、ルール分類が決まる相手はルールを優先する。
+            self.assertEqual(after["decided_by"], "llm")
+            counterparts.append(after["counterpart"])
+        self.assertTrue(any(value != "team" for value in counterparts))
+
     def test_build_uses_llm_for_classification_and_summaries(self):
         view = build_view(self.config, force_dummy=True)
         self.assertEqual(view["meta"]["classify_mode"], "llm")
@@ -680,8 +708,63 @@ class LLMTest(unittest.TestCase):
         self.assertEqual(payload["my_recent_sent"][0]["at"], "2026-11-11T09:00:00+09:00")
         self.assertEqual(payload["latest_received"]["excerpt"], "確認しました。")
         self.assertEqual(payload["latest_received"]["at"], "2026-11-11T09:30:00+09:00")
+        self.assertEqual(payload["latest_outbound"]["excerpt"], "回答を送りました。")
+        self.assertEqual(payload["latest_outbound"]["at"], "2026-11-11T09:00:00+09:00")
+        self.assertFalse(payload["latest_outbound"]["closed"])
+        self.assertIsNone(payload["latest_outbound"]["intent"])
+        self.assertEqual(
+            payload["open_items"],
+            {
+                "owner": "none",
+                "inbound_requests": 0,
+                "outbound_promises": 0,
+                "outbound_requests": 0,
+            },
+        )
         self.assertIn("due_hint", payload)
         self.assertFalse(payload["from_me"])
+    def test_thread_payload_exposes_open_items_and_latest_outbound_state(self):
+        sent = MailMessage(
+            id="m1",
+            subject="件名",
+            sender_name="自分",
+            sent_at="2026-11-11T09:00:00+09:00",
+            body="対応します。",
+            folder="sent",
+            is_from_me=True,
+        )
+        received = MailMessage(
+            id="m2",
+            subject="件名",
+            sender_name="顧客A",
+            received_at="2026-11-11T09:30:00+09:00",
+            body="ご確認ください。",
+            folder="inbox",
+        )
+        thread = Thread(
+            id="t1",
+            subject="件名",
+            messages=[sent, received],
+            excerpt="ご確認ください。",
+            latest_outbound_closed=False,
+            sent_last_intent="promise",
+            unresolved_owner="me",
+            open_inbound_requests=1,
+            open_outbound_promises=1,
+            open_outbound_requests=0,
+        )
+        payload = _thread_payload(thread, with_subject=True, with_excerpt=True)
+        self.assertFalse(payload["latest_outbound"]["closed"])
+        self.assertEqual(payload["latest_outbound"]["intent"], "promise")
+        self.assertEqual(
+            payload["open_items"],
+            {
+                "owner": "me",
+                "inbound_requests": 1,
+                "outbound_promises": 1,
+                "outbound_requests": 0,
+            },
+        )
 
     def test_daily_digest_is_saved_for_weekly(self):
         from situation_board import digest_store
@@ -714,8 +797,18 @@ class LLMTest(unittest.TestCase):
             summaries=False,
             previous_view=first,
         )
-        self.assertEqual(second["brief"], first["brief"])
-        self.assertEqual(second["weekly"], first["weekly"])
+        for key in ("brief", "weekly"):
+            expected = copy.deepcopy(first[key])
+            expected["status"] = "stale"
+            expected["notice"] = None
+            actual = copy.deepcopy(second[key])
+            # actions と report_lines は decorate が今のデータで作り直す。
+            for field in ("actions", "report_lines"):
+                expected.pop(field, None)
+                actual.pop(field, None)
+            self.assertEqual(actual, expected)
+        self.assertEqual(second["brief"]["status"], "stale")
+        self.assertEqual(second["weekly"]["status"], "stale")
         self.assertLess(second["meta"]["metrics"]["ai"]["calls"], first["meta"]["metrics"]["ai"]["calls"])
 
     def test_daily_brief_trims_input_to_small_context(self):
@@ -1275,6 +1368,7 @@ class DueValidationTest(unittest.TestCase):
         cache = {
             "t1": {
                 "signature": thread_signature(thread),
+                "context_fingerprint": classification_context_fingerprint({}),
                 "prompt_version": LLMClient({}).prompt_version("classify"),
                 "category": "act",
                 "counterpart": "customer",
@@ -1307,6 +1401,7 @@ class DueValidationTest(unittest.TestCase):
         cache = {
             "t1": {
                 "signature": thread_signature(thread),
+                "context_fingerprint": classification_context_fingerprint({}),
                 "prompt_version": LLMClient({}).prompt_version("classify"),
                 "category": "act",
                 "counterpart": "customer",
@@ -1374,6 +1469,7 @@ class DueValidationTest(unittest.TestCase):
         cache = {
             "t1": {
                 "signature": thread_signature(thread),
+                "context_fingerprint": classification_context_fingerprint({}),
                 "prompt_version": LLMClient({}).prompt_version("classify"),
                 "category": "wait",
                 "counterpart": "customer",
@@ -1422,6 +1518,7 @@ class CompletionValidationTest(unittest.TestCase):
         self.assertEqual(thread.category, "read")
         self.assertEqual(thread.completion_source, "ai")
         self.assertEqual(thread.completion_basis, "作業を終えました")
+        self.assertEqual(thread.completion_direction, "inbound")
         self.assertIn("完了", thread.tags)
         self.assertIn("AI 推定の完了", thread.reason)
 
@@ -1470,6 +1567,7 @@ class CompletionValidationTest(unittest.TestCase):
         cache = {
             "t1": {
                 "signature": thread_signature(thread),
+                "context_fingerprint": classification_context_fingerprint({}),
                 "prompt_version": LLMClient({}).prompt_version("classify"),
                 "category": "wait",
                 "counterpart": "customer",
@@ -1492,6 +1590,27 @@ class CompletionValidationTest(unittest.TestCase):
         cache["t1"]["completion_basis"] = "完了"
         apply_classification_cache([reopened], cache)
         self.assertFalse(reopened.closed_by_reply)
+
+    def test_cache_entry_without_context_fingerprint_is_rejected(self):
+        thread = self._thread("作業を終えました。引き継ぎは不要です。", category="wait")
+        cache = {
+            "t1": {
+                "signature": thread_signature(thread),
+                "prompt_version": LLMClient({}).prompt_version("classify"),
+                "category": "read",
+                "counterpart": "customer",
+                "importance": "normal",
+                "tags": [],
+                "decided_by": "llm",
+                "confidence": "high",
+                "reason": "",
+                "evidence": None,
+                "completion_source": "ai",
+                "completion_basis": "作業を終えました",
+            }
+        }
+        self.assertEqual(apply_classification_cache([thread], cache), [])
+        self.assertFalse(thread.closed_by_reply)
 
     def test_thread_payload_includes_machine_completion_evidence(self):
         thread = self._thread("ご確認ください。", category="act")
@@ -1577,6 +1696,7 @@ class CompletionValidationTest(unittest.TestCase):
         cache = {
             "t1": {
                 "signature": thread_signature(thread),
+                "context_fingerprint": classification_context_fingerprint({}),
                 "prompt_version": LLMClient({}).prompt_version("classify"),
                 "category": "wait",
                 "counterpart": "customer",
@@ -1606,6 +1726,7 @@ class CompletionValidationTest(unittest.TestCase):
         cache = {
             "t1": {
                 "signature": thread_signature(thread),
+                "context_fingerprint": classification_context_fingerprint({}),
                 "prompt_version": LLMClient({}).prompt_version("classify"),
                 "category": "read",
                 "counterpart": "customer",
@@ -1621,6 +1742,404 @@ class CompletionValidationTest(unittest.TestCase):
         self.assertEqual(thread.category, "act")
         self.assertTrue(thread.answered_by_reply)
         self.assertEqual(thread.answer_source, "rule")
+
+
+class DirectionGuardAndClassificationContextTest(unittest.TestCase):
+    def _outbound_thread(
+        self, category: str = "act", body: str = "明日の会議は10時からです。"
+    ) -> Thread:
+        msg = MailMessage(
+            id="m1",
+            subject="件名",
+            sender_name="自分",
+            sender_email="me@example.invalid",
+            to=["customer@example.invalid"],
+            is_from_me=True,
+            sent_at="2026-11-10T09:00:00+09:00",
+            body=body,
+        )
+        return Thread(
+            id="t1",
+            subject="件名",
+            messages=[msg],
+            excerpt=body,
+            category=category,
+        )
+
+    def test_ai_act_on_my_informational_message_is_forced_to_read(self):
+        thread = self._outbound_thread("act")
+        item = {"id": "t1", "category": "act", "tags": ["要返信"], "reason": "AI の判断"}
+        _apply_classification(LLMClient({}), [item], [thread], {})
+        self.assertEqual(thread.category, "read")
+        self.assertEqual(thread.reason_code, "ai_direction_informational")
+        self.assertTrue(thread.direction_guard_applied)
+        self.assertIn("共有", thread.tags)
+        self.assertNotIn("要返信", thread.tags)
+
+    def test_ai_wait_on_my_sent_promise_is_forced_to_act(self):
+        thread = self._outbound_thread("wait", body="明日送ります。")
+        item = {"id": "t1", "category": "wait", "tags": ["返信待ち"]}
+        _apply_classification(LLMClient({}), [item], [thread], {})
+        self.assertEqual(thread.category, "act")
+        self.assertEqual(thread.reason_code, "ai_direction_promise")
+        self.assertTrue(thread.direction_guard_applied)
+        self.assertIn("要返信", thread.tags)
+        self.assertNotIn("返信待ち", thread.tags)
+
+    def test_ai_read_on_my_sent_request_is_forced_to_wait(self):
+        thread = self._outbound_thread("read", body="いかがでしょうか。")
+        item = {"id": "t1", "category": "read"}
+        _apply_classification(LLMClient({}), [item], [thread], {})
+        self.assertEqual(thread.category, "wait")
+        self.assertEqual(thread.reason_code, "ai_direction_request")
+        self.assertTrue(thread.direction_guard_applied)
+        self.assertIn("返信待ち", thread.tags)
+
+    def _open_item_completion_thread(self) -> Thread:
+        first = MailMessage(
+            id="m1",
+            subject="件名",
+            sender_name="顧客",
+            sender_email="customer@example.invalid",
+            to=["me@example.invalid"],
+            received_at="2026-11-10T09:00:00+09:00",
+            body="見積をお願いします。",
+        )
+        second = MailMessage(
+            id="m2",
+            subject="件名",
+            sender_name="顧客",
+            sender_email="customer@example.invalid",
+            to=["me@example.invalid"],
+            received_at="2026-11-10T10:00:00+09:00",
+            body="ありがとうございました。",
+        )
+        return Thread(
+            id="t1",
+            subject="件名",
+            messages=[first, second],
+            excerpt="ありがとうございました。",
+            category="act",
+        )
+
+    def test_ai_read_on_unanswered_inbound_request_is_forced_to_act(self):
+        first = MailMessage(
+            id="m1",
+            subject="件名",
+            sender_name="顧客",
+            sender_email="customer@example.invalid",
+            to=["me@example.invalid"],
+            received_at="2026-11-10T09:00:00+09:00",
+            body="見積をお願いします。",
+        )
+        second = MailMessage(
+            id="m2",
+            subject="件名",
+            sender_name="顧客",
+            sender_email="customer@example.invalid",
+            to=["me@example.invalid"],
+            received_at="2026-11-10T10:00:00+09:00",
+            body="共有まで。",
+        )
+        thread = Thread(
+            id="t1",
+            subject="件名",
+            messages=[first, second],
+            excerpt="共有まで。",
+            category="read",
+        )
+        item = {"id": "t1", "category": "read"}
+        _apply_classification(LLMClient({}), [item], [thread], {})
+        self.assertEqual(thread.category, "act")
+        self.assertEqual(thread.reason_code, "ai_direction_open_item")
+        self.assertTrue(thread.direction_guard_applied)
+        self.assertIn("要返信", thread.tags)
+
+    def test_ai_completion_on_open_item_is_cleared(self):
+        thread = self._open_item_completion_thread()
+        item = {
+            "id": "t1",
+            "category": "read",
+            "completed": True,
+            "completion_basis": "ありがとうございました",
+        }
+        _apply_classification(LLMClient({}), [item], [thread], {})
+        self.assertEqual(thread.category, "act")
+        self.assertFalse(thread.closed_by_reply)
+        self.assertIsNone(thread.completion_source)
+        self.assertIsNone(thread.completion_basis)
+        self.assertNotIn("完了", thread.tags)
+        self.assertIn("要返信", thread.tags)
+        with tempfile.TemporaryDirectory() as tmp:
+            config = {
+                "app": {"data_dir": tmp},
+                "logging": {"dir": str(Path(tmp) / "logs")},
+            }
+            diag = outlook_diag.thread_decision_diag(
+                thread,
+                config,
+                outlook_diag.get_salt(config),
+                as_of="2026-11-11T09:00:00+09:00",
+                ai_enabled=True,
+                ai_applied=True,
+            )
+        self.assertFalse(diag["ui_completion_candidate"])
+
+    def test_cached_completion_on_open_item_is_cleared(self):
+        thread = self._open_item_completion_thread()
+        cache = {
+            "t1": {
+                "signature": thread_signature(thread),
+                "context_fingerprint": classification_context_fingerprint({}),
+                "prompt_version": LLMClient({}).prompt_version("classify"),
+                "category": "read",
+                "counterpart": "customer",
+                "importance": "normal",
+                "completion_source": "ai",
+                "completion_basis": "ありがとうございました",
+                "tags": ["完了"],
+                "decided_by": "llm",
+                "confidence": "high",
+                "reason": "AI 推定の完了",
+                "evidence": None,
+            }
+        }
+        self.assertEqual(apply_classification_cache([thread], cache, {}), ["t1"])
+        self.assertEqual(thread.category, "act")
+        self.assertFalse(thread.closed_by_reply)
+        self.assertIsNone(thread.completion_source)
+        self.assertIsNone(thread.completion_basis)
+        self.assertNotIn("完了", thread.tags)
+        self.assertIn("要返信", thread.tags)
+        self.assertTrue(thread.direction_guard_applied)
+
+    def test_ai_wait_with_wrong_tag_is_retagged(self):
+        thread = self._outbound_thread("wait", body="いかがでしょうか。")
+        item = {"id": "t1", "category": "wait", "tags": ["要返信"]}
+        _apply_classification(LLMClient({}), [item], [thread], {})
+        self.assertEqual(thread.category, "wait")
+        self.assertIn("返信待ち", thread.tags)
+        self.assertNotIn("要返信", thread.tags)
+
+    def test_ai_does_not_change_a_read_thread_to_wait(self):
+        thread = self._outbound_thread("read")
+        item = {"id": "t1", "category": "read"}
+        _apply_classification(LLMClient({}), [item], [thread], {})
+        self.assertEqual(thread.category, "read")
+
+    def test_cached_act_on_my_informational_message_is_forced_to_read(self):
+        thread = self._outbound_thread("act")
+        cache = {
+            "t1": {
+                "signature": thread_signature(thread),
+                "context_fingerprint": classification_context_fingerprint({}),
+                "prompt_version": LLMClient({}).prompt_version("classify"),
+                "category": "act",
+                "counterpart": "customer",
+                "importance": "normal",
+                "tags": ["要返信"],
+                "decided_by": "llm",
+                "confidence": "high",
+                "reason": "AI の判断",
+                "evidence": None,
+            }
+        }
+        self.assertEqual(apply_classification_cache([thread], cache, {}), ["t1"])
+        self.assertEqual(thread.category, "read")
+        self.assertEqual(thread.reason_code, "ai_direction_informational")
+        self.assertTrue(thread.direction_guard_applied)
+        self.assertIn("共有", thread.tags)
+        self.assertNotIn("要返信", thread.tags)
+
+    def test_rule_reason_code_survives_ai_direction_guard(self):
+        thread = self._outbound_thread("act")
+        thread.rule_category = "act"
+        thread.rule_reason_code = "to_unanswered"
+        thread.reason_code = "to_unanswered"
+        _apply_classification(
+            LLMClient({}), [{"id": "t1", "category": "act"}], [thread], {}
+        )
+        self.assertEqual(thread.category, "read")
+        self.assertEqual(thread.reason_code, "ai_direction_informational")
+        self.assertTrue(thread.direction_guard_applied)
+        self.assertEqual(thread.rule_reason_code, "to_unanswered")
+        with tempfile.TemporaryDirectory() as tmp:
+            config = {
+                "app": {"data_dir": tmp},
+                "logging": {"dir": str(Path(tmp) / "logs")},
+            }
+            diag = outlook_diag.thread_decision_diag(
+                thread,
+                config,
+                outlook_diag.get_salt(config),
+                as_of="2026-11-11T09:00:00+09:00",
+                ai_enabled=True,
+                ai_applied=True,
+            )
+        self.assertEqual(diag["rule_reason_code"], "to_unanswered")
+        self.assertEqual(diag["final_category"], "read")
+        self.assertEqual(diag["sent_last_intent"], "informational")
+        self.assertEqual(diag["unresolved_owner"], "none")
+        self.assertTrue(diag["direction_guard_applied"])
+
+    def test_ui_completion_candidate_is_false_when_last_message_is_mine(self):
+        thread = self._outbound_thread("read")
+        thread.closed_by_reply = True
+        thread.rule_closed = True
+        thread.rule_reason_code = "closing_outbound"
+        thread.reason_code = "closing_outbound"
+        thread.completion_direction = "outbound"
+        thread.last_from = "自分"
+        with tempfile.TemporaryDirectory() as tmp:
+            config = {
+                "app": {"data_dir": tmp},
+                "logging": {"dir": str(Path(tmp) / "logs")},
+            }
+            diag = outlook_diag.thread_decision_diag(
+                thread,
+                config,
+                outlook_diag.get_salt(config),
+                as_of="2026-11-11T09:00:00+09:00",
+            )
+        self.assertTrue(diag["rule_closed"])
+        self.assertFalse(diag["ui_completion_candidate"])
+
+    def test_identity_change_invalidates_classification_cache(self):
+        thread = self._outbound_thread("act")
+        version = LLMClient({}).prompt_version("classify")
+        config_a = {"identity": {"me_emails": ["me@example.invalid"], "me_names": ["自分"]}}
+        config_b = {"identity": {"me_emails": ["me@example.invalid"], "me_names": ["別の名前"]}}
+        entry = classification_entry(thread, version, config_a)
+        self.assertNotEqual(
+            classification_context_fingerprint(config_a),
+            classification_context_fingerprint(config_b),
+        )
+        cache = {"t1": entry}
+        self.assertEqual(apply_classification_cache([thread], cache, config_b), [])
+        self.assertEqual(apply_classification_cache([thread], cache, config_a), ["t1"])
+
+    def test_match_mode_change_invalidates_classification_cache(self):
+        thread = self._outbound_thread("act")
+        version = LLMClient({}).prompt_version("classify")
+        config_domain = {
+            "identity": {
+                "me_emails": ["me@example.invalid"],
+                "customer_match_mode": "domain",
+                "customer_values": ["customer.example.invalid"],
+            }
+        }
+        config_email = {
+            "identity": {
+                "me_emails": ["me@example.invalid"],
+                "customer_match_mode": "email",
+                "customer_values": ["person@customer.example.invalid"],
+            }
+        }
+        self.assertNotEqual(
+            classification_context_fingerprint(config_domain),
+            classification_context_fingerprint(config_email),
+        )
+        entry = classification_entry(thread, version, config_domain)
+        self.assertEqual(apply_classification_cache([thread], {"t1": entry}, config_email), [])
+        self.assertEqual(apply_classification_cache([thread], {"t1": entry}, config_domain), ["t1"])
+
+    def test_classify_rules_version_change_invalidates_classification_cache(self):
+        thread = self._outbound_thread()
+        config = {"identity": {"me_emails": ["me@example.invalid"]}}
+        version = LLMClient(config).prompt_version("classify")
+        entry = classification_entry(thread, version, config)
+        cache = {"t1": entry}
+        self.assertEqual(apply_classification_cache([thread], cache, config), ["t1"])
+        with mock.patch.object(llm_tasks, "CLASSIFY_RULES_VERSION", "test-next"):
+            self.assertEqual(apply_classification_cache([thread], cache, config), [])
+
+    def test_thread_grouping_version_change_invalidates_classification_cache(self):
+        thread = self._outbound_thread()
+        config = {"identity": {"me_emails": ["me@example.invalid"]}}
+        version = LLMClient(config).prompt_version("classify")
+        entry = classification_entry(thread, version, config)
+        cache = {"t1": entry}
+        self.assertEqual(apply_classification_cache([thread], cache, config), ["t1"])
+        with mock.patch.object(llm_tasks, "THREAD_GROUPING_VERSION", "test-next"):
+            self.assertEqual(apply_classification_cache([thread], cache, config), [])
+
+    def test_view_cache_from_old_identity_is_not_restored(self):
+        thread = self._outbound_thread("read")
+        thread.decided_by = "llm"
+        thread.counterpart = "customer"
+        config_a = {"identity": {"customer_values": ["old.example.invalid"]}}
+        config_b = {"identity": {"customer_values": ["new.example.invalid"]}}
+        view = {
+            "threads": [thread.to_view()],
+            "meta": {
+                "prompt_versions": {"classify": LLMClient({}).prompt_version("classify")},
+                "classification_context": classification_context_fingerprint(config_a),
+            },
+        }
+        cache = load_classification_cache(view, config_b)
+        self.assertEqual(apply_classification_cache([thread], cache, config_b), [])
+        self.assertEqual(apply_classification_cache([thread], cache, config_a), ["t1"])
+
+    def test_thread_decision_diag_has_no_content_and_marks_cache_and_ai(self):
+        msg = MailMessage(
+            id="ENTRY-SECRET",
+            subject="社外秘の件名",
+            sender_name="山田 太郎",
+            sender_email="taro@example.invalid",
+            to=["me@example.invalid"],
+            received_at="2026-11-10T09:00:00+09:00",
+            body="対応しました。社外秘の本文です。",
+            folder="inbox",
+            conversation_id="CONV-SECRET",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            config = {
+                "app": {"data_dir": tmp},
+                "logging": {"dir": str(Path(tmp) / "logs")},
+                "identity": {"me_emails": ["me@example.invalid"], "me_names": ["自分"]},
+            }
+            thread = build_threads([msg], config, "2026-11-11T09:00:00+09:00")[0]
+            salt = outlook_diag.get_salt(config)
+            cached = outlook_diag.thread_decision_diag(
+                thread,
+                config,
+                salt,
+                as_of="2026-11-11T09:00:00+09:00",
+                ai_enabled=True,
+                cache_hit=True,
+                ai_skip_reason=None,
+                window_days=7,
+            )
+            applied = outlook_diag.thread_decision_diag(
+                thread,
+                config,
+                salt,
+                as_of="2026-11-11T09:00:00+09:00",
+                ai_enabled=True,
+                ai_applied=True,
+                window_days=7,
+            )
+        self.assertTrue(cached["cache_hit"])
+        self.assertFalse(cached["ai_applied"])
+        self.assertFalse(applied["cache_hit"])
+        self.assertTrue(applied["ai_applied"])
+        self.assertEqual(cached["last_direction"], "in")
+        self.assertEqual(cached["rule_reason_code"], "closing_inbound")
+        self.assertEqual(cached["completion_direction"], "inbound")
+        self.assertEqual(cached["conversation_id_presence"], "all")
+        self.assertEqual(cached["folders_present"], ["inbox"])
+        text = json.dumps(cached, ensure_ascii=False)
+        for secret in (
+            "社外秘",
+            "山田",
+            "taro@",
+            "ENTRY-SECRET",
+            "CONV-SECRET",
+            "対応しました",
+            "本文です",
+            thread.id,
+        ):
+            self.assertNotIn(secret, text)
 
 
 if __name__ == "__main__":

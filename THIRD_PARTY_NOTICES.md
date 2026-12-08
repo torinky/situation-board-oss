@@ -40,6 +40,13 @@ SituationBoard は、次の第三者成果物を含む、または実行時に�
 - ライセンス: 配布元のライセンスに従う。
 - 備考: Windows の Outlook 連携を使うときだけ導入する。リポジトリには同梱しない。
 
+## 開発にだけ使う任意の依存
+
+- 出所: https://github.com/microsoft/playwright-python
+- ライセンス: Apache License 2.0
+- 含む配布物: なし
+- 備考: `e2e` の extra でだけ導入する。ブラウザは `python -m playwright install chromium` で別に取得し、リポジトリと配布物には含めない。
+
 ## 文書
 
 ### Contributor Covenant 2.1

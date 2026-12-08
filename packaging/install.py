@@ -26,6 +26,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+import app_control  # noqa: E402
+
 APP_NAME = "SituationBoard"
 MANIFEST_NAME = "manifest.json"
 PROFILE_NAME = "profile.json"
@@ -416,24 +422,69 @@ def write_launcher(home: Path, runtime: dict[str, Any]) -> None:
     write_cmd(
         home / "launcher.cmd",
         [
-            "rem SituationBoard launcher. Python is pinned by setup.",
-            "rem Progress is shown in this console. Set SB_QUIET=1 to hide it.",
+            "rem SituationBoard diagnostic launcher. Python is pinned by setup.",
+            "rem Progress is shown in this console. Daily use starts SituationBoard.cmd.",
             "setlocal",
             'set "SB_HOME=%~dp0"',
+            'if "%SB_HOME:~-1%"=="\\" set "SB_HOME=%SB_HOME:~0,-1%"',
             *python_setup_lines(runtime),
             'set "SB_VERSION="',
-            'if exist "%SB_HOME%current.txt" set /p SB_VERSION=<"%SB_HOME%current.txt"',
+            'if exist "%SB_HOME%\\current.txt" set /p SB_VERSION=<"%SB_HOME%\\current.txt"',
             'if not defined SB_VERSION (echo current.txt is missing. Run setup.cmd. & pause & exit /b 1)',
-            'set "APP=%SB_HOME%releases\\%SB_VERSION%\\app"',
+            'set "APP=%SB_HOME%\\releases\\%SB_VERSION%\\app"',
             'if not exist "%APP%\\run.py" (echo release not found: %APP% & pause & exit /b 1)',
+            'if not exist "%SB_HOME%\\tools\\app_control.py" (echo app_control.py is missing. Run setup.cmd. & pause & exit /b 1)',
+            '"%PY%" "%SB_HOME%\\tools\\app_control.py" --home "%SB_HOME%" --prepare',
+            "if errorlevel 1 (echo Could not stop the running version. See logs. & pause & exit /b 1)",
             'set "PYTHONPATH=%APP%\\src"',
-            'set "LAUNCH=%PY%"',
-            'if defined SB_QUIET if exist "%PYW%" set "LAUNCH=%PYW%"',
             'pushd "%APP%"',
-            '"%LAUNCH%" -m situation_board serve --config "%SB_HOME%site\\config.json" %*',
+            '"%PY%" -m situation_board serve --config "%SB_HOME%\\site\\config.json" %*',
             'set "RC=%ERRORLEVEL%"',
             "popd",
+            "echo.",
+            "echo Server stopped. Press any key to close this window.",
+            "pause >nul",
             "exit /b %RC%",
+        ],
+    )
+
+
+def write_quiet_launcher(home: Path, runtime: dict[str, Any]) -> None:
+    """Write the daily entry point that owns the window and server lifetime."""
+    write_cmd(
+        home / "SituationBoard.cmd",
+        [
+            "rem SituationBoard launcher. Use launcher.cmd to see startup progress.",
+            "setlocal",
+            'set "SB_HOME=%~dp0"',
+            'if "%SB_HOME:~-1%"=="\\" set "SB_HOME=%SB_HOME:~0,-1%"',
+            *python_setup_lines(runtime),
+            'if not exist "%PYW%" (echo pythonw.exe is missing. Run launcher.cmd or setup.cmd. & pause & exit /b 1)',
+            'set "SB_VERSION="',
+            'if exist "%SB_HOME%\\current.txt" set /p SB_VERSION=<"%SB_HOME%\\current.txt"',
+            'if not defined SB_VERSION (echo current.txt is missing. Run setup.cmd. & pause & exit /b 1)',
+            'set "APP=%SB_HOME%\\releases\\%SB_VERSION%\\app"',
+            'if not exist "%APP%\\run.py" (echo release not found: %APP% & pause & exit /b 1)',
+            'if not exist "%SB_HOME%\\tools\\launcher.py" (echo launcher.py is missing. Run setup.cmd. & pause & exit /b 1)',
+            'set "PYTHONPATH=%APP%\\src"',
+            'start "" /D "%SB_HOME%" "%PYW%" "%SB_HOME%\\tools\\launcher.py" --home "%SB_HOME%" %*',
+            "exit /b 0",
+        ],
+    )
+
+
+def write_stop(home: Path, runtime: dict[str, Any]) -> None:
+    """Write the entry point that stops a running app without opening a window."""
+    write_cmd(
+        home / "stop.cmd",
+        [
+            "rem Stop the running SituationBoard. No URL or token is printed.",
+            "setlocal",
+            'set "SB_HOME=%~dp0"',
+            'if "%SB_HOME:~-1%"=="\\" set "SB_HOME=%SB_HOME:~0,-1%"',
+            *python_setup_lines(runtime),
+            '"%PY%" "%SB_HOME%\\tools\\app_control.py" --home "%SB_HOME%" --stop',
+            "pause",
         ],
     )
 
@@ -461,9 +512,10 @@ def write_verify(home: Path, runtime: dict[str, Any]) -> None:
             "setlocal",
             'set "SB_HOME=%~dp0"',
             *python_setup_lines(runtime),
+            'if not exist "%PYW%" (echo pythonw.exe is missing. Run launcher.cmd or setup.cmd. & pause & exit /b 1)',
             'set "SB_VERSION="',
-            'if exist "%SB_HOME%current.txt" set /p SB_VERSION=<"%SB_HOME%current.txt"',
-            'set "APP=%SB_HOME%releases\\%SB_VERSION%\\app"',
+            'if exist "%SB_HOME%\\current.txt" set /p SB_VERSION=<"%SB_HOME%\\current.txt"',
+            'set "APP=%SB_HOME%\\releases\\%SB_VERSION%\\app"',
             'set "PYTHONPATH=%APP%\\src"',
             'if not exist "%SB_HOME%logs" mkdir "%SB_HOME%logs"',
             '"%PY%" -m situation_board doctor --json --config "%SB_HOME%site\\config.json" > "%SB_HOME%logs\\doctor.json" 2>nul',
@@ -487,6 +539,252 @@ def write_configure(home: Path, runtime: dict[str, Any]) -> None:
             "pause",
         ],
     )
+
+
+def write_update(home: Path, runtime: dict[str, Any]) -> None:
+    write_cmd(
+        home / "update.cmd",
+        [
+            "rem Manual update. No signature and no automatic apply.",
+            "setlocal",
+            'set "SB_HOME=%~dp0"',
+            'if "%SB_HOME:~-1%"=="\\" set "SB_HOME=%SB_HOME:~0,-1%"',
+            *python_setup_lines(runtime),
+            '"%PY%" "%SB_HOME%\\tools\\update.py" --home "%SB_HOME%" %*',
+            "pause",
+        ],
+    )
+
+
+def pythonw_for(runtime: dict[str, Any]) -> Path:
+    """runtime の Python と同じ場所にある pythonw.exe を返す。"""
+    return Path(str(runtime.get("python_abs") or "python.exe")).with_name("pythonw.exe")
+
+
+def shortcut_icon(home: Path, pythonw: Path) -> Path:
+    """アプリのアイコンを使う。無ければ Edge、Chrome、pythonw の順にする。"""
+    app_icon = home / "icon.ico"
+    if app_icon.is_file():
+        return app_icon
+    for command in ("msedge", "chrome"):
+        found = shutil.which(command)
+        if found and Path(found).is_file():
+            return Path(found)
+    for name in ("ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"):
+        root = os.environ.get(name)
+        if not root:
+            continue
+        for relative in (
+            Path("Microsoft") / "Edge" / "Application" / "msedge.exe",
+            Path("Google") / "Chrome" / "Application" / "chrome.exe",
+        ):
+            candidate = Path(root) / relative
+            if candidate.is_file():
+                return candidate
+    return pythonw
+
+
+def create_shortcuts(
+    home: Path,
+    pythonw: Path,
+    *,
+    target_dirs: list[Path] | None = None,
+    timeout: float = 30.0,
+) -> dict[str, Any]:
+    """スタートメニューとデスクトップに、管理者権限なしのショートカットを作る。"""
+    if os.name != "nt":
+        return {"ok": False, "reason": "unsupported_platform", "created": 0}
+    launcher = home / "tools" / "launcher.py"
+    if not launcher.is_file() or not pythonw.is_file():
+        return {"ok": False, "reason": "launcher_missing", "created": 0}
+    icon = shortcut_icon(home, pythonw)
+    if target_dirs is None:
+        script = (
+            "$ErrorActionPreference='Stop';"
+            "$dirs=@([Environment]::GetFolderPath('Desktop'),[Environment]::GetFolderPath('Programs'));"
+            "$ws=New-Object -ComObject WScript.Shell;"
+            "$n=0;"
+            "foreach($dir in $dirs){"
+            "if(-not $dir -or -not (Test-Path -LiteralPath $dir)){continue};"
+            "$path=Join-Path $dir 'SituationBoard.lnk';"
+            "$s=$ws.CreateShortcut($path);"
+            f"$s.TargetPath='{_ps_quote(str(pythonw))}';"
+            f"$s.Arguments='{_ps_quote(chr(34) + str(launcher) + chr(34) + ' --home ' + chr(34) + str(home) + chr(34))}';"
+            f"$s.WorkingDirectory='{_ps_quote(str(home))}';"
+            f"$s.IconLocation='{_ps_quote(str(icon))}';"
+            "$s.Description='SituationBoard を開く';"
+            "$s.Save();$n++"
+            "};"
+            "Write-Output $n"
+        )
+        try:
+            completed = subprocess.run(
+                [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                    script,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return {"ok": False, "reason": "shortcut_failed", "created": 0}
+        if completed.returncode != 0:
+            return {"ok": False, "reason": "shortcut_failed", "created": 0}
+        try:
+            created = int((completed.stdout or "0").strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            created = 0
+        return {"ok": created > 0, "reason": "" if created else "shortcut_failed", "created": created}
+    created = 0
+    for directory in target_dirs:
+        if not directory.is_dir():
+            continue
+        path = directory / "SituationBoard.lnk"
+        script = (
+            "$ErrorActionPreference='Stop';"
+            "$ws=New-Object -ComObject WScript.Shell;"
+            f"$s=$ws.CreateShortcut('{_ps_quote(str(path))}');"
+            f"$s.TargetPath='{_ps_quote(str(pythonw))}';"
+            f"$s.Arguments='{_ps_quote(chr(34) + str(launcher) + chr(34) + ' --home ' + chr(34) + str(home) + chr(34))}';"
+            f"$s.WorkingDirectory='{_ps_quote(str(home))}';"
+            f"$s.IconLocation='{_ps_quote(str(icon))}';"
+            "$s.Description='SituationBoard を開く';"
+            "$s.Save()"
+        )
+        try:
+            completed = subprocess.run(
+                [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                    script,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if completed.returncode == 0 and path.is_file():
+            created += 1
+    return {"ok": created > 0, "reason": "" if created else "shortcut_failed", "created": created}
+
+
+def _ps_quote(value: str) -> str:
+    return value.replace("'", "''")
+
+
+def installed_app(home: Path) -> Path | None:
+    """current.txt が指すアプリのディレクトリを返す。無ければ None。"""
+    current_path = home / "current.txt"
+    if not current_path.is_file():
+        return None
+    version = current_path.read_text(encoding="utf-8").strip()
+    if not version:
+        return None
+    app = home / "releases" / version / "app"
+    return app if app.is_dir() else None
+
+
+def _airgap_module(app: Path | None):
+    """アプリ同梱の airgap_log を読む。古い版で使えないときは None。"""
+    if app is None:
+        return None
+    source = app / "src"
+    if not source.is_dir():
+        return None
+    text = str(source)
+    if text not in sys.path:
+        sys.path.insert(0, text)
+    try:
+        from situation_board import airgap_log
+
+        return airgap_log
+    except Exception:  # noqa: BLE001 - 記録できないだけで導入は続ける
+        return None
+
+
+def write_airgap_setup(
+    home: Path,
+    app: Path | None,
+    *,
+    mode: str,
+    previous: str | None,
+    chosen: str,
+    configure_reason: str,
+    test_result: dict[str, Any] | None,
+) -> None:
+    """導入の結果を airgap-setup.json と latest に残す。失敗しても止めない。"""
+    module = _airgap_module(app)
+    if module is None:
+        return
+    details = {
+        "mode": mode,
+        "from_version": previous,
+        "to_version": chosen,
+        "configure_required": bool(configure_reason),
+        "configure_opened": None,
+        "selftest": None if test_result is None else bool(test_result.get("ok")),
+        "current_written": True,
+        "launcher_written": True,
+    }
+    try:
+        module.record_home(home, "airgap.setup", "ok", None, details)
+        module.write_setup(
+            home,
+            {"event": "airgap.setup", "result": "ok", "reason": None, "details": details},
+        )
+    except Exception:  # noqa: BLE001 - 記録の失敗で導入を止めない
+        return
+
+
+def write_airgap_update(
+    home: Path,
+    app: Path | None,
+    *,
+    from_version: str,
+    to_version: str,
+    result: str,
+    reason: str,
+    manifest_schema: Any = None,
+    manifest_sha256: str | None = None,
+    archive_sha256: str | None = None,
+    profile: str | None = None,
+    backup_created: bool = False,
+    rollback_available: bool = False,
+    current_before: str | None = None,
+    current_after: str | None = None,
+) -> None:
+    """手動更新の結果を airgap ログに残す。失敗しても更新を止めない。"""
+    module = _airgap_module(app)
+    if module is None:
+        return
+    details = {
+        "from_version": from_version,
+        "to_version": to_version,
+        "manifest_schema": manifest_schema,
+        "manifest_sha256": (manifest_sha256 or "")[:12] or None,
+        "archive_sha256": (archive_sha256 or "")[:12] or None,
+        "signature": None,
+        "profile_selected": profile,
+        "backup_created": backup_created,
+        "rollback_available": rollback_available,
+        "current_before": current_before,
+        "current_after": current_after,
+    }
+    try:
+        module.record_home(home, "airgap.update", result, reason, details)
+    except Exception:  # noqa: BLE001 - 記録の失敗で更新を止めない
+        return
 
 
 def _safe_text(value: Any) -> str:
@@ -765,6 +1063,33 @@ def ensure_runtime(home: Path, app: Path) -> bool:
     return created
 
 
+def write_config_defaults(home: Path, app: Path) -> bool:
+    """リリースの既定設定を、configure が読む場所へ置く。"""
+    source = app / "config" / "config.example.json"
+    if not source.is_file():
+        return False
+    shutil.copy2(source, home / "config-defaults.json")
+    return True
+
+
+def backup_site_config(home: Path) -> Path | None:
+    """版を切り替える前に、保存済み設定を退避する。失敗したら更新を止める。"""
+    site = home / "site" / "config.json"
+    if not site.is_file():
+        return None
+    base = home / "site" / f"config.json.bak-{stamp()}"
+    target = base
+    index = 1
+    while target.exists():
+        target = base.with_name(base.name + f"-{index}")
+        index += 1
+    try:
+        shutil.copy2(site, target)
+    except OSError as exc:
+        raise InstallError(f"設定の退避に失敗しました: {target.name} ({type(exc).__name__})") from exc
+    return target
+
+
 def probe_python(exe: Path) -> dict[str, str]:
     """Read the Python and pywin32 versions from the actual interpreter.
 
@@ -954,6 +1279,26 @@ def write_runtime_record(home: Path, runtime: dict[str, Any]) -> Path:
     return path
 
 
+def _stop_for_update(
+    home: Path,
+    lifecycle_before: dict[str, Any],
+    previous: str | None,
+    chosen: str,
+) -> dict[str, Any] | None:
+    """新しい版の検証後に古い版を止める。止められないときは導入を中止する。"""
+    if not lifecycle_before.get("running"):
+        return None
+    if lifecycle_before.get("version") == chosen:
+        return None
+    result = app_control.stop_instance(home, lifecycle_before, to_version=chosen)
+    if not result.get("ok"):
+        reason = result.get("reason") or "shutdown_failed"
+        raise InstallError(
+            f"起動中の版を停止できませんでした（{reason}）。現在の版は変えていません。"
+        )
+    return result
+
+
 def install(
     source: Path,
     home: Path,
@@ -963,6 +1308,9 @@ def install(
     do_selftest: bool = True,
     python_override: str | None = None,
     edgeai_home: Path | None = None,
+    configure: bool = False,
+    no_restart: bool = False,
+    shortcuts: bool = True,
 ) -> dict[str, Any]:
     source = source.resolve()
     home = home.resolve()
@@ -994,10 +1342,13 @@ def install(
     if runtime_files:
         print(f"       runtime {runtime_files} ファイルの SHA-256 を確認しました", flush=True)
     home.mkdir(parents=True, exist_ok=True)
+    needs_configure = home / ".needs-configure"
+    needs_configure.unlink(missing_ok=True)
     releases = home / "releases"
     releases.mkdir(parents=True, exist_ok=True)
     target = releases / chosen
     previous = (home / "current.txt").read_text(encoding="utf-8").strip() if (home / "current.txt").is_file() else None
+    lifecycle_before = app_control.inspect(home)
     print(f"[2/5] アプリとランタイムを複写しています: {target}", flush=True)
     copied = copy_app(
         source,
@@ -1031,11 +1382,27 @@ def install(
     else:
         print("[4/5] 自己点検を省略しました（導入済みの版を使います）", flush=True)
 
+    lifecycle_stop = _stop_for_update(home, lifecycle_before, previous, chosen)
+    should_restart = bool(lifecycle_before.get("running")) and lifecycle_before.get("version") != chosen
+    if lifecycle_stop is not None:
+        print(f"       起動中の版を停止しました: {lifecycle_before.get('version') or '版不明'}", flush=True)
+        if lifecycle_stop.get("method") == "pid":
+            print("       古い画面が残っている場合は stop.cmd を実行してください。", flush=True)
+
     print("[5/5] 起動用ファイルを書いています", flush=True)
+    write_config_defaults(home, app)
+    config_backup = None
+    if previous and previous != chosen:
+        config_backup = backup_site_config(home)
+        if config_backup is not None:
+            print(f"       前の設定を退避しました: {config_backup.name}", flush=True)
     write_current(home, chosen)
     write_launcher(home, runtime)
+    write_quiet_launcher(home, runtime)
+    write_stop(home, runtime)
     write_rollback(home, runtime)
     write_verify(home, runtime)
+    write_update(home, runtime)
     write_configure(home, runtime)
     tools = home / "tools"
     tools.mkdir(parents=True, exist_ok=True)
@@ -1045,6 +1412,67 @@ def install(
     configure_source = self_path.parent / "configure.py"
     if configure_source.is_file() and configure_source != (tools / "configure.py").resolve():
         shutil.copy2(configure_source, tools / "configure.py")
+    update_source = self_path.parent / "update.py"
+    if update_source.is_file() and update_source != (tools / "update.py").resolve():
+        shutil.copy2(update_source, tools / "update.py")
+    app_control_source = self_path.parent / "app_control.py"
+    if app_control_source.is_file() and app_control_source != (tools / "app_control.py").resolve():
+        shutil.copy2(app_control_source, tools / "app_control.py")
+    launcher_source = self_path.parent / "launcher.py"
+    if launcher_source.is_file() and launcher_source != (tools / "launcher.py").resolve():
+        shutil.copy2(launcher_source, tools / "launcher.py")
+    splash_source = self_path.parent / "splash.py"
+    if splash_source.is_file() and splash_source != (tools / "splash.py").resolve():
+        shutil.copy2(splash_source, tools / "splash.py")
+    icon_source = self_path.parent / "icon.ico"
+    if icon_source.is_file():
+        shutil.copy2(icon_source, home / "icon.ico")
+
+    shortcut_result: dict[str, Any] | None = None
+    if shortcuts and home == default_home().resolve():
+        shortcut_result = create_shortcuts(home, pythonw_for(runtime))
+        if not shortcut_result.get("ok"):
+            print("       ショートカットを作成できませんでした。SituationBoard.cmd から起動できます。", flush=True)
+    elif not shortcuts:
+        shortcut_result = {"ok": True, "reason": "no_shortcuts", "created": 0}
+
+    configure_reason = "first" if (previous is None or site_created) else "forced" if configure else ""
+    if configure_reason:
+        write_text(needs_configure, configure_reason + "\n")
+
+    mode = "first_install" if previous is None else "same_version" if previous == chosen else "update"
+    write_airgap_setup(
+        home,
+        app,
+        mode=mode,
+        previous=previous,
+        chosen=chosen,
+        configure_reason=configure_reason,
+        test_result=test_result,
+    )
+
+    lifecycle_restart: dict[str, Any] | None = None
+    if should_restart:
+        if no_restart:
+            lifecycle_restart = {
+                "ok": True,
+                "result": "skip",
+                "reason": "no_restart",
+            }
+        else:
+            lifecycle_restart = app_control.start(home)
+            if not lifecycle_restart.get("ok"):
+                print("       新しい版を起動できませんでした。SituationBoard.cmd から起動してください。", flush=True)
+
+    lifecycle = {
+        "before": {
+            "running": bool(lifecycle_before.get("running")),
+            "version": str(lifecycle_before.get("version") or ""),
+            "reason": str(lifecycle_before.get("reason") or ""),
+        },
+        "stop": lifecycle_stop,
+        "restart": lifecycle_restart,
+    }
 
     record = {
         "installed_at": now_iso(),
@@ -1064,7 +1492,12 @@ def install(
         "runtime_files": runtime_files,
         "reused": not copied,
         "site_config_created": site_created,
+        "configure_required": bool(configure_reason),
+        "configure_reason": configure_reason or None,
+        "config_backup": str(config_backup) if config_backup is not None else None,
         "selftest": test_result,
+        "app_lifecycle": lifecycle,
+        "shortcuts": shortcut_result,
         "source": str(source),
     }
     record = redact(record, (str(home), str(source), str(target)))
@@ -1140,7 +1573,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--python", help="client-setup 版で使う Python。通常は install.cmd が選ぶ")
     parser.add_argument("--edgeai-home", default="", help="client-setup と共有する Python のルート。既定は %%LOCALAPPDATA%%\\EdgeAI")
     parser.add_argument("--force", action="store_true", help="同じ版を置き換える")
+    parser.add_argument("--configure", action="store_true", help="導入後に設定案内を開く")
     parser.add_argument("--no-selftest", action="store_true", help="導入後の自己点検を省略する")
+    parser.add_argument("--no-restart", action="store_true", help="更新後にアプリを起動し直さない")
+    parser.add_argument("--no-shortcuts", action="store_true", help="スタートメニューとデスクトップにショートカットを作らない")
     parser.add_argument("--rollback", action="store_true", help="直前の release に戻す")
     parser.add_argument("--verify", action="store_true", help="現在の release を自己点検する")
     parser.add_argument("--list", action="store_true", help="release の一覧を出す")
@@ -1167,6 +1603,9 @@ def main(argv: list[str] | None = None) -> int:
             do_selftest=not args.no_selftest,
             python_override=args.python,
             edgeai_home=Path(normalize_path_arg(args.edgeai_home)) if args.edgeai_home else None,
+            configure=args.configure,
+            no_restart=args.no_restart,
+            shortcuts=not args.no_shortcuts,
         )
         print(json.dumps(record, ensure_ascii=False, indent=2))
         print()

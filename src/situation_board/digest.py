@@ -1,6 +1,6 @@
 """1日要約と1週間要約。
 
-v0.1 は決定的な要約だけ。AI の要約は、接続できたときに
+v0.1 は AI を使わずに作った要約だけ。AI の要約は、接続できたときに
 同じ形へ差し替える（docs/12 の契約）。
 """
 
@@ -16,6 +16,18 @@ from .models import Thread
 def _short(text: str, limit: int = 40) -> str:
     text = re.sub(r"\s+", " ", text or "").strip()
     return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+_FALLBACK_NOTICES = {
+    "startup": "起動時は AI を使いません。更新すると AI の要約に切り替わります。",
+    "disabled": "AI を使わない設定です。",
+    "unavailable": "AI: unavailable",
+}
+
+
+def _fallback_notice(cause: str | None) -> str:
+    """要約を作れなかった理由だけを返す。様式はヘッダに出す。"""
+    return _FALLBACK_NOTICES.get(str(cause or ""), _FALLBACK_NOTICES["unavailable"])
 
 
 def note_importance(thread: Thread | None, default: str = "mid") -> str:
@@ -159,7 +171,12 @@ def _insight_notes(threads: list[Thread], counts: dict[str, int], limit: int) ->
     return notes[:limit]
 
 
-def build_brief(threads: list[Thread], counts: dict[str, int], ai_available: bool = False) -> dict[str, Any]:
+def build_brief(
+    threads: list[Thread],
+    counts: dict[str, int],
+    ai_available: bool = False,
+    fallback_cause: str = "unavailable",
+) -> dict[str, Any]:
     act = [t for t in threads if t.category == "act"]
     wait = [t for t in threads if t.category == "wait"]
     due = [t for t in threads if t.due and t.category in {"act", "wait"}]
@@ -204,13 +221,14 @@ def build_brief(threads: list[Thread], counts: dict[str, int], ai_available: boo
         "insights": insights,
         "work": work,
         "bullets": bullets[:7],
-        "unknowns": [] if ai_available else ["AI は未接続のため、意味づけはルールで行っている。"],
-        "notice": None if ai_available else "AI: unavailable（ルール要約）",
+        "unknowns": [],
+        "notice": None if ai_available else _fallback_notice(fallback_cause),
+        "notice_cause": None if ai_available else str(fallback_cause or "unavailable"),
     }
 
 
 def _schedule_summary(schedule: dict[str, Any] | None) -> dict[str, Any] | None:
-    """WEEK に添える予定の決定的な要約。予定が取れないときは作らない。"""
+    """WEEK に添える予定の AI を使わずに作った要約。予定が取れないときは作らない。"""
     if not isinstance(schedule, dict) or schedule.get("status") not in {"ok", "empty"}:
         return None
     week = [day for day in schedule.get("week") or [] if isinstance(day, dict)]
@@ -243,6 +261,7 @@ def build_weekly(
     threads: list[Thread],
     counts: dict[str, int],
     ai_available: bool = False,
+    fallback_cause: str = "unavailable",
     schedule: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     act = [t for t in threads if t.category == "act"]
@@ -283,6 +302,7 @@ def build_weekly(
         "work": work,
         "bullets": bullets[:8],
         "schedule": _schedule_summary(schedule),
-        "unknowns": [] if ai_available else ["AI は未接続のため、傾向は件数と期限から出している。"],
-        "notice": None if ai_available else "AI: unavailable（ルール要約）",
+        "unknowns": [],
+        "notice": None if ai_available else _fallback_notice(fallback_cause),
+        "notice_cause": None if ai_available else str(fallback_cause or "unavailable"),
     }

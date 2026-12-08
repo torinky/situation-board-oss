@@ -145,7 +145,7 @@ class AITuneTest(unittest.TestCase):
     def test_learned_status_reports_measured_batch(self):
         ai_fit.record_classify(
             self.config,
-            "classify-v6",
+            "classify-v7",
             batch=6,
             applied=6,
             prompt_tokens=6000,

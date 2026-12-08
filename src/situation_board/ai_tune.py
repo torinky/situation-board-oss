@@ -663,7 +663,7 @@ def calibrate(
         think_extra = 0
     caps = {key: min(hard_output, value + think_extra) for key, value in base_caps.items()}
     classify_cap = caps["max_tokens_classify"]
-    hint = ai_fit.classify_hint(config, str(cfg.get("classify_prompt_version") or "classify-v6"))
+    hint = ai_fit.classify_hint(config, str(cfg.get("classify_prompt_version") or "classify-v7"))
     # 実測があればそれを使う。なければ日本語の本文と 14 項目の出力から見積る。
     per_thread_tokens = hint["in_per_item"] or 260
     per_item_output = hint["out_per_item"] or 110
@@ -851,7 +851,7 @@ def learned_status(config: dict[str, Any]) -> dict[str, Any]:
 
     保存するのは件数とトークン数だけ。件名、本文、プロンプトは返さない。
     """
-    version = str(_cfg(config).get("classify_prompt_version") or "classify-v6")
+    version = str(_cfg(config).get("classify_prompt_version") or "classify-v7")
     entry = ai_fit.load(config, "classify", version)
     hint = ai_fit.classify_hint(config, version)
     return {

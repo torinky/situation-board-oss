@@ -2,8 +2,8 @@
 status: active
 type: reference
 owner: torinky
-updated: 2026-11-26
-applies_to: v0.1.45
+updated: 2026-12-07
+applies_to: v0.1.52
 supersedes: []
 superseded_by: null
 ---
@@ -50,17 +50,25 @@ superseded_by: null
 | `events.jsonl` の `settings` | 設定画面の保存。分類の数、勤務時間の開始・終了、接続ポート、再起動が必要な変更か、工数モデルの数、自動整理の有効・間隔・件数・表示方法 | ○ | ○ |
 | `events.jsonl` の `refresh_start` | 更新ジョブの開始。ジョブ ID、理由、利用者の操作か | ○ | ○ |
 | `events.jsonl` の `refresh` | 更新ジョブの終了。ジョブ ID、理由、利用者の操作か、表示方法、所要時間、件数 | ○ | ○ |
+| `events.jsonl` の `open_mail` | メールを開く操作。成否、理由コード、試行回数、各試行の段階と所要時間、ID のハッシュ、種別 | ○ | ○ |
+| `events.jsonl` の `open_event` | 予定を開く操作。項目は `open_mail` と同じで、イベント名だけが違う | ○ | ○ |
+| `events.jsonl` の `settings_apply` | 設定保存の適用結果。適用したか、理由、分類が変わったか、要約の再作成（`started`、`unavailable`、`not_needed`）、一致方式の件数（`internal`、`customer`、`partner` の `domain` と `email` の数だけ） | ○ | ○ |
+| `events.jsonl` の `classify` | 分類の結果。チームのメール数・表示名数、チームに分類した件数、分類元（`rule`、`llm`）の件数、SMTP を解決できた送信者数。アドレス、表示名、件名は出さない | ○ | ○ |
+| `events.jsonl` の `summary` | 要約の様式と理由。`status`、`brief_status`、`weekly_status`、`notice_cause`、`ai_available`、`fallback_reasons`。本文、件名、宛先は出さない | ○ | ○ |
+| `events.jsonl` の `search` / `search_filter` / `search_ime` | 検索の件数、索引の状態、並び順、所要時間、パネルごとの表示件数と0件のパネル数、変換中に検索を止めたかと回数。検索語、件名、本文、宛先は出さない | ○ | ○ |
 | `doctor-latest.json` | COM、MCP、AI、共有フォルダ、権限の可否 | ○ | ○ |
 | `usage.json` | 操作回数。試用の継続判断 |  | ○ |
 | `app.log` | 警告とエラー。件名や本文は出ない | ○ | ○ |
-| `outlook-diagnostics.jsonl` | Outlook の取得形式。ハッシュ、長さ、引用フラグ、件数だけ | ○ | ○ |
-| `view-summary.json` | 表示データの件数とメタ情報だけ | ○ | ○ |
+| `outlook-diagnostics.jsonl` | Outlook の取得形式と分類の判断材料。ハッシュ、長さ、件数、理由コードだけ | ○ | ○ |
+| `airgap-setup.json` | 直近のセットアップまたは更新の結果。版、profile、自己テスト、切り替えの有無 | ○ | ○ |
+| `airgap-latest.json` | 直近の起動環境と、画面、メール、AI、設定、更新の最後の結果 | ○ | ○ |
+| `airgap-history.jsonl` | セットアップ、更新、起動、画面、メール、AI、設定、環境確認、終了の時系列 | ○ | ○ |
+| `lifecycle-history.jsonl` | 起動中の版の判定、停止、再起動、画面の開閉。版、理由、方法、待ち時間だけ | ○ | ○ |
+| `view-summary.json` | 表示データの件数、メタ情報、取得監査の要約。フォルダ監査は件数と `path_hash` に減らし、実パスと表示名は入れない | ○ | ○ |
 | `manifest.json` | 各ファイルの SHA-256 とサイズ | ○ |  |
 | `README.txt` | このバンドルの説明と注意 |  |  |
-
 `view.json`、`digests.json`、`mail-cache.json`、`site/config.json`、`ai-cache.json`、メールの実データは入れない。
 `error.txt` は利用者が確認用に置くもので、アプリのバンドル対象にしない。
-`install-history.jsonl` は入れない。実パスとユーザー名を含みやすいためである。
 インストール記録の `selftest` には、`warnings`、`doctor_ok`、`build_ok`、`doctor_error_detail` を残す。
 `doctor_error_detail` は例外の種類、メッセージ、ファイル名、行、関数だけを持ち、標準出力・標準エラーの中身は持たない。
 `logs/` を丸ごと共有せず、`logs/bundles/*.zip` だけを渡す。
@@ -80,7 +88,7 @@ superseded_by: null
 
 ### 4.2 今後の計画
 
-- `usage.json` の `startup`、`refresh`、`doctor`、`open_mail`、`logs_bundle`、`effort`、`settings`。使われている機能。
+- `usage.json` の `startup`、`refresh`、`doctor`、`open_mail`、`open_event`、`logs_bundle`、`effort`、`settings`。使われている機能。
 - `run-history.jsonl` の `counts` と `quality` の推移。対象が増えているか、偏っているか。
 - `ai.calls` と `ai.cache_hits`。AI を毎回呼ぶ必要があるか。
 - `features`。チケット、予定、下書き、埋め込みのどれが有効か。
@@ -98,7 +106,6 @@ PYTHONPATH=src python3 -m situation_board logs --bundle
 # 環境確認（同時に doctor-latest.json を更新）
 PYTHONPATH=src python3 -m situation_board doctor
 ```
-
 画面右上の `ログ` は、バンドルを作ってパスを表示する。
 `環境` は環境確認を実行し、`doctor-latest.json` を更新する。
 初回バナーは、同じバンドルを閉じた後は `localStorage` で再表示しない。
@@ -121,9 +128,11 @@ PYTHONPATH=src python3 -m situation_board doctor
 - `logging_util._redact` は `%USERPROFILE%`、`%LOCALAPPDATA%`、`%APPDATA%`、`C:\Users\<name>` を置換する。
 - `install-history.jsonl` はバンドルに入れない。共有するなら `_redact` を通す。
 - エラーは例外クラス名や短いコードだけにし、メール内容を入れない。
+- `open_mail` の EntryID と StoreID は生で書かず、インストールごとの salt を使ったハッシュだけを書く。
+- `open_event` も同じく、EntryID と StoreID のハッシュだけを書く。件名、場所、本文、参加者、主催者は書かない。
+  例外の文面（`detail`）も書かず、例外クラス名と HRESULT だけにする。
 - サーバのアクセスログはメソッド、パス、ステータスだけ。クエリ文字列は残さない。
-- `ai-cache.json` は AI の応答を含むため、バンドルに入れない。
-- `mail-cache.json` はメールの抜粋を含むため、バンドルに入れない。
+- `ai-cache.json` は AI の応答を、`mail-cache.json` はメールの抜粋を含むため、どちらもバンドルに入れない。
 - `split_chain` の入力と出力はログに残さない。残すのはタスク別の回数、成功、失敗理由だけである。
   入力には件名、宛先、添付、メールアドレスを含めない。
 - `install-history.jsonl` に Windows のユーザー名を含む実パスを残さない。書く時点で伏せる。
@@ -140,6 +149,14 @@ PYTHONPATH=src python3 -m situation_board doctor
 
 - ハッシュはインストールごとの salt（`data/outlook-diagnostics.salt`）を使う。
 - 件名、送信者、宛先、本文、添付名の生値は入れない。
+- `collect` の `audit` には、フォルダごとに `role`、`path_hash`、日数、上限、件数だけを書く。
+  `path`、`name`、件名、本文、宛先、生の ID は書かない。
+  `scope` は役割の一覧だけ、`window_days_by_role` は役割ごとの日数だけを書く。
+  `cap_reason` は `kept` / `scan` / `none` の列挙だけを書く。
+
+```json
+{"audit":{"window_days":7,"max_items_per_folder":500,"scope":{"declared":["inbox","sent","archive"],"read":["inbox","sent"],"unsupported":["archive"]},"window_days_by_role":{"inbox":7,"sent":21},"folders":[{"role":"inbox","path_hash":"<hash>","window_days":7,"max_items":500,"max_scanned":1000,"total":123,"restricted":80,"window_out":43,"scanned":80,"kept":75,"cap_hit":false,"cap_reason":"none","non_mail":2,"sensitivity":1,"item_error":0,"missing_entry_id":0,"missing_conversation_id":5,"missing_body":0,"duplicates":0,"sort_skipped":false}],"totals":{"total":123,"restricted":80,"window_out":43,"scanned":80,"kept":75,"cap_hit":false,"non_mail":2,"sensitivity":1,"item_error":0,"missing_entry_id":0,"missing_conversation_id":5,"missing_body":0,"duplicates":0}}}
+```
 - スレッド単位では、メッセージ数、話題数、`source_counts`、`has_quote`、`latest_unit`、`action_count` を書く。
 - 予定を読んだときは `calendar` イベントに、`as_of`、`event_count`、`private_count`、
   `all_day_count`、`tentative_count`、`with_location_count` を書く。
@@ -152,6 +169,116 @@ PYTHONPATH=src python3 -m situation_board doctor
   取得できた前回のキャッシュを出した場合は `as_of` をその保存時刻にする。
 - このファイルも持ち帰り zip に含める。salt と `site/config.json` は含めない。
 
+## 7.2 メールを開く操作のログ
+
+`events.jsonl` に `open_mail` を1操作1件だけ書く。
+成功しても失敗しても同じ形にし、失敗の段階を理由コードで分ける。
+
+```json
+{"ts":"...","session":"...","event":"open_mail","ok":false,"reason":"item_not_found","subreason":"deleted_or_moved","attempt_count":2,"attempts":[{"stage":"item_resolve","has_store_id":true,"ok":false,"error":"item_not_found","recovered":false,"elapsed_ms":12,"exception":"com_error","com_hresult":"0x8004010F"},{"stage":"item_resolve","has_store_id":false,"ok":false,"error":"item_not_found","recovered":false,"elapsed_ms":9,"com_hresult":"0x8004010F"}],"has_entry_id":true,"has_store_id":true,"entry_hash":"<hash>","store_hash":"<hash>","worker_elapsed_ms":145,"message_class":"note","folder":"inbox"}
+```
+
+理由コードは次のとおり。
+
+| コード | 意味 |
+|---|---|
+| `unsupported_platform` | Windows 以外で操作した |
+| `dummy_data` | デモデータを開こうとした |
+| `bad_request` | `entry_id` がない、または本文が JSON でない |
+| `worker_start` | ワーカープロセスを起動できなかった |
+| `worker_timeout` | ワーカーが 20 秒以内に返らなかった |
+| `worker_output` | ワーカーの標準出力を JSON として読めなかった |
+| `outlook_not_running` | Outlook の COM オブジェクトを取得できなかった |
+| `item_not_found` | アイテムを解決できなかった。`subreason` は `deleted_or_moved` |
+| `store_mismatch` | `store_id` 付きの解決に失敗し、`store_id` なしの再試行で成功した |
+| `display_denied` | `Display()` がアクセス拒否または操作キャンセルで失敗した |
+| `com_error` | 上記以外の COM 失敗 |
+| `unknown` | ワーカーが返した未知の理由 |
+
+- `item_not_found` は削除と移動を区別しない。COM から区別できないため、`deleted_or_moved` とだけ書く。
+- `attempts` は古い順。`stage` は `outlook`、`item_resolve`、`display` のいずれか。
+  `has_store_id` はその試行が `store_id` を渡したか、`recovered` はその試行の失敗が後続の再試行で回復したか。
+- `store_id` 付きの試行が失敗し、`store_id` なしの再試行で成功したときは、
+  最初の試行を `error=store_mismatch`、`recovered=true` として残す。画面にはエラーを出さない。
+- `entry_hash` と `store_hash` は `outlook_diag.diag_hash` と `data/outlook-diagnostics.salt` を使う。
+  生の EntryID、StoreID、件名、本文、宛先は書かない。
+- `message_class` は `IPM.Note` の2段目だけに丸める。独自フォーム名は `other` にする。
+- `folder` は既定フォルダとの EntryID 比較で `inbox`、`sent`、`drafts`、`outbox`、`deleted`、`other` のどれかにする。
+  フォルダ名は書かない。
+- `timeout_seconds` は `worker_timeout` のときだけ書く。
+
+## 7.3 予定を開く操作のログ
+`events.jsonl` に `open_event` を1操作1件だけ書く。項目は `open_mail` と同じで、`event` の値だけが `open_event` になる。
+```json
+{"ts":"...","session":"...","event":"open_event","ok":true,"attempt_count":2,"attempts":[{"stage":"item_resolve","has_store_id":true,"ok":true,"recovered":false,"elapsed_ms":5},{"stage":"display","has_store_id":true,"ok":true,"recovered":false,"elapsed_ms":6}],"has_entry_id":true,"has_store_id":true,"entry_hash":"<hash>","store_hash":"<hash>","worker_elapsed_ms":132,"message_class":"appointment","folder":"other"}
+```
+- 理由コードと `attempts` の形は `open_mail` と同じにする。
+- 予定の件名、場所、本文、参加者、主催者は書かず、予定表への書き込みもしない。解決した予定1件を表示するだけである。
+
+## 7.4 分類の判断ログ
+
+`outlook-diagnostics.jsonl` に、AI と分類キャッシュを適用した後の表示スレッドだけを
+`thread_decision` として最大50件書く。
+続けて `thread_decisions_summary` に件数だけを書く。
+
+```json
+{"ts":"...","event":"thread_decision","thread_id":"<hash>","first_at":"...","last_at":"...","first_age_days":3,"last_age_days":1,"message_count":3,"inbound_count":2,"outbound_count":1,"unread_count":0,"last_direction":"out","last_time_source":"sent_at","latest_inbound_age_days":1,"latest_inbound_present":true,"latest_inbound_index":1,"latest_outbound_age_days":1,"latest_outbound_present":true,"latest_outbound_index":2,"conversation_key_kind":"conversation_id","thread_signal":"conversation_id","reference_depth":0,"has_in_reply_to":false,"has_references":false,"has_conversation_index":false,"headers_used_count":0,"list_id_present":false,"auto_submitted":false,"ticket_conflict":false,"manual_override":false,"conversation_topic_present":true,"merged_by_topic":false,"merge_guard":null,"conversation_id_presence":"all","conversation_id_distinct_count":1,"folders_present":["inbox","sent"],"folder_message_counts":{"inbox":2,"sent":1},"window_days":7,"addressed":"to","me_email_count":1,"me_name_count":1,"reply_raw_len":120,"reply_stripped_len":20,"reply_empty":false,"rule_category":"read","rule_reason_code":"closing_inbound_ack_outbound","rule_closed":true,"rule_answered":false,"request_body":false,"request_subject":false,"sent_last_intent":"informational","open_inbound_requests":0,"open_outbound_promises":0,"open_outbound_requests":0,"unresolved_owner":"none","direction_guard_applied":false,"completion_direction":"inbound","latest_inbound_closed":true,"latest_outbound_closed":false,"excerpt_source":"last","excerpt_from_me":true,"excerpt_len":20,"ai_enabled":true,"ai_applied":false,"ai_skip_reason":null,"prompt_version":"classify-v7","cache_hit":true,"final_category":"read","final_source":"llm","ui_completion_candidate":false,"source_status":"go"}
+```
+
+- `ui_completion_candidate` は、UI の完了候補と同じ条件にする。
+  完了または回答の候補で、最後の送信者が自分でないときだけ `true` にする。
+  受信側の完了の後に自分の相づちだけが続くスレッドは、`rule_closed` が `true` でも
+  最後の送信者が自分なので `ui_completion_candidate` は `false` になる。
+
+- スレッド ID は `outlook_diag.diag_hash` と `data/outlook-diagnostics.salt` でハッシュする。
+  生の EntryID、ConversationID、件名、本文、宛先、表示名は書かない。
+- `rule_reason_code` は `noise`、`closing_outbound`、`closing_inbound`、
+  `closing_inbound_ack_outbound`、`sent_promise`、`sent_request`、
+  `sent_informational`、`sent_unknown`、`open_inbound_request`、
+  `open_outbound_promise`、`open_commitment`、`open_outbound_request`、
+  `to_unanswered`、`to_latest_reply`、`to_no_request`、`cc_action`、`cc_share`、
+  `not_to_me`、`unknown_addressed`、`no_messages` のどれか。
+  日本語の理由文は書かない。
+- `sent_last_intent` は `promise`、`request`、`informational`、`unknown`、
+  最後が自分でないときは `null` のどれか。
+- `open_inbound_requests`、`open_outbound_promises`、`open_outbound_requests` は
+  スレッド全体で開いた項目の数だけを書く。件名、本文、宛先は書かない。
+- `unresolved_owner` は `me`、`other`、`none` のどれか。
+- `direction_guard_applied` は、AI とキャッシュの後の向きの補正で分類が変わったときだけ `true`。
+  このとき `reason_code` は `ai_direction_promise`、`ai_direction_request`、
+  `ai_direction_informational`、`ai_direction_unknown`、`ai_direction_open_item` のどれか。
+  `rule_reason_code` はルールの値を残す。
+- `folder_message_counts` と `folders_present` は `inbox`、`sent`、`draft`、`outbox`、`deleted`、`other` の役割だけを使い、実際のフォルダ名を書かない。
+- `conversation_key_kind` は `conversation_id`、`conversation_topic`、`subject`、`message_id`、`merged_conversation_topic`、`reference`、`manual` のどれか。
+- `thread_signal` は `manual`、`reference`、`conversation_id`、`conversation_topic`、`subject_reply`、`message_id`、`merged_conversation_topic` のどれか。`reference_depth` は取得範囲内で返信ヘッダの親をたどった最大の深さ（0〜20）である。
+- `has_in_reply_to`、`has_references`、`has_conversation_index`、`list_id_present`、`auto_submitted`、`ticket_conflict`、`manual_override` は真偽値だけを持つ。`headers_used_count` は使われたヘッダ種別の数（0〜7）で、ヘッダの値、件名、本文、アドレスは書かない。
+- `conversation_topic_present`、`merged_by_topic`、`merge_guard` は、話題の有無、異なる ID を話題でまとめたか、まとめたときの検査名だけを持つ。話題、件名、本文、宛先は書かない。
+- `conversation_id_presence` は `all`、`some`、`none` のどれか。モデルの `has_conversation_id` は真偽値のままにする。
+- `reply_raw_len` と `reply_stripped_len` は本文の長さだけで、内容は書かない。
+- `ai_skip_reason` は `disabled`、`skip_ai`、`error`、`not_selected` のどれか。
+- `prompt_version` は実効プロンプトの版。`latest_inbound_present` と `latest_outbound_present` は方向別の最新メールの有無だけを持ち、内容は持たない。
+- `thread_decisions_summary` は `visible`、`emitted`、`categories`、`reason_codes`、
+  `cache_hits`、`ai_applied`、`ai_enabled`、`window_days` と、取得できたときの
+  `source_status`、`source_error_code` を持つ。
+- #63 の取得件数（走査数、上限切れ、フォルダ総数）は、このイベントに含めない。
+  まだ数えていない値を 0 として偽らない。
+
+## 7.5 起動と更新のログ
+
+`logs/lifecycle-history.jsonl` は、起動中の版の判定、停止、再起動、画面の開閉だけを1行1件で残す。
+
+```json
+{"ts":"2026-12-07T09:00:00+09:00","event":"startup_prepare","result":"stopped","reason":"version_mismatch","method":"api","from_version":"0.1.51","to_version":"0.1.52","waited_ms":120}
+```
+
+- `event` は `startup_prepare`、`stop`、`start`、`window` のどれか。
+- `result` は `stopped`、`started`、`opened`、`closed`、`skip`、`fail` のどれか。
+- `method` は `api`、`pid`、`app`、`browser`、空のどれか。`app` と `browser` は画面を開いた方法を表す。
+- `reason` は `same_version`、`version_mismatch`、`version_unknown`、`not_running`、`stale_instance`、`shutdown_failed`、`restart_failed`、`window_opened`、`window_closed`、`heartbeat_timeout`、`shutdown_requested`、`server_stopped`、`window_failed`、`launcher_busy`、`storage_failed` のどれか。PID の確認に失敗したときは `pid_mismatch` か `pid_terminate_failed` を使う。
+- `from_version` と `to_version` は版だけを持つ。
+- URL、起動トークン、実パス、件名、本文、宛先は書かない。
+- 同じ内容を `airgap-history.jsonl` に重ねて書かない。
+
 ## 8. 実装
 
 - `src/situation_board/logging_util.py`
@@ -163,6 +290,15 @@ PYTHONPATH=src python3 -m situation_board doctor
 - `src/situation_board/server.py`
   - 起動時に環境確認、初回バンドル、`first-run.json` を作る。
   - `/api/logs/bundle`、`/api/logs`、`/api/first-run` を提供する。
+  - `/api/open-mail` は失敗段階を理由コードに分け、`message` とハッシュ付きの `open_mail` を返す。
+  - `/api/open-event` は同じ経路で予定を開き、`message` とハッシュ付きの `open_event` を返す。
+- `src/situation_board/outlook_worker.py`
+  - `open_mail` は `store_id` 付きで解決し、失敗したら `store_id` なしで1回だけ再試行する。
+  - 予定も `open_mail` モードで開く。`GetItemFromID` はメールと予定で共通である。
+- `packaging/app_control.py`
+  - 起動中の版の判定、停止、再起動を行い、`lifecycle-history.jsonl` に版と理由だけを書く。
+- `packaging/launcher.py`
+  - サーバとアプリウィンドウの寿命を持ち、画面を開いたときと閉じたときを `lifecycle-history.jsonl` に書く。
 - `src/situation_board/__main__.py`
   - `logs`、`logs --bundle`、`doctor`、`build` を提供する。
 - `src/situation_board/web/app.js`
@@ -178,6 +314,11 @@ PYTHONPATH=src python3 -m situation_board doctor
 - `view-summary.json` に件名と本文が入らない。
 - パスが `%USERPROFILE%` に置換される。
 - 初回情報と一覧が動く。
+- `tests/test_open_mail.py` で、ワーカーの起動、時間切れ、不正な出力、Outlook 未起動、
+  アイテム未解決、表示拒否、COM 失敗、store_id 再試行を偽の値で確かめる。
+  `open_mail` のログに生の EntryID/StoreID と例外の文面が入らないことも確かめる。
+  `open_event` は同じ理由コードと短文を持ち、ログのイベント名が `open_event` になること、
+  生の ID、件名、本文が入らないことも確かめる。
 
 ## 10. 限界と次の改善
 
@@ -199,16 +340,13 @@ PYTHONPATH=src python3 -m situation_board doctor
 - SPLITの各話題の `source`、`message_index`、`received_at`、送信者ハッシュ、
   抜粋長、引用フラグ、`kind`、`who_acts`、`is_latest` が診断にない。
 - split候補の全スレッド数、複数メッセージ数、候補数、表示件数、落ちた理由がない。
-- Outlook collect のフォルダ別件数、Class違いの除外数、要求件数、本文上限、
-  `overlap_days`、取得期間がない。
-
 次の追加候補:
 
 - `last-run.json` の `ai.tasks` に、タスク別の calls/success/failure/
   fallback/finish/truncated/reasoning_only を出す。
 - `last-run.json` の `ai.profile` に、AI調整で使った値の出所を出す。
-- `outlook-diagnostics.jsonl` の thread イベントに、単位ごとのハッシュとメタデータを出す。
-- collect イベントに、フォルダ別件数と除外数を出す。
+- `outlook-diagnostics.jsonl` の `thread_decision` は分類の判断材料までを出す。
+  SPLIT の単位ごとのハッシュとメタデータはまだ出さない。
 - split イベントに、候補数と表示件数を出す。
 
 これらは本文、件名、送受信者、EntryID/StoreID の生値を含めない。
@@ -224,7 +362,7 @@ PYTHONPATH=src python3 -m situation_board doctor
   "started_from": "launcher",
   "config_hash": "<hash>",
   "prompt_versions": {
-    "classify": "classify-v6",
+    "classify": "classify-v7",
     "daily": "daily-v7",
     "weekly": "weekly-v8",
     "split": "split-v1",
@@ -277,3 +415,7 @@ PYTHONPATH=src python3 -m situation_board doctor
 - `usage.json` の更新に失敗したら、`events.jsonl` に `usage_write_failed` を残す。
 - `outlook-diagnostics.jsonl` の thread に、単位ごとの `source`、`action_needed`、`is_latest` を足す。
 - `error.txt` はアプリのバンドル対象にしない。利用者が確認用に置く場合だけ、共有前に伏せる。
+
+## 13. エアギャップ検証ログ
+
+エアギャップ先の検証ログの設計は [airgap-log.md](airgap-log.md) に置く。決定は ADR-0116 に記録した。

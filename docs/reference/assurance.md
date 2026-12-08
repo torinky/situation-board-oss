@@ -61,11 +61,17 @@ Actions タブ:
 ```bash
 PYTHONPATH=src python3 -m unittest discover -s tests
 python3 scripts/check_mock.py
+python3 scripts/check_ui_text.py
+python3 scripts/check_ui_state.py
 python3 scripts/docs_check.py
+python3 scripts/check_harness.py
 python3 scripts/check_windows_constraints.py
 ```
 
-Windows では `scripts\check.cmd` が同じ4つを順に実行する。
+Windows では `scripts\check.cmd` が同じ7つを順に実行する。
+`check.cmd` は初回に Git hooks も設定する。Linux と macOS では
+`python3 scripts/install_git_hooks.py` を1回実行すると、UI ファイルをステージしたコミットの前に
+`check_ui_text.py` が動く。
 
 CI は `ruff check .` も回す。
 ruff は `.github/requirements-ci.txt` で版とハッシュを固定している。

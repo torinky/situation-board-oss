@@ -28,9 +28,59 @@ class BuildViewTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
+    def test_dummy_mail_source_audit_is_null(self):
+        view = build_view(self.config, force_dummy=True, skip_ai=True, summaries=False)
+        self.assertIsNone(view["sources"][0]["audit"])
+        for source in view["sources"][1:]:
+            self.assertNotIn("audit", source)
+
+    def test_startup_fallback_notice_is_cause_only(self):
+        view = build_view(self.config, force_dummy=True, skip_ai=True, summaries=False)
+        for key in ("brief", "weekly"):
+            panel = view[key]
+            self.assertEqual(panel["status"], "fallback")
+            self.assertEqual(
+                panel["notice"],
+                "起動時は AI を使いません。更新すると AI の要約に切り替わります。",
+            )
+            self.assertEqual(panel["unknowns"], [])
+
+    def test_previous_summary_is_marked_stale(self):
+        first = build_view(self.config, force_dummy=True, skip_ai=True, summaries=False)
+        previous = copy.deepcopy(first)
+        for key in ("brief", "weekly"):
+            previous[key]["status"] = "ok"
+            previous[key]["notice"] = None
+            previous[key]["headline"] = previous[key].get("headline") or "前回の要約"
+            previous[key]["unknowns"] = []
+        view = build_view(
+            self.config,
+            force_dummy=True,
+            skip_ai=True,
+            previous_view=previous,
+        )
+        for key in ("brief", "weekly"):
+            self.assertEqual(view[key]["status"], "stale")
+            self.assertIsNone(view[key]["notice"])
+
+    def test_mail_audit_reaches_sources(self):
+        audit = {"window_days": 7, "folders": [], "totals": {"kept": 0}}
+        result = MailLoadResult(
+            messages=[],
+            as_of="2026-11-20T12:00:00+09:00",
+            period_start=None,
+            period_end=None,
+            audit=audit,
+        )
+        with mock.patch("situation_board.build.load_mail", return_value=result):
+            view = build_view(self.config, skip_ai=True, summaries=False)
+        self.assertEqual(view["sources"][0]["audit"], audit)
+        for source in view["sources"][1:]:
+            self.assertNotIn("audit", source)
+
     def test_dummy_view_has_schema_and_panels(self):
         view = build_view(self.config, force_dummy=True)
-        self.assertEqual(view["schema_version"], 16)
+        self.assertEqual(view["schema_version"], 20)
         self.assertEqual(view["meta"]["source"], "dummy")
         self.assertEqual(view["counts"]["threads"], 30)
         self.assertTrue(view["threads"])
@@ -63,6 +113,14 @@ class BuildViewTest(unittest.TestCase):
             self.assertIsInstance(thread["answered_by_reply"], bool)
             self.assertIn(thread["answer_source"], {None, "rule", "rule+ai", "ai"})
             self.assertIn(thread["closed_by_reply"], {True, False})
+            self.assertIsInstance(thread["last_to"], list)
+            self.assertIsInstance(thread["last_cc"], list)
+            self.assertIsInstance(thread["last_to_emails"], list)
+            self.assertIsInstance(thread["last_cc_emails"], list)
+            self.assertEqual(len(thread["last_to"]), len(thread["last_to_emails"]))
+            self.assertIn("latest_received_at", thread)
+            self.assertIn("latest_received_from", thread)
+            self.assertIn("latest_received_excerpt", thread)
 
     def test_new_and_updated_are_compared_with_change_baseline(self):
         first = build_view(self.config, force_dummy=True, skip_ai=True)
@@ -195,9 +253,11 @@ class BuildViewTest(unittest.TestCase):
         self.assertGreaterEqual(view["hidden"]["count"], 1)
         for days in (1, 3, 7, 14, 30):
             out = filter_view(view, days)
-            self.assertEqual(out["brief"]["status"], "ok", days)
+            self.assertEqual(out["brief"]["status"], "stale", days)
+            self.assertIsNone(out["brief"]["notice"], days)
             self.assertEqual(out["brief"]["headline"], "AIの今日の要約", days)
-            self.assertEqual(out["weekly"]["status"], "ok", days)
+            self.assertEqual(out["weekly"]["status"], "stale", days)
+            self.assertIsNone(out["weekly"]["notice"], days)
             self.assertEqual(out["weekly"]["headline"], "AIの週次要約", days)
 
     def test_hidden_thread_is_removed_from_previous_splits(self):
@@ -224,7 +284,7 @@ class BuildViewTest(unittest.TestCase):
         loaded = load_view(self.config)
         self.assertIsNotNone(loaded)
         self.assertEqual(loaded["counts"]["threads"], 30)
-        self.assertEqual(loaded["schema_version"], 16)
+        self.assertEqual(loaded["schema_version"], 20)
 
     def test_missing_view_returns_none(self):
         empty = load_config()

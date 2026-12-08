@@ -60,6 +60,73 @@ class WorkerPayloadTest(unittest.TestCase):
         )
         self.assertEqual(payload["exclude_sensitivity"], [2, 3])
 
+    def test_sent_window_uses_cache_and_longest_period(self):
+        config = {
+            "app": {"display_days": 14},
+            "ai": {"organize_days": 7},
+            "sources": {
+                "outlook": {
+                    "overlap_days": 7,
+                    "sent_overlap_days": 0,
+                    "cache_days": 30,
+                }
+            },
+        }
+        payload = sources._worker_payload(config)
+        self.assertEqual(payload["overlap_days"], 7)
+        self.assertEqual(payload["inbox_overlap_days"], 7)
+        self.assertEqual(payload["sent_overlap_days"], 14)
+
+        explicit = {
+            "app": {"display_days": 7},
+            "ai": {"organize_days": 7},
+            "sources": {
+                "outlook": {
+                    "overlap_days": 7,
+                    "sent_overlap_days": 21,
+                    "cache_days": 30,
+                }
+            },
+        }
+        self.assertEqual(sources._worker_payload(explicit)["sent_overlap_days"], 21)
+
+        capped = {
+            "app": {"display_days": 30},
+            "ai": {"organize_days": 7},
+            "sources": {
+                "outlook": {
+                    "overlap_days": 7,
+                    "sent_overlap_days": 21,
+                    "cache_days": 10,
+                }
+            },
+        }
+        self.assertEqual(sources._worker_payload(capped)["sent_overlap_days"], 10)
+
+    def test_caps_and_folder_roles_are_passed(self):
+        payload = sources._worker_payload(
+            {
+                "sources": {
+                    "outlook": {
+                        "folders": ["inbox", "archive"],
+                        "max_items_per_folder": 300,
+                        "inbox_max_items": 20,
+                        "sent_max_items": 40,
+                        "max_scanned_per_folder": 100,
+                    }
+                }
+            }
+        )
+        self.assertEqual(payload["folders"], ["inbox", "archive"])
+        self.assertEqual(payload["max_items_per_folder"], 300)
+        self.assertEqual(payload["inbox_max_items"], 20)
+        self.assertEqual(payload["sent_max_items"], 40)
+        self.assertEqual(payload["max_scanned_per_folder"], 100)
+
+    def test_folder_roles_default_to_both(self):
+        payload = sources._worker_payload({"sources": {"outlook": {}}})
+        self.assertEqual(payload["folders"], ["inbox", "sent"])
+
 
 class WorkerTimeoutTest(unittest.TestCase):
     def test_timeout_keeps_last_progress(self):
@@ -163,6 +230,116 @@ class LiveParseTest(unittest.TestCase):
                 sources.load_live({})
         self.assertEqual(ctx.exception.code, "bad_response")
         self.assertIn("pipe empty", ctx.exception.detail or "")
+
+    def test_live_parses_folder_fields_and_audit(self):
+        audit = {
+            "window_days": 7,
+            "max_items_per_folder": 500,
+            "scope": {
+                "declared": ["inbox", "sent", "archive"],
+                "read": ["inbox", "sent"],
+                "unsupported": ["archive"],
+            },
+            "window_days_by_role": {"inbox": 7, "sent": 21},
+            "folders": [
+                {
+                    "role": "inbox",
+                    "name": "例の受信トレイ",
+                    "path": "\\例\\受信",
+                    "path_hash": "hash-inbox",
+                    "window_days": 7,
+                    "max_items": 500,
+                    "max_scanned": 1000,
+                    "total": 12,
+                    "restricted": 10,
+                    "window_out": 2,
+                    "scanned": 10,
+                    "kept": 6,
+                    "cap_hit": False,
+                    "cap_reason": "none",
+                    "non_mail": 1,
+                    "sensitivity": 1,
+                    "item_error": 0,
+                    "missing_entry_id": 1,
+                    "missing_conversation_id": 1,
+                    "missing_body": 1,
+                    "duplicates": 1,
+                    "sort_skipped": False,
+                }
+            ],
+            "totals": {
+                "total": 12,
+                "restricted": 10,
+                "window_out": 2,
+                "scanned": 10,
+                "kept": 6,
+                "cap_hit": False,
+                "non_mail": 1,
+                "sensitivity": 1,
+                "item_error": 0,
+                "missing_entry_id": 1,
+                "missing_conversation_id": 1,
+                "missing_body": 1,
+                "duplicates": 1,
+            },
+        }
+        payload = {
+            "ok": True,
+            "as_of": "2026-11-12T00:00:00+09:00",
+            "messages": [
+                {
+                    "id": "m1",
+                    "subject": "test",
+                    "sender_name": "sender",
+                    "sender_email": "sender@example.invalid",
+                    "to": ["me@example.invalid"],
+                    "body": "body",
+                    "folder": "inbox",
+                    "folder_name": "例の受信トレイ",
+                    "folder_path": "\\例\\受信",
+                }
+            ],
+            "audit": audit,
+        }
+        appended: dict[str, object] = {}
+
+        def fake_append(_config, event, value):
+            appended["event"] = event
+            appended["value"] = value
+            return None
+
+        with mock.patch.object(sources, "is_windows", return_value=True), mock.patch.object(
+            sources, "_run_worker", return_value=(0, json.dumps(payload), "")
+        ), mock.patch.object(sources.outlook_diag, "append", side_effect=fake_append):
+            result = sources.load_live({})
+        self.assertEqual(result.audit, audit)
+        message = result.messages[0]
+        self.assertEqual(message.folder_name, "例の受信トレイ")
+        self.assertEqual(message.folder_path, "\\例\\受信")
+        self.assertEqual(appended["event"], "collect")
+        logged = appended["value"]
+        self.assertIsInstance(logged, dict)
+        folder = logged["audit"]["folders"][0]
+        self.assertEqual(folder["role"], "inbox")
+        self.assertEqual(folder["path_hash"], "hash-inbox")
+        self.assertEqual(folder["kept"], 6)
+        self.assertEqual(folder["window_days"], 7)
+        self.assertEqual(folder["max_items"], 500)
+        self.assertEqual(folder["max_scanned"], 1000)
+        self.assertEqual(folder["cap_reason"], "none")
+        self.assertEqual(logged["audit"]["scope"]["unsupported"], ["archive"])
+        self.assertEqual(logged["audit"]["window_days_by_role"]["sent"], 21)
+        text = json.dumps(logged, ensure_ascii=False)
+        self.assertNotIn("\\例", text)
+        self.assertNotIn("例の受信トレイ", text)
+
+    def test_live_without_audit_keeps_audit_none(self):
+        payload = {"ok": True, "as_of": "2026-11-12T00:00:00+09:00", "messages": []}
+        with mock.patch.object(sources, "is_windows", return_value=True), mock.patch.object(
+            sources, "_run_worker", return_value=(0, json.dumps(payload), "")
+        ), mock.patch.object(sources.outlook_diag, "append"):
+            result = sources.load_live({})
+        self.assertIsNone(result.audit)
 
 
 if __name__ == "__main__":

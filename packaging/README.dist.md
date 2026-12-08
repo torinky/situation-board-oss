@@ -42,12 +42,13 @@
 3. 配布物の確認、複写、自己点検が順に進みます。
    standalone では runtime の確認と複写も行います。
    自己点検は実メールと AI を呼ばないため、ネットワーク待ちで止まりません。
-4. 続けて設定案内が始まります。Outlook と AI の使い方を質問されます。
+4. 初回だけ設定案内が始まります。Outlook と AI の使い方を質問されます。
    わからない項目は Enter で既定値を使えます。
 5. 画面に `起動しました` と URL が出たら完了です。
 
-同じ版の `setup.cmd` をもう一度実行したときは、アプリの複写を飛ばして
-設定案内だけを行います。設定とデータは変わりません。
+同じ版の `setup.cmd` をもう一度実行したときは、アプリの複写を飛ばし、
+設定案内を開きません。設定とデータは変わりません。
+設定案内を開きたいときは `setup.cmd --configure` を使います。
 アプリを複写し直すときは `setup.cmd --force` を使います。
 
 導入先は `%LOCALAPPDATA%\SituationBoard` です。
@@ -57,22 +58,30 @@
   current.txt
   runtime.json
   launcher.cmd
+  SituationBoard.cmd
+  stop.cmd
+  icon.ico
   rollback.cmd
   verify.cmd
   configure.cmd
+  browser-profile\
   releases\<版数>\app\
   site\config.json
   data\
   logs\
   tools\install.py
   tools\configure.py
+  tools\update.py
+  tools\app_control.py
+  tools\launcher.py
+  tools\splash.py
 ```
 
 `site` と `data` は新版を入れても残ります。
 Python は `%LOCALAPPDATA%\EdgeAI\bin\python` に1つだけ置きます。
 standalone を入れても、client-setup の Python があれば複写しません。
 
-環境変数は `launcher.cmd` と `verify.cmd` が `setlocal` の中で設定します。
+環境変数は `launcher.cmd`、`SituationBoard.cmd`、`verify.cmd` が `setlocal` の中で設定します。
 ユーザー環境変数とマシン環境変数は変更しません。
 `EDGEAI_HOME` は両方の版で使います。
 
@@ -80,9 +89,18 @@ standalone を入れても、client-setup の Python があれば複写しませ
 
 ## 起動
 
-`%LOCALAPPDATA%\SituationBoard\launcher.cmd` を実行します。
-起動準備の進み具合が CUI に表示されます。
-コンソールを出したくないときは、`set SB_QUIET=1` を設定してから実行します。
+日常使いは、スタートメニューかデスクトップの `SituationBoard` を開きます。
+ショートカットが無いときは `%LOCALAPPDATA%\SituationBoard\SituationBoard.cmd` を実行します。
+ショートカットとブラウザのタブには、同梱の `icon.ico` を使います。
+`pythonw.exe` でランチャーを起動するため、コンソールは開いたままになりません。
+起動中は小さなスプラッシュを出し、画面の準備ができると閉じます。
+画面を閉じると、ランチャーがサーバも止めます。
+サーバだけを止めたいときは `stop.cmd` を実行します。
+更新は起動したまま実行できます。`update.cmd` が古い版を止め、必要なら新しい版を起動します。
+
+起動準備の進み具合や失敗理由を見たいときは、`launcher.cmd` を実行します。
+`launcher.cmd` はコンソールに7段階の進捗を表示します。
+`SituationBoard.cmd` でも起動に失敗したときは、ダイアログの案内に従い、`logs\airgap-latest.json` と `logs\` の各ファイルを見ます。
 
 ```
 [1/7] メール取得
@@ -115,6 +133,10 @@ zip には次が入ります。
 - `last-run.json` — 直近の実行結果
 - `run-history.jsonl` — 実行履歴
 - `events.jsonl` — 起動、更新、環境確認、ログ作成
+- `airgap-setup.json` — 直近のセットアップまたは更新の結果
+- `airgap-latest.json` — 直近の起動環境と各段階の最後の結果
+- `airgap-history.jsonl` — セットアップ、更新、起動、画面、メール、AI、設定、環境確認、終了の履歴
+- `lifecycle-history.jsonl` — 起動中の版の判定、停止、再起動、画面の開閉の結果
 - `usage.json` — 利用回数
 - `app.log` — エラーとアクセス
 - `view-summary.json` — 件数とメタ情報だけ
@@ -122,11 +144,14 @@ zip には次が入ります。
 - `manifest.json` — ファイル一覧と SHA-256
 
 メールの件名、本文、宛先、下書き、`site\config.json`、`view.json` は入りません。
+`airgap-*.json` には実パス、UNC、ホスト名、ユーザー名、メールアドレス、API キーを入れません。
+`lifecycle-history.jsonl` には URL、起動トークン、実パスを入れません。
 
 ## 設定
 
 初回導入時に `site\config.json` が作られ、続けて設定案内が始まります。
-あとから変更するときは `%LOCALAPPDATA%\SituationBoard\configure.cmd` を実行します。
+あとから変更するときは、アプリの設定画面を開きます。
+コマンドでやり直すときは `%LOCALAPPDATA%\SituationBoard\configure.cmd` を実行します。
 
 設定案内で聞くこと:
 
@@ -171,14 +196,37 @@ client-setup の `REDMINE_URL`、`REDMINE_API_KEY`、`GITLAB_API_URL`、
 
 ## 更新
 
-1. アプリを閉じます。
-2. 新しい版の zip を展開します。
-3. `setup.cmd` を実行します。
-4. `current.txt` が新しい版に切り替わります。
-5. `launcher.cmd` で起動します。
+1. `update.cmd` を実行します。アプリは起動したままでかまいません。
+2. 現在の版、新しい版、profile、zip の SHA-256 の先頭を確認します。
+3. `y` で続けます。
+
+```bat
+%LOCALAPPDATA%\SituationBoard\update.cmd
+```
+
+`update.cmd` は `site\config.json` の `update.manifest` を読みます。
+署名はまだありません。配布元の共有フォルダが正しいことを確認してから実行してください。
+`update.enabled=false` でも、手動で実行したときは確認します。自動更新はしません。
+
+更新では、`latest.json` の schema、package、version、zip の SHA-256 と大きさ、
+内側の `manifest.json` を確認します。
+途中で共有フォルダの `latest.json` が変わったときは中止します。
+失敗したときは `current.txt` を変えません。
+成功したときだけ `current.txt` を切り替えます。
+起動中の版が新しい版と違うときは、切り替えの前に古い版を止めます。
+止められないときは更新を中止し、`current.txt` を変えません。
+更新の前に起動していたときは、更新の後に新しい版を起動します。
+起動し直さないときは `update.cmd --no-restart` を使います。
 
 `site` と `data` は残ります。
+更新前の設定は `site\config.json.bak-<timestamp>` に退避されます。
+更新中に古い画面が閉じ、新しい版の画面が開きます。
 古い release は `releases` に残るため、すぐ戻せます。
+バージョンアップでは設定案内を開きません。追加された設定は、起動後の設定画面に出ます。
+
+共有フォルダを使わず、新しい zip を手で展開するときは、これまでどおり `setup.cmd` を使えます。
+同じ版で `setup.cmd` を再実行したときも、設定案内は開きません。
+設定案内を開きたいときは `setup.cmd --configure` を使います。
 
 ## 戻す
 
@@ -201,6 +249,11 @@ client-setup の `REDMINE_URL`、`REDMINE_API_KEY`、`GITLAB_API_URL`、
 | 現象 | 見るところ | 対応 |
 |---|---|---|
 | `setup.cmd` がすぐ閉じる | 実行制限、または Python 不在 | 展開元の `README.md` と `logs` を確認する。場合は担当者へ渡す |
+| `update.cmd` がない | `tools\update.py` | 版を上げて `setup.cmd` を再実行する |
+| `update.manifest` が空 | `site\config.json` の `update` | 共有フォルダの `latest.json` を指すパスを設定する |
+| `latest.json がありません` | `update.manifest` のパス | 共有フォルダの場所とファイル名を確認する |
+| 署名がないと言われる | 更新の表示 | 今は署名なしの手動更新である。配布元の共有フォルダを確認する |
+| 更新したのに前の版の画面が出る | `logs\lifecycle-history.jsonl`、`data\instance.json` | 古いサーバが残っている。`stop.cmd` を実行してから `SituationBoard.cmd` で開き直す |
 | `configure.cmd` で `先に setup.cmd を実行してください` と出る | `site\config.json`、`configure.cmd` の版 | 版を上げて `setup.cmd` を再実行する |
 | `rollback.cmd` で `release がありません` と出る | `current.txt`、`releases`、`rollback.cmd` の版 | 版を上げて `setup.cmd` を再実行する |
 | セットアップが途中で止まる | 画面の最後の `[n/5]` | 自己点検は実メールと AI を呼ばない。止まる場合は `logs\install-*.json` を回収する |

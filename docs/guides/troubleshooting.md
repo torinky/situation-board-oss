@@ -2,8 +2,8 @@
 status: active
 type: guide
 owner: torinky
-updated: 2026-11-18
-applies_to: v0.1.30
+updated: 2026-12-08
+applies_to: v0.1.53
 supersedes: []
 superseded_by: null
 ---
@@ -47,6 +47,8 @@ superseded_by: null
 | セットアップが `[4/5]` で止まる | `logs\install-*.json` の `selftest` | 自己点検は実メールとAIを呼ばない。`warnings`、`doctor_error_detail`、`doctor_ok`、`build_ok` を見る。`doctor_error_detail` には例外の種類・行・関数だけを残し、本文とパスは残さない |
 | `[4/5]` で `UnicodeDecodeError: 'cp932' codec can't decode byte ...` が出る | 自己点検の子プロセスの出力 | 修正前の版の不具合。導入は続行し、`warnings` に `doctor_missing` が残る。同じ版の2回目は自己点検をしないため出ない。修正後は子プロセスの出力を UTF-8 で読む。急ぐときは `setup.cmd --no-selftest` で自己点検を省略する |
 | 初回起動で画面が開かない | CUI の `[n/7]` | 起動準備の途中。止まる場合は `logs\last-run.json` を見る |
+| 起動が「サーバの起動に失敗しました」で終わる（0.1.52 まで） | `logs\lifecycle-history.jsonl` の `waited_ms` | 起動時のビルドは 91〜308 秒かかる。0.1.52 までは 20 秒で打ち切っていた。0.1.53 へ更新する。急ぐときは `launcher.cmd` で起動する |
+| セットアップは成功したのに画面が出ない | `logs\airgap-setup.json` と `logs\lifecycle-history.jsonl` | 前者は導入、後者は起動の記録。導入が `ok` でも起動は別に失敗する。0.1.53 では `logs\startup.log` に起動時の出力が残る |
 | 設定をやり直したい | `%LOCALAPPDATA%\SituationBoard\configure.cmd` | 対話に答える。既存設定はバックアップされる |
 | 初回設定で保存した環境変数を消したい | `user-env-written.json` | `configure.cmd --clear-user-env` を実行する。値が変わっている項目は残る。削除後にサインインし直す |
 | 環境変数を保存したくない | 設定の最後の質問 | `N` を選ぶ。最初から保存しないなら `configure.cmd --no-write-user-env` |
@@ -66,6 +68,10 @@ superseded_by: null
 | 環境確認で `embed NG` が出る | `ai.embed_model`、`ai.embed_path` | チャットは動く。埋め込みだけ別のモデル名かパスにする。AI Toolkit と同じく、`embed_base_url` に `/v1` を入れず `embed_path` を `/v1/embeddings` にする |
 | SPLIT を作り直したい | SPLIT パネルの `再処理` | メール取得から全体を再計算する。進捗HUDが出る |
 | 更新後に起動しない | `current.txt`、`releases` | `rollback.cmd` で直前の版に戻す |
+| 更新したのに前の版の画面が出る | `logs\lifecycle-history.jsonl`、`data\instance.json` | `update.cmd` は切り替えの前に古い版を止める。古い画面が残ったときは `stop.cmd` を実行し、`SituationBoard.cmd` で開き直す |
+| 画面を閉じたのにプロセスが残る | `data\instance.json`、`logs\lifecycle-history.jsonl` | `stop.cmd` を実行する。残るときは `launcher.cmd` とログを確認する |
+| 起動時にダイアログが出る | ダイアログの理由、`logs\lifecycle-history.jsonl` | `setup.cmd` を実行する。直らないときは `launcher.cmd` で詳しい状況を見る |
+| 版数が分からない | 設定画面の「このアプリについて」 | 版数を確認する。表示が `不明` のときは画面を再読み込みする |
 
 `.cmd` の文字コードの理由は [release.md](release.md) の3.1を参照する。
 
@@ -111,15 +117,15 @@ MCP の探索順と確認範囲は [../reference/implementation.md](../reference
 | 現象 | 見るところ | 対応 |
 |---|---|---|
 | AI が NO-GO | `site\config.json` の `ai` | ルール要約で動く。接続先とモデル名を確認する |
-| `AI: unavailable` | `last-run.json` の `ai.fallback_reasons` | 接続、認証、タイムアウトを切り分ける |
+| `AI を使わない要約` の理由が `AI: unavailable` | `last-run.json` の `ai.fallback_reasons` | 接続、認証、タイムアウトを切り分ける |
 | JSON が不正 | `invalid_json` | `AI調整` を実行する。`json_mode` と出力上限を合わせる |
 | 出力が途中で切れる | `truncated`、`truncated_retries`、`finish_reasons` | `AI調整` で `max_tokens_*` と `timeout_seconds` を合わせる。`length` は再試行を含む |
 | `ai.calls` と `success + failure` が合わない | `logical_calls`、`attempts` | 0.1.11 以前は `calls` が試行回数である。`attempts` と `success + failure` を比べる。項目を分ける |
 | 同じデータで重要度が変わる | `high_importance`、`temperature`、`seed`、`prompt_versions` | 温度0と seed 固定を試す。重要度は決定的な規則を先に置く |
 | 入力が長すぎる | `prompt_too_long` | `classify_batch_size` と `max_excerpt_chars` を下げる。`AI調整` が計算する |
 | thinking だけで空になる | `reasoning_only` | `AI調整` で `no_think` と `chat_template_kwargs` を入れる。切れないモデルは出力上限を増やす |
-| 起動後に今日・週次のAI要約が消える | 保存済み `view.json` の `brief.status`、`last-run.json` の `ai.tasks` | 0.1.12 以前は起動時に前回要約を渡していなかった。0.1.13 は保持する。0.1.14 以前は非表示が1件でもあると `build_view` が AI 要約を決定的な要約へ戻していた。0.1.15 でやめた。消える場合は `view.json` の保存と `skip_ai` の引数を確認する |
-| 非表示にした直後に要約が決定的になる | `brief.notice`、`ai.tasks` | 仕様。操作直後は `triage.apply_state` が決定的要約を出し、`organize_wake` が次の整理で AI 要約を作り直す。数分待っても戻らないときは `last-run.json` の `ai.tasks.daily.success` を見る |
+| 起動後に今日・週次のAI要約が消える | 保存済み `view.json` の `brief.status`、`last-run.json` の `ai.tasks` | 0.1.12 以前は起動時に前回要約を渡していなかった。0.1.13 は保持する。0.1.14 以前は非表示が1件でもあると `build_view` が AI 要約をAI を使わない要約へ戻していた。0.1.15 でやめた。消える場合は `view.json` の保存と `skip_ai` の引数を確認する |
+| 非表示にした直後に要約が決定的になる | `brief.notice`、`ai.tasks` | 仕様。操作直後は `triage.apply_state` がAI を使わない要約を出し、`organize_wake` が次の整理で AI 要約を作り直す。数分待っても戻らないときは `last-run.json` の `ai.tasks.daily.success` を見る |
 | AI は成功しているのに要約が `fallback` のまま | `brief.status`、`hidden.count`、`apply_state` の `reset_summaries` | 0.1.19 以前はビルド後の `apply_state` が非表示ありで AI 要約を捨てていた。0.1.20 でビルド後は残す。操作直後だけ決定的になる |
 | 操作が無反応で、POST も無い | `events.jsonl` の `client_error`、`browser`、HAR | 0.1.20 で `window.onerror` と `unhandledrejection` を記録する。HAR を取るときは、操作した瞬間を含める |
 | ボタンで確認ダイアログが出ず、POST も無い | `events.jsonl` の `client_error` に `add is not defined` があるか | 0.1.21 以前は `SB_CONFIRM` が `sb.js` 内の `add()` を呼び、ReferenceError になっていた。0.1.22 で `appendChild` に直した |

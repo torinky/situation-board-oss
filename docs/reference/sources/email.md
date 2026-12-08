@@ -2,7 +2,7 @@
 status: active
 type: reference
 owner: torinky
-updated: 2026-11-12
+updated: 2026-12-07
 applies_to: v0.1.1
 supersedes: []
 superseded_by: null
@@ -12,51 +12,19 @@ superseded_by: null
 
 ## 1. なぜメールを最初にするか
 
-エアギャップ先の Office には Copilot がない。
-メールは、仕事の変化が最初に現れる場所である。
+エアギャップ先の Office には Copilot がない。メールは仕事の変化が最初に現れる場所である。
 受信、送信、返信待ち、期限、重要の変化をスレッド単位で整理できれば、
-Outlook を開く前に、その日の対応順を決められる。
-
-メールは、他の情報源よりも次の点で難しい。
-
-- 本文が機密である。
-- 安定した URL がない。
-- スレッドの切り方が難しい。
-- HTML と引用と署名のノイズが多い。
-- COM がハングすることがある。
-
-だからこそ、最初にここを解く。
+Outlook を開く前にその日の対応順を決められる。
+本文が機密であること、安定した URL がないこと、スレッドと引用の切り分けが難しいこと、
+COM がハングすることがあることを先に解く。
 ここが安定すれば、Redmine、GitLab、別の業務アプリは同じ枠組みに足すだけになる。
 
-## 2. 取得方式の決定
+## 2. 取得方式
 
-### 2.1 MCP 経由にしない
-
-MCP はエアギャップ先で動くことを確認済みである。
-ただし、デイリーダッシュボードの取得経路には使わない。
-
-理由は次の4つ。
-
-1. MCP は stdio のプロセスを常に起動しておく必要がある。画面を閉じても残る。
-2. ツール呼び出しのたびにハンドシェイクと JSON の往復が入る。デバッグが難しい。
-3. MCP サーバの都合で、取得のタイムアウトや中断を制御しにくい。
-4. ほしいのは「ツール」ではなく「データ」である。プロトコル層を挟む理由がない。
-
-MCP は、AI にその場でメールを調べさせるときの入口として残す。
-SituationBoard の取得は、MCP サーバが内部で使っているライブラリを直接使う。
-
-### 2.2 使うライブラリ
-
-- `outlook_mcp` 0.1.1（MIT）。MCP サーバの本体。
-- `pywin32`。Outlook の COM を扱う。
-- どちらもキットの site-packages に入っている。
-
-基本は `outlook_mcp` が公開している読み取り関数を再利用する。
-公開 API が不安定、または用途に合わない場合は、`connectors/outlook_com.py` に
-COM の呼び出しを切り出す。その場合も、`outlook_mcp` の実装を参考にし、出典とライセンスを明記する。
-
-**版を固定する。** `outlook_mcp` は 0.1.1 を前提にする。
-キットの更新で壊れたときに、原因を特定できるようにする。
+取得は `outlook_mcp` 0.1.1 と `pywin32` を直接使う。MCP は AI がその場で調べる入口に残し、
+取得経路には使わない。公開の読み取り関数を優先し、合わない場合だけ `connectors/outlook_com.py` に
+COM の呼び出しを切り出し、出典とライセンスを明記する。版は 0.1.1 に固定する。
+理由と見直し条件は ADR-0003 にある。
 
 ## 3. 前提
 
@@ -82,18 +50,63 @@ COM の呼び出しを切り出す。その場合も、`outlook_mcp` の実装�
 フォルダ名は日本語表示で変わる。
 `送信済みアイテム` のような名前を決め打ちせず、既定フォルダの定数を使う。
 
+読んだフォルダの実際の名前とパス（`Name`、`FolderPath`）は、メッセージごとに
+`folder_name`、`folder_path` として保持する。`folder` の役割（`inbox` / `sent`）は
+取得の互換のために残す。フォルダ名とパスは表示用のメタデータであり、ログには残さない。
+
+読むフォルダは `sources.outlook.folders` の役割で指定する。受け付けるのは `inbox` と `sent` だけである。
+未対応の役割は読まず、監査の `scope.unsupported` に数える。設定が無いときは両方を読む。
+サブフォルダは自動で広げない。共有メールボックスも自動で広げない。
+
+### 4.1 抽出の監査
+
+取得のたびに、フォルダごとの件数を監査として返す。省略を見えなくしない。
+
+| 項目 | 意味 |
+|---|---|
+| `window_days` | このフォルダを読んだ日数。受信と送信で別に決める |
+| `max_items` | このフォルダで採用する件数の上限。受信と送信で別に決める |
+| `max_scanned` | このフォルダで走査する件数の上限。メール以外と除外も数える |
+| `total` | `Restrict` の前の `folder.Items.Count`。取れなければ `null` |
+| `restricted` | `Restrict` の後の件数。取れなければ `null` |
+| `window_out` | `total - restricted`。両方が取れたときだけ数 |
+| `scanned` | 走査した件数。メール以外と除外を含む。`max_scanned` で止まる |
+| `kept` | このフォルダで採用した件数。メール以外と除外は数えない |
+| `cap_hit` | 上限で止まり、まだ次の項目が残っているか。ちょうど上限の件数で終わったときは `false` |
+| `cap_reason` | 止まった理由。`kept`、`scan`、`none` のどれか |
+| `non_mail` | `Class` が 43 以外だった件数 |
+| `sensitivity` | `exclude_sensitivity` で外した件数 |
+| `item_error` | 1件の読み取りで例外になった件数 |
+| `missing_entry_id` | 採用したが `EntryID` が空だった件数 |
+| `missing_conversation_id` | 採用したが `ConversationID` が空だった件数 |
+| `missing_body` | 採用したが本文の抜粋が空だった件数。本文の抽出が無効（`body_excerpt_chars` が 0）のときは `null` |
+| `duplicates` | 同じメッセージ ID をこのフォルダで二度見た件数。2件目は足さない |
+| `sort_skipped` | `Sort` に失敗したか |
+
+本文が空なのは、機密区分で本文を読まないときもある。
+その場合も `missing_body` に数え、0 と偽らない。
+本文の抽出が無効なときは、すべてのメールが空になるので `missing_body` を `null` にする。
+
+`totals` は、どれか1つのフォルダで取れなかった数があれば、その項目を `null` にする。
+知らない数を 0 で埋めない。`cap_hit` だけは、どれかのフォルダで `true` なら `true` にする。
+
+監査の `scope` は、宣言した役割 `declared`、実際に読んだ役割 `read`、読まなかった役割
+`unsupported` を持つ。`window_days_by_role` は、読んだ役割ごとの日数を持つ。
+監査は `view.json` の `sources` の `mail` に載せ、診断ログには `path_hash` と件数だけを残す。設計は ADR-0119 と ADR-0123 にある。
+
 ## 5. 取得の流れ
 
 1. `Outlook.Application` を Dispatch する。
 2. `GetNamespace("MAPI")` を取る。
-3. 既定の受信トレイと送信済みを取る。
-4. 前回の成功時刻から2日戻った時刻を cutoff にする。
+3. `sources.outlook.folders` の役割のうち、`inbox` と `sent` だけを取る。
+4. 受信と送信で別々の日数を使い、それぞれの cutoff を決める。
 5. `Items.Sort("[ReceivedTime]", True)` で新しい順に並べる。
 6. `GetFirst` / `GetNext` で cutoff まで読む。上限で止める。
 7. メール以外（会議招待、配信レポート）は `Class` で分ける。
 8. メタデータを読む。本文はまだ読まない。
 9. 変更があったスレッドだけ、後で本文の抜粋を読む。
-10. SQLite に upsert する。
+10. フォルダごとの監査（件数、除外、重複、取得できなかった項目）をまとめる。
+11. SQLite に upsert する。
 
 **日付フィルタの注意。**
 `Restrict` の日付書式はロケールに依存する。
@@ -101,14 +114,22 @@ COM の呼び出しを切り出す。その場合も、`outlook_mcp` の実装�
 件数が多い場合は、日付でページを切り、同じ方法で読む。
 
 **更新の取得。**
-受信時刻または送信時刻が cutoff 以降のものに加えて、
+受信は受信の cutoff、送信は送信の cutoff 以降のものに加えて、
 `LastModificationTime` が cutoff 以降のものも取得する。
 後から付けたフラグの期限を反映するためである。
 `LastModificationTime` の絞り込みが失敗したときは、従来どおり受信時刻と送信時刻だけで取得する。
 
+**取得の日数。**
+受信は `sources.outlook.overlap_days`（既定7日）を使う。
+送信は `sources.outlook.sent_overlap_days`（既定0は自動）を使う。
+自動のときは、受信の日数、`app.display_days`、`ai.organize_days` のうち最も長い日数にする。
+送信の日数は、`sources.outlook.cache_days` を30日で頭打ちにした日数を超えない。理由は ADR-0123 にある。
 **上限。**
-1フォルダあたり500件、1回の取得で最大1,000件を目安にする。
-超えたら、次回に持ち越す。取りこぼしを防ぐため、cutoff は前回の成功時刻から2日戻す。
+受信は `sources.outlook.inbox_max_items`、送信は `sources.outlook.sent_max_items` で決める。
+未設定なら `sources.outlook.max_items_per_folder`（既定500件）を使う。
+`kept` の上限は、メール以外と機密区分で外した項目を数えない。
+走査は `sources.outlook.max_scanned_per_folder` で止める。0は自動で、`kept` の上限の2倍にする。
+超えたら、次回に持ち越す。取りこぼしを防ぐため、cutoff は前回の成功時刻から設定日数だけ戻す。
 
 ## 6. 読む項目
 
@@ -136,19 +157,18 @@ COM の呼び出しを切り出す。その場合も、`outlook_mcp` の実装�
 | `Sensitivity` | `item.Sensitivity` | 機密区分 |
 | `Categories` | `item.Categories` | タグ |
 | `LastModificationTime` | `item.LastModificationTime` | 更新検知 |
+| `Name` | `folder.Name` | フォルダの表示名。`folder_name` に保持 |
+| `FolderPath` | `folder.FolderPath` | フォルダのパス。`folder_path` に保持。ログはハッシュだけ |
 | `Attachments.Count` | `item.Attachments.Count` | 添付の有無。名前は保存しない |
 | `Size` | `item.Size` | 目安 |
 
 `SenderEmailAddress` は Exchange の DN になることがある。
-`Sender.GetExchangeUser().PrimarySmtpAddress` が取れるならそれを使う。
-取れなければ、表示用の値として扱い、厳密な照合には使わない。
+送信者も `Sender` から SMTP を優先して取る。`Sender.GetExchangeUser().PrimarySmtpAddress` が取れなければ、
+`SenderEmailAddress` を表示用の値として扱い、厳密な照合には使わない。
 
-宛先は `item.To` / `item.CC` の文字列ではなく、`item.Recipients` を走査する。
-`Recipient.Type` が `1` なら To、`2` と `3` は CC にする。
-SMTP は `PropertyAccessor` の `0x39FE001F`、次に `AddressEntry.GetExchangeUser().PrimarySmtpAddress`、
-次に `Address`、最後に `Name` の順で取る。
-`Name <smtp>` の形で保持し、チーム判定では SMTP と表示名の両方を使う。
-`Recipients` が取れないときだけ、`item.To` / `item.CC` の文字列に戻す。
+宛先は `item.To` / `item.CC` ではなく `item.Recipients` を走査し、`Recipient.Type` が `1` なら To、`2` と `3` は CC にする。
+SMTP は `0x39FE001F`、`GetExchangeUser().PrimarySmtpAddress`、`Address`、`Name` の順で取る。
+`Name <smtp>` の形で保持し、チーム判定では SMTP と表示名の両方を使う。`Recipients` が取れないときだけ `item.To` / `item.CC` に戻す。
 
 ### 6.2 本文
 
@@ -189,12 +209,22 @@ SMTP は `PropertyAccessor` の `0x39FE001F`、次に `AddressEntry.GetExchangeU
 
 ### 7.2 スレッド
 
-- `ConversationID` があれば、それでまとめる。
-- なければ、正規化した件名と関係者でまとめる。
-  - `Re:`, `RE:`, `Fwd:`, `FW:`, `AW:`, `件名:` を除去する。
-  - 空白と全角半角を正規化する。
-  - 同じ件名でも、関係者が大きく違う場合は別スレッドにする。
-  - 30日以上離れたメッセージは別スレッドにする。
+まとめる順は、手動の指定、`In-Reply-To`、`References`、`ConversationID`、
+返信の印がある `ConversationTopic`、返信の印がある正規化件名、メッセージ ID である。
+`ConversationID` があれば同じ ID を1つにする。ない場合は、生の件名が返信の印（`Re:`、`Re[2]:`、`返信:` など）を持つときだけ、`ConversationTopic` か正規化件名で既存に付ける。
+付けるときは、自分以外の参加者の重なり、相手の一致、14日以内（設定可）の時間、向き、StoreID、チケット番号、`List-Id` の一致を検査する。片方にチケット番号がないときは、ほかの検査で決める。
+`ConversationTopic` がないときは、接頭辞とチケット表記を除いた正規化件名で同じ検査をする。件名も話題もないメールはメッセージ ID ごとに分ける。
+`ConversationID` が異なる場合は、同じ `ConversationTopic` と返信の印か2通以上があり、上の検査を通るときだけまとめる。返信の印がないメール、転送だけのメール、自動返信は、返信ヘッダがない限り件名でまとめない。日付がないメールは、返信ヘッダがあっても時間を確認できないため別スレッドにする。
+件名が同じでも、相手が違う場合、転送で宛先が変わった場合、14日を超えて離れた場合は別スレッドにする。
+スレッド ID は、`ConversationID` と正規化件名は従来と同じハッシュ、`ConversationTopic` は `topic:`、返信ヘッダでつないだスレッドは `reference:` を付けたハッシュにする。生の件名と話題は ID に入れない。
+`In-Reply-To`、`References`、`ConversationIndex`、`List-Id` の取得と統合への利用は 7.3 と上の順序に従う。取得はコード上で実装済みで、Windows 実機のタグ確認は未確認である。手動の分割・統合は #77 で扱う。
+
+### 7.3 返信ヘッダ
+
+`In-Reply-To`、`References`、`ConversationIndex` は `PropertyAccessor`、`List-Id`、`Auto-Submitted`、`Precedence` は転送ヘッダ `0x007D001F` から読む。取れない項目があっても取得は止めない。4つのタグの読み取りは Windows 実機で未確認である。
+`In-Reply-To` と `References` は山括弧を外し、`InternetMessageID` と同じ SHA-1 の先頭16文字にする。山括弧の有無はハッシュの前にならす。`References` は RFC の古い順を反転し、新しい順に最大20件を保存する。
+`ConversationIndex` と `List-Id` もハッシュだけを保存する。`Auto-Submitted` は `no` 以外を真、`Precedence` は `bulk`、`list`、`junk` を一括配信とする。転送ヘッダの名前とコロンは ASCII だけを区切りにする。
+`Fwd:`、`FW:`、`転送:` で始まる件名は転送として記録する。転送の判定は件名だけの推定である。生のヘッダは保存もログも画面も出さない。
 
 ## 8. 差分のルール
 
@@ -221,11 +251,8 @@ SMTP は `PropertyAccessor` の `0x39FE001F`、次に `AddressEntry.GetExchangeU
   そのメッセージの送信日または受信日を基準にする。古いメールの「明日」が、毎朝「明日」に変わらないようにする。
 - 年がない日付は、基準日にいちばん近い年で解釈する。
   基準日より180日を超えて古い日付と、400日を超えて先の日付は期限にしない。
-- フラグの期限は `FlagDueBy` ではなく `IsMarkedAsTask` と `TaskDueDate` を使う。
-  `IsMarkedAsTask` が偽なら期限なしとする。`TaskDueDate` が Null のときも期限なしとする。
-  `1/1/4501` は Outlook の空の日付であり、期限として表示しない。
-  `TaskCompletedDate` が入っているフラグは、完了済みとして期限にしない。
-  `FlagDueBy` は Outlook の資料で非推奨とされている。
+- フラグの期限は `IsMarkedAsTask` と `TaskDueDate` を使う。`IsMarkedAsTask` が偽か `TaskDueDate` が Null なら期限なしとする。
+  `1/1/4501` は Outlook の空の日付であり、`TaskCompletedDate` が入っているフラグは完了済みとして期限にしない。`FlagDueBy` は非推奨である。
   この読み取りは Windows 実機で未確認である。
 - AI が返した期限は、`due_basis` に引用した件名・本文の部分文字列を、
   メッセージの日付で再計算して一致するものだけを採用する。入力にない日付は捨てる。
@@ -285,11 +312,15 @@ Outlook Classic の `EntryID` はプロファイル依存で、Web の URL と�
 
 **方式。**
 
-1. 画面の「Outlook で開く」が `POST /api/open/mail` を呼ぶ。
+1. 画面の「Outlook で開く」が `POST /api/open-mail` を呼ぶ。
 2. サーバが `open_mail` プロセスを起動する。
-3. `open_mail` が `Namespace.GetItemFromID(entry_id, store_id)` を取る。
+3. `open_mail` が `Namespace.GetItemFromID(entry_id, store_id)` を取り、失敗したら
+   `GetItemFromID(entry_id)` で1回だけ再試行する。
 4. `item.Display()` を呼ぶ。
-5. 5秒で終わらなければタイムアウトし、画面にエラーを出す。
+5. 20 秒で終わらなければタイムアウトし、理由コード付きの短文を画面に出す。
+
+失敗の理由コードは `docs/reference/log-schema.md` の `open_mail` に従う。
+`item_not_found` のときは、削除と移動を区別せず「削除または移動された可能性」と書く。
 
 `EntryID` が古い場合は、`InternetMessageID` で再検索する。
 再検索も失敗したら、「Outlook で見つかりません。件名をコピーして検索してください」と出す。
@@ -299,35 +330,15 @@ Outlook Classic の `EntryID` はプロファイル依存で、Web の URL と�
 
 最初のデモでは下書きを作らない。ここはデモ後の設計である。
 
-返信の下書きは、アプリ内で表示するだけでは終わらない。
-Outlook に下書きを作り、ユーザーが送信できる状態にする。
-
-**方式。**
-
-1. 画面の「Outlook の下書きを作成」が `POST /api/draft/open` を呼ぶ。
-2. サーバが、外部チケット番号、元メール ID、件名、本文、宛先を検証する。番号がない下書きは作らない。
-3. `open_draft` プロセスが `Namespace.GetItemFromID(entry_id, store_id)` で元メールを取る。
-4. `item.Reply()` で返信の下書きを作る。`ReplyAll()` は使わない。既定は送信者だけ。
-5. `draft.Subject` の先頭に `[REDMINE-12345]` または `[GITLAB-45]` を付ける。既にあれば付けない。
-6. `draft.Body` の先頭に `チケット: REDMINE-12345` と次アクションを置く。
-7. `draft.Display()` を呼ぶ。`Send()` は呼ばない。
-8. 5秒で終わらなければタイムアウトし、本文をクリップボードに残す。
-
-**宛先の扱い。**
-`Reply()` は送信者だけを宛先にする。
-関係者全員に返す場合は、ユーザーが Outlook で追加する。
-アプリが `ReplyAll()` を勝手に選ばない。
-社外の相手を巻き込む事故を防ぐためである。
-
-**下書きの保存。**
-`Display()` は下書きを開くだけで、送信済みにしない。
-ユーザーが閉じた場合は、Outlook の下書きに残るか、破棄されるかを Outlook の設定に従う。
-アプリは `Save()` を呼ばない。二重の下書きを作らないためである。
-
-**失敗時。**
-COM が失敗したら、件名と本文をアプリ内に残し、コピーできるようにする。
-「Outlook で手動で返信を作成してください」と出す。
-下書きの本文をログに残さない。
+画面の「Outlook の下書きを作成」が `POST /api/draft/open` を呼び、サーバが外部チケット番号、
+元メール ID、件名、本文、宛先を検証する。番号がない下書きは作らない。
+`open_draft` が元メールを `GetItemFromID` で取り、`Reply()` で下書きを作る。
+`ReplyAll()` は使わず、既定は送信者だけにする。件名の先頭に `[REDMINE-12345]` などを付け、
+本文の先頭に `チケット: ...` と次アクションを置き、`Display()` を呼ぶ。`Send()` は呼ばない。
+5秒で終わらなければタイムアウトし、本文をクリップボードに残す。
+`Display()` は下書きを開くだけで送信済みにせず、アプリは `Save()` も呼ばない。
+COM が失敗したら、件名と本文をアプリ内に残してコピーできるようにし、
+「Outlook で手動で返信を作成してください」と出す。下書きの本文をログに残さない。
 
 ## 11. データとプライバシー
 
@@ -364,69 +375,17 @@ Outlook のコレクションは、全件を `Sort` してから `Restrict` し�
 
 ## 13. テスト
 
-### 13.1 自動テスト（実データなし）
+自動テストは、件名の正規化、外部チケット番号の解析、スレッドのまとめ方、差分のルール、
+優先度、AI 出力の検証とフォールバック、下書きの件名の番号、`data.json` のスキーマ、
+描画のエスケープを確認する。実データは使わない。
 
-- 件名の正規化。外部チケット番号が残ること。
-- 外部チケット番号の解析。`REDMINE-12345`、`GITLAB-45`、`#12345`、全角括弧、複数番号、本文だけの番号。
-- スレッドのまとめ方。
-- 差分のルール（要返信、返信待ち、期限、重要、新着、更新）。
-- 優先度の計算。
-- AI 出力のバリデーションとフォールバック。
-- 下書きの件名に外部チケット番号が入ること。二重に付かないこと。
-- `data.json` のスキーマ。
-- 描画のエスケープ（件名に `<script>` を入れても実行されない）。
+実機では、受信トレイと送信済みの直近10件、本文の引用と署名、`Outlook で開く`、
+下書きの作成と番号、Outlook を閉じたときのエラーと最後のスナップショット、
+Object Model Guard、5回連続の取得、500件で30秒以内のメタデータ取得を確認する。
 
-### 13.2 実機テスト（Windows）
-
-1. Outlook を起動し、受信トレイの直近10件を取る。件名、時刻、送信者が合っている。
-2. 送信済みの直近10件を取る。
-3. 1件の本文を読み、引用と署名が過度に混ざらないことを確認する。
-4. 「Outlook で開く」で、正しいメールが開く。
-5. 「Outlook の下書きを作成」で、返信の下書きが開く。送信されないこと。
-6. 下書きの件名に外部チケット番号が入り、二重に付かないこと。
-7. Outlook を閉じた状態で取得し、エラー表示と最後のスナップショットを確認する。
-8. Object Model Guard が出るか確認し、出たら表示内容を記録する。
-9. 5回連続で取得し、所要時間と例外を記録する。
-10. 500件の受信トレイで、30秒以内にメタデータ取得が終わるか確認する。
-
-### 13.3 合格の目安
-
-- 取得の成功率が5回中5回。
-- 1回の取得が `sources.outlook.timeout_seconds`（既定120秒）以内。
-- 要返信の取りこぼしが、1日1件以下。
-- 「Outlook で開く」の成功率が10回中10回。
-- 本文の抜粋に、引用や署名が半分以上残らない。
-
-## 14. 実装の擬似コード
-
-```python
-import pythoncom
-import win32com.client
-
-def crawl_inbox(cutoff, limit=500):
-    pythoncom.CoInitialize()
-    try:
-        app = win32com.client.Dispatch("Outlook.Application")
-        ns = app.GetNamespace("MAPI")
-        folder = ns.GetDefaultFolder(6)  # Inbox
-        items = folder.Items
-        items.Sort("[ReceivedTime]", True)
-        item = items.GetFirst()
-        count = 0
-        while item and count < limit:
-            received = item.ReceivedTime
-            if received and received.replace(tzinfo=None) < cutoff:
-                break
-            if item.Class == 43:  # olMail
-                yield read_metadata(item)
-            item = items.GetNext()
-            count += 1
-    finally:
-        pythoncom.CoUninitialize()
-```
-
-`read_metadata` は、本文を読まずにメタデータだけを返す。
-本文は、差分の対象になったスレッドだけ、別の関数で読む。
+合格の目安は、取得の成功率5回中5回、1回の取得が既定120秒以内、
+要返信の取りこぼしが1日1件以下、`Outlook で開く` が10回中10回、
+本文の抜粋に引用や署名が半分以上残らないことである。
 
 ## 15. 未決事項
 
@@ -438,5 +397,4 @@ def crawl_inbox(cutoff, limit=500):
 - AI に渡す抜粋の長さと、保持期間。
 - 外部チケット番号の件名規約を、社外の相手にも適用するか。
 - `Reply()` の既定を送信者だけにしてよいか。関係者全員が必要な場面の見分け方。
-- Outlook の下書き作成で、Object Model Guard が出るか。
-- 下書きを `Display()` だけにするか、`Save()` して下書きフォルダに残すか。
+- Outlook の下書き作成で、Object Model Guard が出るか。下書きを `Display()` だけにするか、`Save()` して下書きフォルダに残すか。

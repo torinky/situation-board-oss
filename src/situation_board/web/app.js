@@ -112,10 +112,10 @@
     }
   }
 
-  function notice(text) {
+  function notice(text, duration) {
     var box = el('div', 'sb-toast', text);
     document.body.appendChild(box);
-    setTimeout(function () { box.remove(); }, 4200);
+    setTimeout(function () { box.remove(); }, duration || 4200);
   }
 
   var actionBusy = null;
@@ -242,7 +242,7 @@
     });
     var now = panel.querySelector('.sb-progress-now');
     if (shown === 'error') {
-      now.textContent = '更新に失敗しました';
+      now.textContent = '更新できませんでした';
     } else if (shown === 'warn') {
       now.textContent = '確認が必要な項目があります';
     } else if (shown === 'done') {
@@ -306,7 +306,7 @@
       finishRefreshButton(button);
       hideProgress();
       if (mine && data.status === 'error') {
-        notice('更新に失敗しました: ' + ((data && data.error) || 'unknown'));
+        notice('更新できませんでした。もう一度お試しください。');
       }
       setTimeout(function () { pollView(); }, 650);
     }).catch(function (e) {
@@ -450,8 +450,11 @@
       }
       var list = el('div', 'sb-doctor-list');
       (data.checks || []).forEach(function (c) {
-        var row = el('div', 'sb-doctor-row is-' + (c.status || 'skip'));
-        row.appendChild(el('span', 'sb-doctor-mark', String(c.status || 'skip').toUpperCase()));
+        var status = c.status || 'skip';
+        var row = el('div', 'sb-doctor-row is-' + status);
+        var mark = el('span', 'sb-doctor-mark sb-src is-' + (status === 'skip' ? 'na' : status));
+        mark.appendChild(el('b', null, String(status).toUpperCase()));
+        row.appendChild(mark);
         var body = el('div', 'sb-doctor-body');
         body.appendChild(el('b', null, c.label || c.id || ''));
         body.appendChild(el('span', null, c.detail || ''));
@@ -478,7 +481,7 @@
     var body = el('div');
     m.box.appendChild(body);
     var actions = el('div', 'sb-modal-actions');
-    var run = el('button', 'sb-live-btn', '検査を実行');
+    var run = el('button', 'sb-live-btn', '検査');
     run.type = 'button';
     var apply = el('button', 'sb-live-btn', '設定に適用');
     apply.type = 'button';
@@ -599,7 +602,7 @@
           ? '起動後に自動で検査しています。結果はこの画面に反映されます。'
           : '検査中です。1秒ごとに結果を更新します。'));
       } else if (job === 'error') {
-        body.appendChild(el('p', 'sb-notice', '検査に失敗しました: ' + ((data && data.error) || 'unknown')));
+        body.appendChild(el('p', 'sb-notice', '検査できませんでした。もう一度お試しください。'));
       } else if (result) {
         var summary = result.status === 'warn' ? '検査が終わりました（注意あり）。' : '検査が終わりました。';
         if (data && data.auto) {
@@ -627,7 +630,7 @@
         }
       }
       run.disabled = job === 'running';
-      run.textContent = job === 'running' ? '検査中…' : (result ? '再検査' : '検査を実行');
+      run.textContent = job === 'running' ? '検査中…' : (result ? '再検査' : '検査');
       apply.disabled = !(result && result.changes && result.changes.length);
       apply.textContent = result && result.changes && result.changes.length ? '設定に適用' : '変更なし';
       foot.textContent = result && result.probed_at
@@ -652,7 +655,7 @@
         poll();
       }).catch(function (e) {
         run.disabled = false;
-        run.textContent = '検査を実行';
+        run.textContent = '検査';
         notice('検査を開始できません: ' + e.message);
       });
     });
@@ -663,7 +666,7 @@
       apply.textContent = '保存中…';
       post('/api/ai/calibration/apply', { suggestions: state.result.suggestions }).then(function (r) {
         if (!r.ok || !r.value.ok) { throw new Error((r.value && r.value.error) || 'apply'); }
-        notice('設定を保存しました。更新すると画面に反映されます。');
+        notice('設定を保存しました。次回の更新から反映されます。');
         apply.textContent = '適用しました';
         run.disabled = false;
       }).catch(function (e) {
@@ -732,7 +735,7 @@
   window.SB_TRIAGE = function (caseId, status) {
     post('/api/triage/case', { case_id: caseId, status: status, days: displayDays }).then(function (r) {
       if (!r.ok || !r.value.ok) { throw new Error((r.value && r.value.error) || 'triage'); }
-      if (!useView(r.value.view)) { location.reload(); return; }
+      if (!useView(r.value.view)) { notice('画面を更新できませんでした。もう一度お試しください。'); return; }
       syncSoon();
       notice(status === 'active' ? '案件を戻しました。最新の表示を確認しています' : '案件を非表示にしました。最新の表示を確認しています');
     }).catch(function (e) {
@@ -743,7 +746,7 @@
   window.SB_THREAD_TRIAGE = function (threadId, status) {
     post('/api/triage/thread', { thread_id: threadId, status: status, days: displayDays }).then(function (r) {
       if (!r.ok || !r.value.ok) { throw new Error((r.value && r.value.error) || 'thread_triage'); }
-      if (!useView(r.value.view)) { location.reload(); return; }
+      if (!useView(r.value.view)) { notice('画面を更新できませんでした。もう一度お試しください。'); return; }
       syncSoon();
       notice(status === 'active' ? 'メールを戻しました。最新の表示を確認しています' : 'メールを非表示にしました。最新の表示を確認しています');
     }).catch(function (e) {
@@ -751,10 +754,73 @@
     }).then(actionEnd);
   };
 
+  window.SB_THREAD_SPLIT = function (threadId, messageIds) {
+    actionStart();
+    post('/api/thread/split', {
+      thread_id: threadId,
+      message_ids: messageIds,
+      days: displayDays
+    }).then(function (r) {
+      if (!r.ok || !r.value.ok) { throw new Error((r.value && r.value.error) || 'thread_split'); }
+      window.SB_MANUAL_UNDO_AVAILABLE = true;
+      if (!useView(r.value.view)) { throw new Error('view_unavailable'); }
+      syncSoon();
+      notice(r.value.notice || 'スレッドを分けました。取り消せます。');
+    }).catch(function (e) {
+      notice('スレッドを分けられません: ' + e.message);
+    }).then(actionEnd);
+  };
+
+  window.SB_THREAD_MERGE = function (sourceId, targetId) {
+    actionStart();
+    post('/api/thread/merge', {
+      source_id: sourceId,
+      target_id: targetId,
+      days: displayDays
+    }).then(function (r) {
+      if (!r.ok || !r.value.ok) { throw new Error((r.value && r.value.error) || 'thread_merge'); }
+      window.SB_MANUAL_UNDO_AVAILABLE = true;
+      if (!useView(r.value.view)) { throw new Error('view_unavailable'); }
+      syncSoon();
+      notice(r.value.notice || 'スレッドを統合しました。取り消せます。');
+    }).catch(function (e) {
+      notice('スレッドを統合できません: ' + e.message);
+    }).then(actionEnd);
+  };
+
+  window.SB_THREAD_MANUAL_UNDO = function () {
+    actionStart();
+    post('/api/thread/undo', { days: displayDays }).then(function (r) {
+      if (!r.ok || !r.value.ok) { throw new Error((r.value && r.value.error) || 'thread_undo'); }
+      window.SB_MANUAL_UNDO_AVAILABLE = false;
+      if (!useView(r.value.view)) { throw new Error('view_unavailable'); }
+      syncSoon();
+      notice(r.value.notice || '分割・統合を取り消しました。');
+    }).catch(function (e) {
+      notice('分割・統合を取り消せません: ' + e.message);
+    }).then(actionEnd);
+  };
+
+  window.SB_ADDRESS_ALIAS = function (alias, canonical) {
+    actionStart();
+    post('/api/address-alias', {
+      alias: alias,
+      canonical: canonical,
+      days: displayDays
+    }).then(function (r) {
+      if (!r.ok || !r.value.ok) { throw new Error((r.value && r.value.error) || 'address_alias'); }
+      if (!useView(r.value.view)) { throw new Error('view_unavailable'); }
+      syncSoon();
+      notice(r.value.notice || '別アドレスを登録しました。');
+    }).catch(function (e) {
+      notice('別アドレスを登録できません: ' + e.message);
+    }).then(actionEnd);
+  };
+
   window.SB_TRIAGE_ALL = function () {
     post('/api/triage/restore-all', { days: displayDays }).then(function (r) {
       if (!r.ok || !r.value.ok) { throw new Error((r.value && r.value.error) || 'triage'); }
-      if (!useView(r.value.view)) { location.reload(); return; }
+      if (!useView(r.value.view)) { notice('画面を更新できませんでした。もう一度お試しください。'); return; }
       syncSoon();
       notice('非表示をすべて戻しました。最新の表示を確認しています');
     }).catch(function (e) {
@@ -765,7 +831,7 @@
   window.SB_SENDER_RULE = function (threadId, kind) {
     post('/api/sender-rule', { thread_id: threadId, kind: kind, days: displayDays }).then(function (r) {
       if (!r.ok || !r.value.ok) { throw new Error((r.value && r.value.error) || 'sender_rule'); }
-      if (!useView(r.value.view)) { location.reload(); return; }
+      if (!useView(r.value.view)) { notice('画面を更新できませんでした。もう一度お試しください。'); return; }
       syncSoon();
       notice(kind === 'partner' ? 'この送信者をパートナーとして扱います。最新の表示を確認しています' : kind === 'spam' ? 'スパムとして非表示にしました。すべてのパネルから外しています' : '送信者の指定を解除しました。最新の表示を確認しています');
     }).catch(function (e) {
@@ -784,15 +850,43 @@
   window.SB_SHOW_LOGS = showLogs;
   window.SB_SHOW_TUNE = showAITune;
 
+  window.SB_DETECT_OUTLOOK = function () {
+    return post('/api/settings/account', {}).then(function (r) {
+      if (!r.ok || !r.value.ok) {
+        throw new Error((r.value && r.value.error) || 'outlook_account');
+      }
+      return r.value;
+    });
+  };
+
+  window.SB_RESET_DISPLAY = function () {
+    return post('/api/settings/reset-display', { confirm: true }).then(function (r) {
+      if (!r.ok || !r.value.ok) {
+        throw new Error((r.value && r.value.error) || 'reset_display');
+      }
+      return r.value;
+    });
+  };
+
   window.SB_SETTINGS = function (payload) {
     actionStart('設定を保存しています');
     var chain = post('/api/settings', payload || {}).then(function (r) {
       if (!r.ok || !r.value.ok) { throw new Error((r.value && r.value.error) || 'settings'); }
-      if (!useView(r.value.view)) { location.reload(); return true; }
+      if (!useView(r.value.view)) { notice('画面を更新できませんでした。もう一度お試しください。'); return true; }
       syncSoon();
-      notice(r.value.restart_required
-        ? '設定を保存しました。ポートの変更は再起動後に反映されます。'
-        : '設定を保存しました');
+      if (r.value.applied_immediately === false) {
+        notice('設定を保存しました。分類は次回の更新で反映されます。', 6000);
+      } else if (r.value.summary_refresh === 'started' && r.value.refresh_started === false) {
+        notice('設定を保存しました。分類は反映しました。AI 要約は後で更新します。', 6000);
+      } else if (r.value.summary_refresh === 'started') {
+        notice('設定を保存しました。AI 要約を更新しています。', 6000);
+      } else if (r.value.summary_refresh === 'unavailable') {
+        notice('設定を保存しました。AI を使わない要約を表示しています。', 6000);
+      } else if (r.value.restart_required) {
+        notice('設定を保存しました。ポートの変更は再起動後に反映されます。', 6000);
+      } else {
+        notice('設定を保存しました', 6000);
+      }
       return true;
     });
     return chain.then(function (value) {
@@ -815,7 +909,7 @@
       days: displayDays
     }).then(function (r) {
       if (!r.ok || !r.value.ok) { throw new Error((r.value && r.value.error) || 'effort'); }
-      if (!useView(r.value.view)) { location.reload(); return; }
+      if (!useView(r.value.view)) { notice('画面を更新できませんでした。もう一度お試しください。'); return; }
       syncSoon();
       notice(value.reset === true ? '工数を既定に戻しました' : '工数を保存しました');
     }).catch(function (e) {
@@ -823,11 +917,73 @@
     }).then(actionEnd);
   };
 
+  var OPEN_MAIL_MESSAGES = {
+    unsupported_platform: 'この環境では Outlook を開けません。Windows のデスクトップで開いてください。',
+    dummy_data: 'デモデータのメールは Outlook で開けません。実データの画面で開いてください。',
+    bad_request: 'メールの指定が足りないため開けません。画面を更新して、もう一度開いてください。',
+    worker_start: 'Outlook を開く処理を開始できませんでした。少し待って、もう一度開いてください。',
+    worker_timeout: 'Outlook の応答が時間内に返りませんでした。Outlook の状態を確認して、もう一度開いてください。',
+    worker_output: 'Outlook の応答を読めませんでした。もう一度開いてください。',
+    outlook_not_running: 'Outlook を認識できませんでした。Outlook が起動しているか確認して、もう一度開いてください。',
+    item_not_found: 'このメールが見つかりません。削除または移動された可能性があります。一覧を更新して、もう一度開いてください。',
+    store_mismatch: 'このメールの保存場所が変わりました。一覧を更新して、もう一度開いてください。',
+    display_denied: 'Outlook がこのメールの表示を許可しませんでした。Outlook のセキュリティ設定を確認して、もう一度開いてください。',
+    com_error: 'Outlook とのやり取りでエラーが起きました。Outlook の状態を確認して、もう一度開いてください。',
+    unknown: 'Outlook で開けませんでした。原因は分かりません。Outlook の状態を確認して、もう一度開いてください。'
+  };
+
+  function openMailMessage(code, serverMessage) {
+    if (typeof serverMessage === 'string' && serverMessage) { return serverMessage; }
+    return OPEN_MAIL_MESSAGES[code] || OPEN_MAIL_MESSAGES.unknown;
+  }
+
   window.SB_OPEN_MAIL = function (action) {
     post('/api/open-mail', action).then(function (r) {
-      if (!r.ok || !r.value.ok) { throw new Error((r.value && r.value.error) || 'open_mail'); }
+      if (!r.ok || !r.value || !r.value.ok) {
+        var value = r.value || {};
+        var error = new Error(value.error || 'unknown');
+        if (typeof value.message === 'string' && value.message) {
+          error.serverMessage = value.message;
+        }
+        throw error;
+      }
     }).catch(function (e) {
-      notice('Outlook で開けません: ' + e.message);
+      notice(openMailMessage(e && e.message, e && e.serverMessage));
+    });
+  };
+
+  var OPEN_EVENT_MESSAGES = {
+    unsupported_platform: 'この環境では Outlook を開けません。Windows のデスクトップで開いてください。',
+    dummy_data: 'デモデータの予定は Outlook で開けません。実データの画面で開いてください。',
+    bad_request: '予定の指定が足りないため開けません。画面を更新して、もう一度開いてください。',
+    worker_start: 'Outlook を開く処理を開始できませんでした。少し待って、もう一度予定を開いてください。',
+    worker_timeout: 'Outlook の応答が時間内に返りませんでした。Outlook の状態を確認して、もう一度予定を開いてください。',
+    worker_output: 'Outlook の応答を読めませんでした。もう一度予定を開いてください。',
+    outlook_not_running: 'Outlook を認識できませんでした。Outlook が起動しているか確認して、もう一度予定を開いてください。',
+    item_not_found: 'この予定が見つかりません。削除または移動された可能性があります。カレンダーを更新して、もう一度開いてください。',
+    store_mismatch: 'この予定の保存場所が変わりました。カレンダーを更新して、もう一度開いてください。',
+    display_denied: 'Outlook がこの予定の表示を許可しませんでした。Outlook のセキュリティ設定を確認して、もう一度予定を開いてください。',
+    com_error: 'Outlook とのやり取りでエラーが起きました。Outlook の状態を確認して、もう一度予定を開いてください。',
+    unknown: 'Outlook で予定を開けませんでした。原因は分かりません。Outlook の状態を確認して、もう一度予定を開いてください。'
+  };
+
+  function openEventMessage(code, serverMessage) {
+    if (typeof serverMessage === 'string' && serverMessage) { return serverMessage; }
+    return OPEN_EVENT_MESSAGES[code] || OPEN_EVENT_MESSAGES.unknown;
+  }
+
+  window.SB_OPEN_EVENT = function (action) {
+    post('/api/open-event', action).then(function (r) {
+      if (!r.ok || !r.value || !r.value.ok) {
+        var value = r.value || {};
+        var error = new Error(value.error || 'unknown');
+        if (typeof value.message === 'string' && value.message) {
+          error.serverMessage = value.message;
+        }
+        throw error;
+      }
+    }).catch(function (e) {
+      notice(openEventMessage(e && e.message, e && e.serverMessage));
     });
   };
 

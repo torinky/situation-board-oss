@@ -56,6 +56,8 @@ class MailMessage:
     subject: str
     sender_name: str
     sender_email: str = ""
+    # SMTP アドレスを解決できたか。表示用の raw 値と区別する。
+    sender_smtp_resolved: bool = False
     to: list[str] = field(default_factory=list)
     cc: list[str] = field(default_factory=list)
     received_at: str | None = None
@@ -68,9 +70,18 @@ class MailMessage:
     entry_id: str | None = None
     store_id: str | None = None
     folder: str = "inbox"
+    folder_path: str | None = None
+    folder_name: str | None = None
     is_from_me: bool = False
     due_hint: str | None = None
     internet_message_id_hash: str | None = None
+    in_reply_to_hash: str | None = None
+    references_hashes: list[str] = field(default_factory=list)
+    conversation_index_hash: str | None = None
+    list_id_hash: str | None = None
+    auto_submitted: bool = False
+    precedence_bulk: bool = False
+    forwarded: bool = False
     last_modified_at: str | None = None
     ticket_refs: list[str] = field(default_factory=list)
     tags: list[str] = field(default_factory=list)
@@ -93,6 +104,14 @@ class Thread:
     counterpart: str = "unknown"
     addressed: str | None = None
     last_from: str | None = None
+    last_to: list[str] = field(default_factory=list)
+    last_cc: list[str] = field(default_factory=list)
+    # 宛先のアドレス。last_to / last_cc と同じ並びで持つ。取れなければ空文字。
+    last_to_emails: list[str] = field(default_factory=list)
+    last_cc_emails: list[str] = field(default_factory=list)
+    latest_received_at: str | None = None
+    latest_received_from: str | None = None
+    latest_received_excerpt: str | None = None
     message_count: int = 0
     unread: bool = False
     changed: bool = False
@@ -122,7 +141,40 @@ class Thread:
     counterpart_rule: str | None = None
     rule_status: str | None = None
     rule_reason: str | None = None
+    # ルール分類の判断材料。AI やキャッシュの適用後も残し、診断に使う。
+    rule_category: str | None = None
+    rule_closed: bool = False
+    rule_answered: bool = False
+    reason_code: str | None = None
+    rule_reason_code: str | None = None
+    completion_direction: str = "none"
+    latest_inbound_closed: bool = False
+    latest_outbound_closed: bool = False
+    request_subject: bool = False
+    request_body: bool = False
+    # 送信内容の意図と、スレッド全体で残っている開いた項目。
+    open_inbound_requests: int = 0
+    open_outbound_promises: int = 0
+    open_outbound_requests: int = 0
+    unresolved_owner: str = "none"
+    sent_last_intent: str | None = None
+    direction_guard_applied: bool = False
+    conversation_key_kind: str | None = None
+    thread_key_kind: str | None = None
+    conversation_topic: str | None = None
+    merge_guard: str | None = None
+    merged_from_count: int = 1
+    has_conversation_id: bool = False
+    conversation_id_distinct_count: int = 0
+    reply_empty: bool = False
+    excerpt_from_me: bool = False
+    identity_me_configured: bool = False
+    identity_me_email_count: int = 0
+    identity_me_name_count: int = 0
     effort_model: str | None = None
+    # 最新メールの Outlook フォルダ。表示の補助で、ログには出さない。
+    folder_path: str | None = None
+    folder_name: str | None = None
 
     @property
     def last_message(self) -> MailMessage | None:
@@ -168,6 +220,13 @@ class Thread:
             "addressed": self.addressed,
             "subject": self.subject,
             "last_from": self.last_from,
+            "last_to": list(self.last_to),
+            "last_cc": list(self.last_cc),
+            "last_to_emails": list(self.last_to_emails),
+            "last_cc_emails": list(self.last_cc_emails),
+            "latest_received_at": self.latest_received_at,
+            "latest_received_from": self.latest_received_from,
+            "latest_received_excerpt": self.latest_received_excerpt,
             "message_count": self.message_count,
             "unread": self.unread,
             "changed": self.changed,
@@ -200,6 +259,18 @@ class Thread:
             "rule_status": self.rule_status,
             "rule_reason": self.rule_reason,
             "effort_model": self.effort_model,
+            "messages": [
+                {
+                    "id": message.id,
+                    "at": message.when,
+                    "from_me": message.is_from_me,
+                    "from_name": message.sender_name or "",
+                    "subject": message.subject,
+                }
+                for message in self.messages
+            ],
+            "folder_path": self.folder_path,
+            "folder_name": self.folder_name,
         }
 
 
@@ -213,6 +284,7 @@ class MailLoadResult:
     error_code: str | None = None
     is_dummy: bool = False
     detail: str | None = None
+    audit: dict[str, Any] | None = None
 
 
 @dataclass
@@ -229,6 +301,9 @@ class CalendarEvent:
     location: str | None = None
     ticket_refs: list[str] = field(default_factory=list)
     online_meeting: dict[str, str] | None = None
+    entry_id: str | None = None
+    store_id: str | None = None
+    local_action: dict[str, Any] | None = None
 
 
 @dataclass

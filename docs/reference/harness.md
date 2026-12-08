@@ -2,8 +2,8 @@
 status: active
 type: reference
 owner: torinky
-updated: 2026-11-30
-applies_to: v0.1.49
+updated: 2026-12-08
+applies_to: v0.1.52
 supersedes: []
 superseded_by: null
 ---
@@ -22,7 +22,7 @@ superseded_by: null
 | OpenCode 設定 | `.opencode/opencode.json` | 自動 | 権限、監視対象、MCP、プラグイン |
 | Claude Code 設定 | `.claude/settings.json` | 自動 | 権限、MCP の有効化 |
 | MCP | `opencode.json` と `.mcp.json` | 自動 | Playwright と Context7（開発機のみ） |
-| スキル | `.claude/skills/*/SKILL.md` | 必要時 | 調査、検査、振り返り、設計の手順 |
+| スキル | `.claude/skills/*/SKILL.md` | 必要時 | 調査、検査、モック確認、振り返り、設計、UI テキストの手順 |
 | 外部スキル | `.agents/skills/` と `skills-lock.json` | 必要時 | 取得元と commit を固定したスキル |
 | サブエージェント | `.claude/agents/` と `.opencode/agents/` | 明示 | 読み取り専用の監査 |
 | コマンド | `.opencode/commands/*.md` | 明示 | 振り返り、ハーネス監査 |
@@ -38,6 +38,11 @@ superseded_by: null
 - MCP は `opencode.json` と `.mcp.json` の両方に必要である。
   サーバ名、起動コマンド、URL の一致を `check_harness.py` で確認する。
 - 同じ規則を `AGENTS.md` とスキルへ二重に書かない。正本を1つ決め、他はリンクにする。
+- UI テキストの規範は `docs/reference/ui-text-guidelines.md` に置く。
+  `.claude/skills/ui-text-writing/` は書き方の手順だけを持ち、語の一覧を複製しない。
+  `.claude/skills/mock-review/` はモックの確認順だけを持ち、画面固有の判断を複製しない。
+  `feature-ux-review` と `python-change-loop` から呼ぶ。
+  機械検査は `scripts/check_ui_text.py` で、`scripts/check.cmd` と CI から実行する。
 
 ## 3. 権限の既定
 
@@ -49,6 +54,8 @@ superseded_by: null
 - Claude Code の読み取り専用エージェントは `Read`、`Grep`、`Glob` だけを使う。
   `Bash` はツール全体を許可するため、読み取り専用の目的には使わない。
   差分は親セッションから渡す。
+- `git push` は、利用者に確認して同意を得たときだけ行う。CI の予算を消費するため、作業中はローカルにコミットをまとめる。
+  エアギャップ検証用のパッケージには、従来どおりバージョンを含める。タグ付けと Public sync は別に確認する。
 
 ## 4. MCP とプラグイン
 
@@ -66,8 +73,9 @@ superseded_by: null
 3. クライアント間で同じ値が必要なら、両方のファイルを直す。
 4. `python scripts/check_harness.py` を通す。
 5. `scripts\check.cmd` を通す。
-6. 変更理由が設計判断なら `docs/design-decisions.md` に要旨を足す。手順だけならこの文書を直す。
-7. 会社固有値、実パス、秘密が入っていないか差分を見る。
+6. `git push` の前に、利用者へ確認する。CI の予算を使うため、作業中はローカルにコミットをまとめる。
+7. 変更理由が設計判断なら `docs/design-decisions.md` に要旨を足す。手順だけならこの文書を直す。
+8. 会社固有値、実パス、秘密が入っていないか差分を見る。
 
 ## 6. 検査
 
@@ -86,7 +94,24 @@ python scripts/check_harness.py
 - 外部スキルの固定情報がある。
 - シェルの全体確認、外部ディレクトリの確認、監視対象の除外がある。
 
+振り返りの様式は `scripts/check_retrospective.py --latest` で検査する。
+見出し、5問の回答、AI エージェントの摩擦、学びの行き先、行動の上限と期限、README の記録を見る。
 `scripts\check.cmd` と CI でも同じ検査を実行する。
+
+### 6.1 振り返りが次回のセッションで動く条件
+
+`AGENTS.md` は毎回読み込まれ、節目で `retrospective` スキルを実行するよう求める。
+`/retrospective` コマンドとスキルの `description` も入口になる。
+ただし、これらはモデルの判断に依存する。実行しなくても止まる仕組みではない。
+
+`check_retrospective.py --latest` は、最新の振り返りが様式を満たすかを検査する。
+新しい振り返りを書いたことまでは強制しない。
+そのため、次のセッションが振り返りを飛ばしても、古いファイルが様式を満たしていれば通る。
+
+パッケージ作成の前には、`scripts/package.py` が `check_retrospective.py --latest --require-covers` を実行する。
+最新の振り返りの `covers_commit` が現在の HEAD を覆っていないとき、または未コミットのコード変更があるときは止まる。
+これでリリース前の振り返りは機械的に強制される。
+セッション終了時に知らせるフックは、まだ実装していない。
 
 ## 7. 未確認
 

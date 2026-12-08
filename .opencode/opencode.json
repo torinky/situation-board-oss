@@ -4,7 +4,8 @@
   "//": "このプロジェクト専用の設定。グローバル設定に依存しない。",
 
   "plugins": [
-    "@tarquinen/opencode-dcp@3.2.0"
+    "context-mode@2.2.4",
+    "@tarquinen/opencode-dcp@3.2.1"
   ],
 
   "formatter": false,
@@ -63,6 +64,7 @@
     { "action": "shell", "resource": "PYTHONPATH=src python3 -m unittest *", "effect": "allow" },
     { "action": "shell", "resource": "python3 -m unittest *", "effect": "allow" },
     { "action": "shell", "resource": "python3 scripts/check_mock.py *", "effect": "allow" },
+    { "action": "shell", "resource": "python3 scripts/check_ui_text.py *", "effect": "allow" },
     { "action": "shell", "resource": "python3 scripts/docs_check.py *", "effect": "allow" },
     { "action": "shell", "resource": "python3 scripts/build_mock.py *", "effect": "allow" },
     { "action": "shell", "resource": "python3 scripts/retro_evidence.py *", "effect": "allow" },
@@ -74,6 +76,7 @@
     { "action": "shell", "resource": "*.venv/Scripts/python.exe -m unittest *", "effect": "allow" },
     { "action": "shell", "resource": ".venv\\Scripts\\python.exe -m unittest *", "effect": "allow" },
     { "action": "shell", "resource": "python scripts/check_mock.py *", "effect": "allow" },
+    { "action": "shell", "resource": "python scripts/check_ui_text.py *", "effect": "allow" },
     { "action": "shell", "resource": "python scripts/docs_check.py *", "effect": "allow" },
     { "action": "shell", "resource": "python scripts/build_mock.py *", "effect": "allow" },
     { "action": "shell", "resource": "python scripts/retro_evidence.py *", "effect": "allow" },
@@ -81,6 +84,7 @@
     { "action": "shell", "resource": "python scripts/check_harness.py *", "effect": "allow" },
     { "action": "shell", "resource": "python scripts/check_public_scope.py *", "effect": "allow" },
     { "action": "shell", "resource": ".venv\\Scripts\\python.exe scripts\\check_mock.py *", "effect": "allow" },
+    { "action": "shell", "resource": ".venv\\Scripts\\python.exe scripts\\check_ui_text.py *", "effect": "allow" },
     { "action": "shell", "resource": ".venv\\Scripts\\python.exe scripts\\docs_check.py *", "effect": "allow" },
     { "action": "shell", "resource": ".venv\\Scripts\\python.exe scripts\\build_mock.py *", "effect": "allow" },
     { "action": "shell", "resource": ".venv\\Scripts\\python.exe scripts\\retro_evidence.py *", "effect": "allow" },

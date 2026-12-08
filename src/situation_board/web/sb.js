@@ -25,6 +25,7 @@
     video: 'M4 7h11v10H4zM15 10l5-3v10l-5-3',
     info: 'M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM12 11v6M12 7h.01',
     ticket: 'M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1',
+    tag: 'M4 4h7l9 9-7 7-9-9zM8 8h.01',
     change: 'M12 4l9 16H3z',
     decision: 'M12 2l10 10-10 10L2 12zM8.5 12l2.5 2.5 4.5-5',
     waiting: 'M7 3h10M7 21h10M8 3v3l4 6 4-6V3M8 21v-3l4-6 4 6v3',
@@ -39,12 +40,14 @@
     inbox: 'M4 5h16v14H4zM4 13h4l2 3h4l2-3h4',
     archive: 'M3 6h18v4H3zM5 10v10h14V10M9 14h6',
     case: 'M3 7h7l2 2h9v11H3zM3 7V5h6l2 2',
+    folder: 'M3 6h7l2 2h9v11H3z',
     hidden: 'M3 3l18 18M10.6 10.7a2 2 0 002.7 2.7M9.9 5.2A10 10 0 0112 5c5 0 9 4 10 7-.3 1-1 2-2 3M6.2 6.3C4.1 7.7 2.6 9.7 2 12c1 3 5 7 10 7 1.1 0 2.1-.2 3.1-.6',
     report: 'M6 3h9l4 4v14H6zM15 3v5h4M9 13h6M9 17h6',
     spark: 'M12 2l2 6 6 2-6 2-2 6-2-6-6-2 6-2z',
     check: 'M4 12l5 5L20 6',
     close: 'M5 5l14 14M19 5L5 19',
     chevron: 'M8 10l4 4 4-4',
+    sort: 'M3 6h10M3 12h7M3 18h4M17 4v13M13 13l4 4 4-4',
     filter: 'M3 5h18M6 12h12M10 19h4',
     card: 'M4 5h16v14H4zM4 9h16M8 13h4M8 16h6',
     pencil: 'M4 20h4L20 8l-4-4L4 16zM14 6l4 4',
@@ -54,6 +57,8 @@
     monitor: 'M3 4h18v12H3zM8 20h8M12 16v4',
     plug: 'M9 3v6M15 3v6M6 9h12v3a6 6 0 0 1-12 0zM12 18v3',
     file: 'M6 3h9l4 4v14H6zM15 3v5h4M9 13h6M9 17h6',
+    search: 'M10.5 18a7.5 7.5 0 1 0 0-15 7.5 7.5 0 0 0 0 15zM16 16l5 5',
+    external: 'M14 4h6v6M20 4l-9 9M18 13v6H5V6h6',
     download: 'M12 4v10M7 10l5 5 5-5M4 20h16',
     activity: 'M3 12h4l2-6 4 12 2-6h6',
     plus: 'M12 5v14M5 12h14',
@@ -69,14 +74,18 @@
     unknown: { label: '不明', cls: 'is-none', icon: 'unknown' }
   };
   var KIND = {
-    change: '変化', decision: '決定', waiting: '待ち', risk: 'リスク', done: '完了', count: '件数'
+    result: '成果', change: '変化', decision: '判断', waiting: '待ち', risk: 'リスク', done: '完了', count: '件数'
   };
   var TOPIC_KIND = {
     request: '依頼', question: '質問', decision: '決定', fyi: '共有', schedule: '日程', other: 'その他'
   };
   var WHO = { me: '自分', other: '相手', unknown: '不明' };
-  var CONF = { high: '高', mid: '中', low: '低' };
-  var DECIDED = { rule: 'ルール', knn: '近傍法', llm: 'AI' };
+  var CONF = { high: '高い', mid: 'ふつう', low: '低い' };
+  var DECIDED = {
+    rule: '本文の語句で判定',
+    knn: '似たメールで判定',
+    llm: 'AI の見立て'
+  };
   var SOURCE_LABEL = { mail: 'MAIL', ai: 'AI', embed: 'EMBED', ticket: 'TICKET' };
   var STATUS_LABEL = { go: 'GO', nogo: 'NO-GO', na: DASH };
 
@@ -104,21 +113,54 @@
   var settingsDraft = null;
   var settingsMessage = '';
   var settingsError = '';
+  var settingsErrorCode = '';
+  var settingsErrorWithCode = '';
   var settingsTab = 'prompt';
   var settingsLoading = false;
+  // 検索の状態は、画面の状態（UI_STATE）とは別に持つ。
+  // 保存しないので、検索語や結果が端末に残らない。
+  var SEARCH_QUERY = '';
+  var SEARCH_TIMER = null;
+  var SEARCH_COMPOSING = false;
+  var SEARCH_DEFERRED = 0;
+  var SEARCH_RENDERED = false;
+  var SEARCH_CONTROLLER = null;
+  var SEARCH_SEQ = 0;
+  var SEARCH_HIDDEN_OPEN = null;
+  var SEARCH_ANNOUNCE = false;
+  var SEARCH_PAGE = 0;
+  var SEARCH_PAGE_SIZE = 10;
+  var SEARCH_SORT = 'relevance';
+  var SEARCH_TOTAL = 0;
+  var SEARCH_PAGER = null;
   var promptActive = 'daily';
   var promptBaseEdit = false;
   var pendingClassify = null;
   var RANGE_LABEL = { 1: '今日', 3: '3日', 7: '今週', 14: '14日', 30: '30日' };
   // 1週間分を一度に描かず、列ごとにページで区切る。
   var PAGES = { act: 0, wait: 0, read: 0, unknown: 0 };
-  var PAGE_SIZE = { act: 5, wait: 5, read: 8, unknown: 5 };
+  var PAGE_SIZE = { act: 5, wait: 5, read: 5, unknown: 5 };
   var SPLIT_PAGE = 0;
   var SPLIT_PAGE_SIZE = 5;
   var HIDDEN_PAGE = 0;
   var HIDDEN_PAGE_SIZE = 5;
   var COUNTERPART_FILTER = null;
   var LAST_DATA = null;
+
+  // 画面の状態はここだけに持つ。再描画の前に capture、後に apply する。
+  // 保存するのはスクロール位置、開閉キー、選択中の ID だけ。件名・本文・アドレスは入れない。
+  var UI_STATE = {
+    scrollX: 0,
+    scrollY: 0,
+    focusId: '',
+    settingsScroll: 0,
+    details: {},
+    splitQuery: {},
+    mergeQuery: {},
+    mergeTarget: {},
+    splitSelection: {}
+  };
+  var UI_STATE_STORAGE_KEY = 'sb-ui-state';
 
   // ---- 小さな道具 ----
 
@@ -189,8 +231,9 @@
     return e;
   }
   function icon(name) {
+    var key = name === 'result' ? 'bolt' : name;
     var s = svg('svg', { 'class': 'sb-ico', viewBox: '0 0 24 24', 'aria-hidden': 'true' });
-    s.appendChild(svg('path', { d: ICONS[name] || ICONS.unknown }));
+    s.appendChild(svg('path', { d: ICONS[key] || ICONS.unknown }));
     return s;
   }
 
@@ -233,9 +276,10 @@
     return h;
   }
 
-  function foldSection(cls, code, title, iconName, badge) {
+  function foldSection(cls, code, title, iconName, badge, stateKey) {
     var wrap = el('section', 'sb-panel sb-fold ' + (cls || ''));
     var det = el('details', 'sb-fold-body');
+    if (stateKey) { det.setAttribute('data-state-key', stateKey); }
     var sum = el('summary', 'sb-fold-summary');
     var head = sectionCode(code, title, iconName);
     if (badge) { head.appendChild(badge); }
@@ -300,13 +344,82 @@
   function conf(level) {
     if (!CONF[level]) { return null; }
     var c = el('span', 'sb-conf is-' + level);
-    c.title = '確信度 ' + CONF[level];
+    c.title = 'AI の確信度: ' + CONF[level];
     add(c, el('i'), el('i'), el('i'));
-    c.appendChild(el('span', null, level === 'low' ? '低 AI の見立て' : CONF[level]));
+    c.appendChild(el('span', null, 'AI 確信度 ' + CONF[level]));
     return c;
   }
 
   function caret() { return el('span', 'sb-caret'); }
+
+  function chevron() {
+    var s = icon('chevron');
+    s.setAttribute('class', 'sb-ico sb-chevron');
+    return s;
+  }
+
+  // 高さが変わる開閉を 180ms で動かす。動きを減らす設定では即時に切り替える。
+  function animateHeight(node, change) {
+    if (!node || typeof change !== 'function') { return; }
+    var reduce = false;
+    try {
+      reduce = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+    } catch (e) {
+      reduce = false;
+    }
+    if (reduce) { change(); return; }
+    var from = node.getBoundingClientRect().height;
+    change();
+    var to = node.getBoundingClientRect().height;
+    if (!isFinite(from) || !isFinite(to) || Math.abs(from - to) < 1) { return; }
+    var seq = (node._sbAnimSeq || 0) + 1;
+    node._sbAnimSeq = seq;
+    node.style.overflow = 'hidden';
+    node.style.height = from + 'px';
+    node.style.transition = 'height 180ms ease';
+    void node.offsetHeight;
+    node.style.height = to + 'px';
+    var done = function () {
+      if (node._sbAnimSeq !== seq) { return; }
+      node.style.height = '';
+      node.style.overflow = '';
+      node.style.transition = '';
+      node.removeEventListener('transitionend', done);
+    };
+    node.addEventListener('transitionend', done);
+    window.setTimeout(done, 240);
+  }
+
+  function pageNav(ariaLabel) {
+    var nav = el('nav', 'sb-pager');
+    nav.setAttribute('aria-label', ariaLabel || 'ページ送り');
+    var prev = el('button', 'sb-live-btn sb-page-btn sb-page-prev', '');
+    var next = el('button', 'sb-live-btn sb-page-btn sb-page-next', '');
+    prev.type = 'button';
+    next.type = 'button';
+    prev.title = '前のページ';
+    next.title = '次のページ';
+    prev.setAttribute('aria-label', '前のページ');
+    next.setAttribute('aria-label', '次のページ');
+    add(prev, chevron());
+    add(next, chevron());
+    var label = el('span', 'sb-page-label');
+    label.setAttribute('aria-live', 'polite');
+    add(nav, prev, label, next);
+    return { nav: nav, prev: prev, next: next, label: label };
+  }
+
+  function updatePageNav(pg, page, pages, total, start, end) {
+    pg.label.textContent = (page + 1) + ' / ' + pages + ' ページ（' + (start + 1) + '〜' + end + ' / ' + total + '件）';
+    pg.prev.disabled = page <= 0;
+    pg.next.disabled = page >= pages - 1;
+  }
+
+  function focusPage(pg, page, pages) {
+    if (pages <= 1) { return; }
+    var target = page >= pages - 1 ? pg.prev : pg.next;
+    if (target && !target.disabled) { target.focus(); }
+  }
 
   function counterpartKey(value) {
     return COUNTERPART[value] ? value : 'unknown';
@@ -350,6 +463,7 @@
     titles.appendChild(el('small', null, 'MAIL COMMAND'));
     add(brand, mark, titles);
     h.appendChild(brand);
+    h.appendChild(searchBar());
 
     var period = isObj(d.period) ? d.period : {};
     var p = el('span', 'sb-period', '対象 ');
@@ -432,6 +546,14 @@
     var schedule = isObj(data.schedule) ? data.schedule : {};
     var workday = isObj(saved.workday) ? saved.workday : (isObj(schedule.workday) ? schedule.workday : {});
     var prompts = isObj(saved.prompts) ? saved.prompts : null;
+    var effort = (Array.isArray(saved.effort_models) ? saved.effort_models : effortModels(data)).map(function (item) {
+      return { id: item.id, label: item.label, minutes: item.minutes };
+    });
+    var defaultEffort = str(saved.default_effort_model);
+    if (!effort.some(function (item) { return item.id === defaultEffort; })) {
+      defaultEffort = effort.some(function (item) { return item.id === 'reply'; })
+        ? 'reply' : (effort.length ? effort[0].id : '');
+    }
     return {
       categories: (Array.isArray(saved.categories) ? saved.categories : categoryDefs(data)).map(function (item) {
         return { id: item.id, label: item.label, role: item.role, builtin: item.builtin === true };
@@ -440,9 +562,8 @@
         start: str(workday.start) || '09:00',
         end: str(workday.end) || '18:00'
       },
-      effort_models: (Array.isArray(saved.effort_models) ? saved.effort_models : effortModels(data)).map(function (item) {
-        return { id: item.id, label: item.label, minutes: item.minutes };
-      }),
+      effort_models: effort,
+      default_effort_model: defaultEffort,
       prompts: prompts,
       identity: identityDraft(saved.identity),
       connection: {
@@ -475,7 +596,10 @@
           ? saved.logging.retention_days : 30,
         dir: isObj(saved.logging) ? str(saved.logging.dir) : '',
         env_mode: isObj(saved.logging) ? str(saved.logging.env_mode) || 'ask' : 'ask'
-      }
+      },
+      missing_keys: Array.isArray(saved.missing_keys)
+        ? saved.missing_keys.map(function (key) { return str(key); }).filter(Boolean)
+        : []
     };
   }
 
@@ -487,9 +611,12 @@
       var addresses = Array.isArray(raw.addresses) ? raw.addresses.map(function (value) { return str(value); }) : [];
       var names = Array.isArray(raw.names) ? raw.names.map(function (value) { return str(value); }) : [];
       out[groupId] = { addresses: addresses, names: names, groups: [] };
-      if (groupId !== 'me' && groupId !== 'team') {
-        out[groupId].groups = identityGroupsFromPairs(out[groupId]);
+      if (groupId === 'me' || groupId === 'team') {
+        out[groupId].match_mode = 'email';
+      } else {
+        out[groupId].match_mode = identityMatchModeOf(raw);
       }
+      out[groupId].groups = identityGroupsFromPairs(out[groupId]);
     });
     return out;
   }
@@ -507,13 +634,15 @@
     settingsDraft = settingsFromData(LAST_DATA, null);
     settingsMessage = '';
     settingsError = '';
+    settingsErrorCode = '';
+    settingsErrorWithCode = '';
     settingsOpen = true;
     settingsLoading = true;
     render(LAST_DATA);
     focusSettingsTab();
     if (typeof window.SB_LOAD_SETTINGS !== 'function') {
       settingsLoading = false;
-      settingsError = 'この画面では設定を読み込めません。';
+      settingsError = 'この画面では設定を読み込めませんでした。';
       render(LAST_DATA);
       return;
     }
@@ -526,8 +655,8 @@
     }).catch(function (e) {
       if (!settingsOpen) { return; }
       settingsLoading = false;
-      settingsError = '設定を読み込めません: ' + (e && e.message ? e.message : 'unknown');
-      render(LAST_DATA);
+      var code = e && e.message ? e.message : 'unknown';
+      settingsFail(settingsErrorMessage(code), settingsErrorNeedsCode(code) ? code : '');
     });
   }
 
@@ -536,16 +665,63 @@
     settingsDraft = null;
     settingsMessage = '';
     settingsError = '';
+    settingsErrorCode = '';
+    settingsErrorWithCode = '';
     settingsLoading = false;
     render(LAST_DATA);
     var button = document.querySelector('.sb-settings-open');
     if (button) { button.focus(); }
   }
 
-  function classifyFromCard(groupId, thread) {
-    var email = str(thread.sender_email).trim().toLowerCase();
+  // 分類する相手は、カードの 2 行目に出る相手と同じにする。
+  // 受信なら送信者、自分が送ったなら宛先の先頭。
+  function classifyCounterpart(thread) {
+    if (str(thread.last_from) === '自分') {
+      var names = Array.isArray(thread.last_to) ? thread.last_to : [];
+      var emails = Array.isArray(thread.last_to_emails) ? thread.last_to_emails : [];
+      if (!names.length) {
+        names = Array.isArray(thread.last_cc) ? thread.last_cc : [];
+        emails = Array.isArray(thread.last_cc_emails) ? thread.last_cc_emails : [];
+      }
+      var name = names.length ? str(names[0]) : null;
+      if (!name) { return null; }
+      return { name: name, email: (str(emails[0]) || '').toLowerCase() };
+    }
     var name = str(thread.last_from) || str(thread.sender_name) || '';
-    pendingClassify = { group: groupId, email: email, name: name };
+    var email = str(thread.sender_email) || '';
+    if (!name && !email) { return null; }
+    return { name: name, email: email.toLowerCase() };
+  }
+
+  // 札は設定画面と同じ名前にする。COUNTERPART のタグ表記とは分けておく。
+  var CLASSIFY_GROUPS = [
+    ['team', '同チーム', 'team', 'is-team'],
+    ['internal', '社内', 'internal', 'is-int'],
+    ['customer', '顧客', 'customer', 'is-cus'],
+    ['partner', 'パートナー', 'partner', 'is-partner']
+  ];
+
+  function classifyCurrent(thread) {
+    var value = str(thread.counterpart) || '';
+    var found = '';
+    CLASSIFY_GROUPS.forEach(function (choice) { if (choice[0] === value) { found = value; } });
+    return found;
+  }
+
+  function classifyState(current) {
+    var chip = null;
+    CLASSIFY_GROUPS.forEach(function (choice) {
+      if (choice[0] !== current) { return; }
+      chip = el('span', 'sb-tag ' + choice[3]);
+      chip.title = 'いまの分類: ' + choice[1];
+      add(chip, icon(choice[2]), el('span', null, choice[1]));
+    });
+    return chip;
+  }
+
+  function classifyFromCard(groupId, thread) {
+    var who = classifyCounterpart(thread) || { name: '', email: '' };
+    pendingClassify = { group: groupId, email: who.email, name: who.name };
     openSettings('identity');
   }
 
@@ -553,29 +729,45 @@
     if (!pendingClassify || !settingsDraft) { return; }
     var candidate = pendingClassify;
     pendingClassify = null;
+    if (!candidate.name && !candidate.email) {
+      // 相手が読めないときに、当てずっぽうのラベルを作らない。
+      settingsMessage = 'このメールから相手を読み取れませんでした。設定画面で追加してください。';
+      return;
+    }
     var group = settingsDraft.identity[candidate.group];
     if (!group) { return; }
     var domain = candidate.email.indexOf('@') >= 0
       ? candidate.email.split('@').pop()
       : candidate.email;
     if (candidate.group === 'me' || candidate.group === 'team') {
-      if (candidate.email && group.addresses.indexOf(candidate.email) < 0) {
-        group.addresses.push(candidate.email);
-      }
-      if (candidate.name && group.names.indexOf(candidate.name) < 0) {
-        group.names.push(candidate.name);
-      }
-    } else {
-      var label = normalizeLabel(candidate.name || domain || 'ラベル未設定');
+      // 自分と同チームは、保存時も表示時も groups のラベルとアドレスの対を使う。
+      // addresses と names を別々に足すと、画面のラベル一覧に現れない。
+      group.groups = group.groups || [];
+      var fallbackLabel = candidate.group === 'me' ? '自分' : '同チーム';
+      var label = normalizeLabel(candidate.name || candidate.email || fallbackLabel);
       var target = null;
       group.groups.forEach(function (item) {
         if (!target && normalizeLabel(item.label).toLowerCase() === label.toLowerCase()) { target = item; }
       });
       if (!target) {
-        target = { label: label, addresses: [] };
+        target = { label: label, addresses: [], match_mode: 'email' };
         group.groups.push(target);
       }
-      if (domain && target.addresses.indexOf(domain) < 0) { target.addresses.push(domain); }
+      if (candidate.email && target.addresses.indexOf(candidate.email) < 0) {
+        target.addresses.push(candidate.email);
+      }
+    } else {
+      var value = identityMatchModeOf(group) === 'email' ? candidate.email : domain;
+      var label = normalizeLabel(candidate.name || value || 'ラベル未設定');
+      var target = null;
+      group.groups.forEach(function (item) {
+        if (!target && normalizeLabel(item.label).toLowerCase() === label.toLowerCase()) { target = item; }
+      });
+      if (!target) {
+        target = { label: label, addresses: [], match_mode: identityMatchModeOf(group) };
+        group.groups.push(target);
+      }
+      if (value && target.addresses.indexOf(value) < 0) { target.addresses.push(value); }
     }
     settingsMessage = '候補を追加しました。保存すると反映されます。';
   }
@@ -595,6 +787,904 @@
     add(row, el('span', null, label), input);
     return row;
   }
+
+    function clientEvent(name, fields) {
+    try {
+      fetch('/api/client-event', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(Object.assign({ event: name }, fields || {})),
+        keepalive: true
+      }).catch(function () {});
+    } catch (e) {
+      // 診断ログの失敗で画面を止めない。
+    }
+  }
+
+// ---- 検索 ----
+
+  var SEARCH_FIELD_LABEL = {
+    subject: '件名', excerpt: '抜粋', sender: '送信者', folder: 'フォルダ',
+    category: 'カテゴリ', ticket: 'チケット', due: '期限'
+  };
+  var SEARCH_FIELD_ICON = {
+    subject: 'file', excerpt: 'file', sender: 'users', folder: 'folder',
+    category: 'tag', ticket: 'ticket', due: 'calendar'
+  };
+  var SEARCH_TYPE = {
+    mail: { label: 'メール', icon: 'mail' },
+    brief: { label: 'BRIEF', icon: 'report' },
+    weekly: { label: 'WEEK', icon: 'calendar' },
+    split: { label: '分割候補', icon: 'layers' },
+    schedule: { label: '予定', icon: 'clock' }
+  };
+  var SEARCH_SCOPES_META = [
+    { key: 'mail', label: 'メール', icon: 'mail' },
+    { key: 'brief', label: 'BRIEF', icon: 'report' },
+    { key: 'weekly', label: 'WEEK', icon: 'calendar' },
+    { key: 'split', label: '分割候補', icon: 'layers' },
+    { key: 'schedule', label: '予定', icon: 'clock' },
+    { key: 'hidden', label: '完了・非表示', icon: 'hidden' }
+  ];
+  var SEARCH_SCOPES = {
+    mail: true, brief: true, weekly: true, split: true, schedule: true, hidden: true
+  };
+  var SEARCH_FIELDS = {
+    subject: true, excerpt: true, sender: true, folder: true,
+    category: true, ticket: true, due: true
+  };
+  var SEARCH_SORT_META = [
+    { key: 'relevance', label: '関連度', hint: '一致度が高い順', icon: 'spark' },
+    { key: 'newest', label: '新しい順', hint: '受信・更新が新しい順', icon: 'clock' },
+    { key: 'due', label: '期限順', hint: '期限・予定が近い順', icon: 'calendar' }
+  ];
+
+  function toast(title, message, options) {
+    var opts = isObj(options) ? options : {};
+    var old = document.querySelector('.sb-toast');
+    if (old) { old.remove(); }
+    var t = el('div', 'sb-toast' + (opts.tone ? ' is-' + opts.tone : ''));
+    t.setAttribute('role', opts.tone === 'error' ? 'alert' : 'status');
+    t.setAttribute('aria-live', opts.tone === 'error' ? 'assertive' : 'polite');
+    var iconBox = el('span', 'sb-toast-icon');
+    iconBox.appendChild(icon(opts.icon || 'search'));
+    var text = el('div', 'sb-toast-text');
+    add(text, el('strong', 'sb-toast-title', title), el('span', 'sb-toast-message', message));
+    add(t, iconBox, text);
+    document.body.appendChild(t);
+    window.setTimeout(function () { if (t.parentNode) { t.remove(); } }, 2400);
+  }
+
+  function searchValue(obj, key) { return str(obj && obj[key]) || ''; }
+
+  function searchEventKey(e) {
+    return str(e.id) || (searchValue(e, 'start_at') + '|' + searchValue(e, 'subject'));
+  }
+
+  // 絞り込みパネルに出す件数だけを view から数える。
+  // 検索そのものは /api/search（FTS5 索引）に任せ、ここでは一致判定をしない。
+  function searchFacets(d) {
+    var docs = [];
+    objects(d && d.threads).forEach(function (t) {
+      var key = 'mail:' + str(t.id);
+      docs.push({
+        type: 'mail', key: key, id: str(t.id), title: str(t.subject) || '(件名なし)',
+        excerpt: str(t.excerpt), fields: {
+          subject: searchValue(t, 'subject'), excerpt: searchValue(t, 'excerpt'),
+          sender: searchValue(t, 'sender_email') + ' ' + searchValue(t, 'last_from'),
+          folder: searchValue(t, 'folder_path'), category: searchValue(t, 'category'),
+          ticket: objects(t.ticket_refs).join(' '), due: searchValue(t, 'due')
+        }
+      });
+    });
+    [['brief', d && d.brief], ['weekly', d && d.weekly]].forEach(function (pair) {
+      var section = isObj(pair[1]) ? pair[1] : {};
+      objects(section.bullets).forEach(function (b, index) {
+        docs.push({
+          type: pair[0], key: pair[0] + ':' + index,
+          id: pair[0] + ':' + index,
+          title: KIND[b.kind] || '要約', excerpt: str(b.text),
+          fields: {
+            subject: KIND[b.kind] || '', excerpt: searchValue(b, 'text'),
+            sender: '', folder: '', category: KIND[b.kind] || '',
+            ticket: '', due: ''
+          }
+        });
+      });
+    });
+    objects(d && d.splits).forEach(function (s) {
+      objects(s.topics).forEach(function (t, index) {
+        var key = 'split:' + str(s.thread_id) + ':' + index;
+        docs.push({
+          type: 'split', key: key, id: key,
+          title: str(t.title) || '分割候補', excerpt: str(t.excerpt),
+          fields: {
+            subject: searchValue(t, 'title'), excerpt: searchValue(t, 'excerpt'),
+            sender: '', folder: '', category: KIND[t.kind] || '',
+            ticket: objects(t.ticket_candidates).join(' '), due: searchValue(t, 'due_hint')
+          }
+        });
+      });
+    });
+    var sched = isObj(d && d.schedule) ? d.schedule : {};
+    var events = objects(sched.today && sched.today.events);
+    objects(sched.week).forEach(function (day) {
+      events = events.concat(objects(day.events));
+    });
+    events.forEach(function (e) {
+      var key = 'schedule:' + searchEventKey(e);
+      docs.push({
+        type: 'schedule', key: key, id: key,
+        title: str(e.subject) || '予定', excerpt: str(e.location),
+        fields: {
+          subject: searchValue(e, 'subject'), excerpt: searchValue(e, 'location'),
+          sender: '', folder: '', category: '', ticket: objects(e.ticket_refs).join(' '),
+          due: searchValue(e, 'start_at')
+        }
+      });
+    });
+    return docs;
+  }
+
+  function searchMatchBadge(matched) {
+    var badge = el('span', 'sb-search-match');
+    var fields = Array.isArray(matched) ? matched : [];
+    if (!fields.length) {
+      add(badge, el('span', 'sb-search-field', '一致'));
+      return badge;
+    }
+    fields.slice(0, 3).forEach(function (field) {
+      var chip = el('span', 'sb-search-field');
+      add(chip, icon(SEARCH_FIELD_ICON[field] || 'file'), el('span', null, SEARCH_FIELD_LABEL[field]));
+      badge.appendChild(chip);
+    });
+    if (fields.length > 3) {
+      add(badge, el('span', 'sb-search-field', '+' + (fields.length - 3)));
+    }
+    return badge;
+  }
+
+  function searchHeaderFor(node) {
+    if (node.classList.contains('sb-card')) { return node.querySelector('.sb-card-top'); }
+    if (node.classList.contains('sb-bullet')) { return node.querySelector('summary'); }
+    if (node.classList.contains('sb-topic')) { return node.querySelector('.sb-topic-meta'); }
+    if (node.classList.contains('sb-sched2-event')) { return node.querySelector('.sb-sched2-eventline'); }
+    if (node.classList.contains('sb-lens-item')) { return node.querySelector('.sb-lens-line'); }
+    if (node.classList.contains('sb-action')) { return node.querySelector('.sb-action-top'); }
+    if (node.classList.contains('sb-hidden-item')) { return node.querySelector('.sb-hidden-body'); }
+    return node.querySelector('summary') || node;
+  }
+
+  function searchAtText(value) {
+    var text = mdhm(value);
+    return text === DASH ? '' : text;
+  }
+
+  function searchResultMarks(hit) {
+    var items = [];
+    if (hit.kind === 'mail' || hit.kind === 'split') {
+      var at = searchAtText(hit.at);
+      if (at) {
+        items.push({
+          icon: hit.kind === 'split' ? 'inbox' : 'clock',
+          text: (hit.kind === 'split' ? '受信 ' : '更新 ') + at,
+          short: at,
+          cls: ''
+        });
+      }
+    } else if (hit.kind === 'schedule') {
+      var start = searchAtText(hit.at);
+      if (start) {
+        items.push({ icon: 'calendar', text: '開始 ' + start, short: start, cls: '' });
+      }
+    }
+    var due = searchAtText(hit.due);
+    if (hit.kind !== 'schedule' && due) {
+      var left = dayDiff(LAST_DATA && LAST_DATA.as_of, hit.due);
+      items.push({
+        icon: 'calendar',
+        text: '期限 ' + due,
+        short: due,
+        cls: left !== null && left < 0 ? ' is-late' : left !== null && left <= 2 ? ' is-warn' : ''
+      });
+    }
+    if (!items.length) { return null; }
+    var box = el('div', 'sb-search-hit-marks');
+    items.forEach(function (item) {
+      var node = el('span', 'sb-search-hit-mark' + (item.cls || ''));
+      node.title = item.text;
+      node.setAttribute('role', 'img');
+      node.setAttribute('aria-label', item.text);
+      node.appendChild(icon(item.icon));
+      var label = el('span', 'sb-search-hit-mark-label', item.short);
+      label.setAttribute('aria-hidden', 'true');
+      node.appendChild(label);
+      box.appendChild(node);
+    });
+    return box;
+  }
+
+  function searchThreadById(threadId) {
+    var found = null;
+    function scan(list) {
+      objects(list).forEach(function (thread) {
+        if (!found && (str(thread.id) === str(threadId) || str(thread.thread_id) === str(threadId))) {
+          found = thread;
+        }
+      });
+    }
+    scan(LAST_DATA && LAST_DATA.threads);
+    if (!found && isObj(LAST_DATA && LAST_DATA.hidden)) {
+      scan(LAST_DATA.hidden.threads);
+    }
+    return found;
+  }
+
+  function searchThreadId(hit) {
+    var key = str(hit.id) || str(hit.key);
+    return key.indexOf('mail:') === 0 ? key.slice(5) : key;
+  }
+
+  function searchResultCard(hit) {
+    var type = SEARCH_TYPE[hit.kind] || SEARCH_TYPE.mail;
+    var card = el('article', 'sb-search-hit');
+    var head = el('div', 'sb-search-hit-head');
+    var typeBox = el('span', 'sb-search-hit-type');
+    add(typeBox, icon(type.icon), el('span', null, type.label));
+    head.appendChild(typeBox);
+    if (hit.hidden === true) {
+      var hiddenChip = el('span', 'sb-chip is-done', '完了・非表示');
+      hiddenChip.title = '完了または非表示にしたメールです。HIDDEN から戻せます。';
+      head.appendChild(hiddenChip);
+    }
+    head.appendChild(searchMatchBadge(strings(hit.matched)));
+    card.appendChild(head);
+    var marks = searchResultMarks(hit);
+    if (marks) { card.appendChild(marks); }
+
+    var titleRow = el('div', 'sb-search-hit-title-row');
+    titleRow.appendChild(el('h3', 'sb-search-hit-title', show(hit.title || hit.subject)));
+    if (hit.kind === 'mail') {
+      var threadId = searchThreadId(hit);
+      var thread = searchThreadById(threadId);
+      var hidden = hit.hidden === true || !!(thread && thread.hidden === true);
+      var actions = el('div', 'sb-search-hit-actions');
+      var detail = el('button', 'sb-btn is-compact');
+      detail.type = 'button';
+      add(detail, icon('file'), el('span', 'sb-search-hit-action-label', '詳細を開く'));
+      detail.setAttribute('aria-label', '詳細を開く');
+      detail.title = hidden
+        ? '非表示のメールです。HIDDEN で戻すとカードを開けます。'
+        : 'このメールのカードを開く';
+      if (hidden) {
+        detail.disabled = true;
+      } else {
+        detail.addEventListener('click', function () {
+          if (!revealThread(threadId)) {
+            toast('詳細を開く', 'カードを表示できませんでした。一覧を更新してください。', { tone: 'error' });
+          }
+        });
+      }
+      var action = thread && isObj(thread.local_action) ? thread.local_action : null;
+      var canOpen = !!(action && action.kind === 'open_mail' && typeof window.SB_OPEN_MAIL === 'function');
+      var open = el('button', 'sb-btn is-compact');
+      open.type = 'button';
+      add(open, icon('external'), el('span', 'sb-search-hit-action-label', 'Outlook で開く'));
+      open.setAttribute('aria-label', 'Outlook で開く');
+      open.title = canOpen
+        ? 'Outlook でメールを開く'
+        : 'Outlook で開けるメールが見つかりません。詳細を開いて確認してください。';
+      if (canOpen) {
+        open.addEventListener('click', function () { window.SB_OPEN_MAIL(action); });
+      } else {
+        open.disabled = true;
+      }
+      add(actions, detail, open);
+      titleRow.appendChild(actions);
+    }
+    card.appendChild(titleRow);
+    if (str(hit.excerpt)) {
+      card.appendChild(el('p', 'sb-search-hit-excerpt', show(hit.excerpt)));
+    }
+    return card;
+  }
+
+  function searchDomKeys() {
+    var keys = {};
+    Array.prototype.forEach.call(document.querySelectorAll('[data-search-key]'), function (node) {
+      keys[node.getAttribute('data-search-key')] = true;
+    });
+    return keys;
+  }
+
+  function renderSearchOffscreen(hits, page, total, size) {
+    var box = document.getElementById('sb-search-offscreen');
+    if (!box) { return; }
+    var list = box.querySelector('.sb-search-list');
+    if (!list) { return; }
+    while (list.firstChild) { list.removeChild(list.firstChild); }
+    hits.forEach(function (hit) { list.appendChild(searchResultCard(hit)); });
+    var count = box.querySelector('[data-search-count]');
+    if (count) { count.textContent = String(total); }
+    var empty = box.querySelector('[data-search-empty]');
+    if (empty) { empty.hidden = hits.length > 0; }
+    box.hidden = total === 0;
+    if (!SEARCH_PAGER) { return; }
+    var pages = Math.max(1, Math.ceil(total / size));
+    var safePage = Math.min(Math.max(0, page), pages - 1);
+    var start = safePage * size;
+    var end = Math.min(total, start + hits.length);
+    updatePageNav(SEARCH_PAGER, safePage, pages, total, start, end);
+    SEARCH_PAGER.nav.hidden = total === 0 || pages <= 1;
+  }
+
+  function searchHiddenTray(hits) {
+    var tray = document.querySelector('.sb-hidden');
+    if (!tray) { return; }
+    var det = tray.querySelector('details');
+    if (!det) { return; }
+    var domKeys = searchDomKeys();
+    var anyHidden = hits.some(function (hit) {
+      var key = str(hit.key) || str(hit.id) || '';
+      return hit.hidden === true && key && domKeys[key];
+    });
+    if (anyHidden) {
+      if (SEARCH_HIDDEN_OPEN === null) { SEARCH_HIDDEN_OPEN = det.open; }
+      det.open = true;
+    } else if (SEARCH_HIDDEN_OPEN !== null) {
+      det.open = SEARCH_HIDDEN_OPEN;
+      SEARCH_HIDDEN_OPEN = null;
+    }
+  }
+
+  function restoreSearchHiddenTray() {
+    if (SEARCH_HIDDEN_OPEN === null) { return; }
+    var det = document.querySelector('.sb-hidden details');
+    if (det) { det.open = SEARCH_HIDDEN_OPEN; }
+    SEARCH_HIDDEN_OPEN = null;
+  }
+
+  function panelFilterFlag(panel) {
+    var head = panel.querySelector('.sb-panel-head');
+    if (!head) { return null; }
+    var flag = head.querySelector('.sb-filter-flag');
+    if (flag) { return flag; }
+    flag = el('span', 'sb-filter-flag');
+    add(flag, icon('filter'), el('span', null, 'フィルタ中'));
+    var count = head.querySelector('[data-search-count]');
+    if (count) { head.insertBefore(flag, count); } else { head.appendChild(flag); }
+    return flag;
+  }
+
+  function renderSearchState(panel, active, total) {
+    var on = !!active && total > 0;
+    var flag = panel.querySelector('.sb-filter-flag');
+    if (on && !flag) { flag = panelFilterFlag(panel); }
+    if (flag) { flag.hidden = !on; }
+    panel.classList.toggle('is-search-filtered', on);
+  }
+
+  function applyPanelSearchContent(panel, active, visible) {
+    var name = panel.getAttribute('data-search-panel');
+    if (name === 'schedule') {
+      var body = panel.querySelector('.sb-sched2-body');
+      if (body) { body.hidden = !!active && visible === 0; }
+      return;
+    }
+    if (name === 'split') {
+      Array.prototype.forEach.call(panel.querySelectorAll('.sb-splititem'), function (item) {
+        var hasTopic = false;
+        Array.prototype.forEach.call(item.querySelectorAll('.sb-topic'), function (topic) {
+          if (!topic.hidden) { hasTopic = true; }
+        });
+        item.hidden = !!active && !hasTopic;
+      });
+    }
+  }
+
+  function applySearchFilter(hits) {
+    var byKey = {};
+    hits.forEach(function (hit) {
+      var key = str(hit.key) || str(hit.id) || '';
+      if (key) { byKey[key] = hit.matched || []; }
+    });
+    Array.prototype.forEach.call(document.querySelectorAll('[data-search-key]'), function (node) {
+      var matched = byKey[node.getAttribute('data-search-key')];
+      node.hidden = !matched;
+      var old = node.querySelector('.sb-search-match');
+      if (old) { old.remove(); }
+      if (!matched || !matched.length) { return; }
+      var host = searchHeaderFor(node);
+      if (!host) { return; }
+      var badge = searchMatchBadge(matched);
+      var caret = null;
+      Array.prototype.forEach.call(host.children, function (child) {
+        if (child.classList && child.classList.contains('sb-caret')) { caret = child; }
+      });
+      if (caret && !host.classList.contains('sb-card-top')) { host.insertBefore(badge, caret); } else { host.appendChild(badge); }
+    });
+    var panelCounts = {};
+    Array.prototype.forEach.call(document.querySelectorAll('[data-search-panel]'), function (panel) {
+      var count = panel.querySelector('[data-search-count]');
+      var empty = panel.querySelector('[data-search-empty]');
+      var nodes = panel.querySelectorAll('[data-search-key]');
+      var visible = 0;
+      Array.prototype.forEach.call(nodes, function (node) {
+        if (!node.hidden) { visible += 1; }
+      });
+      var name = panel.getAttribute('data-search-panel');
+      if (name) { panelCounts[name] = visible; }
+      if (count) {
+        if (!count.hasAttribute('data-search-original')) {
+          count.setAttribute('data-search-original', count.textContent);
+        }
+        count.textContent = String(visible);
+      }
+      if (empty) { empty.hidden = visible > 0; }
+      renderSearchState(panel, true, nodes.length);
+      applyPanelSearchContent(panel, true, visible);
+    });
+    if (SEARCH_QUERY) {
+      clientEvent('search_filter', { panels: panelCounts, total: hits.length });
+    }
+    searchHiddenTray(hits);
+  }
+
+  function clearSearchFilter() {
+    Array.prototype.forEach.call(document.querySelectorAll('[data-search-key]'), function (node) {
+      node.hidden = false;
+      var badge = node.querySelector('.sb-search-match');
+      if (badge) { badge.remove(); }
+    });
+    Array.prototype.forEach.call(document.querySelectorAll('[data-search-panel]'), function (panel) {
+      var count = panel.querySelector('[data-search-count]');
+      if (count && count.hasAttribute('data-search-original')) {
+        count.textContent = count.getAttribute('data-search-original');
+        count.removeAttribute('data-search-original');
+      }
+      var empty = panel.querySelector('[data-search-empty]');
+      if (empty) { empty.hidden = true; }
+      renderSearchState(panel, false, 0);
+      applyPanelSearchContent(panel, false, 0);
+    });
+    var box = document.getElementById('sb-search-offscreen');
+    if (box) {
+      var list = box.querySelector('.sb-search-list');
+      if (list) {
+        while (list.firstChild) { list.removeChild(list.firstChild); }
+      }
+      var countEl = box.querySelector('[data-search-count]');
+      if (countEl) { countEl.textContent = '0'; }
+      box.hidden = true;
+    }
+    restoreSearchHiddenTray();
+    SEARCH_PAGE = 0;
+    SEARCH_TOTAL = 0;
+    if (SEARCH_PAGER) { SEARCH_PAGER.nav.hidden = true; }
+  }
+
+  function searchStatus(text, tone) {
+    var node = document.getElementById('sb-search-status');
+    if (!node) { return; }
+    var value = str(text) || '';
+    var label = node.querySelector('.sb-search-status-text');
+    if (label) { label.textContent = value; } else { node.textContent = value; }
+    node.hidden = !value;
+    node.classList.toggle('is-nogo', tone === 'error');
+    var clear = node.querySelector('.sb-search-status-clear');
+    if (clear) { clear.hidden = !SEARCH_QUERY; }
+  }
+
+  function cancelSearch() {
+    if (SEARCH_TIMER) { window.clearTimeout(SEARCH_TIMER); SEARCH_TIMER = null; }
+    if (SEARCH_CONTROLLER) {
+      SEARCH_CONTROLLER.abort();
+      SEARCH_CONTROLLER = null;
+    }
+    SEARCH_SEQ += 1;
+  }
+
+  function searchQueryParams() {
+    var scopes = [];
+    SEARCH_SCOPES_META.forEach(function (meta) {
+      if (SEARCH_SCOPES[meta.key] !== false) { scopes.push(meta.key); }
+    });
+    var fields = [];
+    Object.keys(SEARCH_FIELD_LABEL).forEach(function (field) {
+      if (SEARCH_FIELDS[field] !== false) { fields.push(field); }
+    });
+    return { scopes: scopes, fields: fields };
+  }
+
+  function runSearch(text, announce, page) {
+    var seq = SEARCH_SEQ + 1;
+    SEARCH_SEQ = seq;
+    if (SEARCH_CONTROLLER) { SEARCH_CONTROLLER.abort(); }
+    var controller = typeof window.AbortController === 'function'
+      ? new window.AbortController()
+      : null;
+    SEARCH_CONTROLLER = controller;
+    var requestedPage = Math.max(0, num(page) || 0);
+    if (SEARCH_TOTAL > 0) {
+      var maxPage = Math.max(0, Math.ceil(SEARCH_TOTAL / SEARCH_PAGE_SIZE) - 1);
+      requestedPage = Math.min(requestedPage, maxPage);
+    }
+    var selected = searchQueryParams();
+    var url = '/api/search?q=' + encodeURIComponent(text)
+      + '&limit=' + SEARCH_PAGE_SIZE
+      + '&offset=' + (requestedPage * SEARCH_PAGE_SIZE)
+      + '&scopes=' + encodeURIComponent(selected.scopes.join(','))
+      + '&fields=' + encodeURIComponent(selected.fields.join(','))
+      + '&sort=' + encodeURIComponent(SEARCH_SORT);
+    var options = { headers: { Accept: 'application/json' } };
+    if (controller) { options.signal = controller.signal; }
+    searchStatus('検索中…');
+    window.fetch(url, options)
+      .then(function (response) {
+        if (!response.ok) { throw new Error('search_failed'); }
+        return response.json();
+      })
+      .then(function (data) {
+        if (seq !== SEARCH_SEQ) { return; }
+        SEARCH_CONTROLLER = null;
+        if (!data || data.state === 'error') { throw new Error('search_failed'); }
+        var pageHits = objects(data.results);
+        var total = num(data.total);
+        if (total === null) { total = num(data.count); }
+        if (total === null) { total = pageHits.length; }
+        SEARCH_TOTAL = total;
+        var pages = Math.max(1, Math.ceil(total / SEARCH_PAGE_SIZE));
+        var safePage = Math.min(requestedPage, pages - 1);
+        if (safePage !== requestedPage) {
+          runSearch(text, announce, safePage);
+          return;
+        }
+        SEARCH_PAGE = safePage;
+        var keys = strings(data.keys);
+        var allHits = pageHits;
+        if (keys.length && data.keys_truncated !== true) {
+          var pageByKey = {};
+          pageHits.forEach(function (hit) {
+            var key = str(hit.key) || str(hit.id) || '';
+            if (key) { pageByKey[key] = hit; }
+          });
+          var seen = {};
+          allHits = keys.map(function (key) {
+            seen[key] = true;
+            return pageByKey[key] || { key: key, matched: [] };
+          });
+          pageHits.forEach(function (hit) {
+            var key = str(hit.key) || str(hit.id) || '';
+            if (key && !seen[key]) {
+              seen[key] = true;
+              allHits.push(hit);
+            }
+          });
+        }
+        applySearchFilter(allHits);
+        renderSearchOffscreen(pageHits, safePage, total, SEARCH_PAGE_SIZE);
+        if (data.state === 'empty') {
+          searchStatus('検索の準備中です。');
+          return;
+        }
+        if (data.keys_truncated === true) {
+          searchStatus('一致が多いため、表示中の結果だけを絞り込んでいます。');
+        } else {
+          searchStatus('検索中「' + text + '」 一致 ' + total + '件');
+        }
+      })
+      .catch(function (error) {
+        if (seq !== SEARCH_SEQ) { return; }
+        if (error && error.name === 'AbortError') { return; }
+        SEARCH_CONTROLLER = null;
+        searchStatus('検索できませんでした。もう一度お試しください。', 'error');
+      });
+  }
+
+  function executeSearch(query, immediate) {
+    if (SEARCH_COMPOSING) { return; }
+    var text = (str(query) || '').trim();
+    SEARCH_PAGE = 0;
+    SEARCH_TOTAL = 0;
+    SEARCH_QUERY = text;
+    if (!text) {
+      cancelSearch();
+      SEARCH_RENDERED = false;
+      clearSearchFilter();
+      searchStatus('');
+      return;
+    }
+    if (!SEARCH_RENDERED) {
+      SEARCH_RENDERED = true;
+      SEARCH_ANNOUNCE = !immediate;
+      render(LAST_DATA);
+      var input = document.getElementById('sb-search-input');
+      if (input) {
+        input.focus();
+        if (typeof input.setSelectionRange === 'function') {
+          input.setSelectionRange(input.value.length, input.value.length);
+        }
+      }
+      return;
+    }
+    var selected = searchQueryParams();
+    if (!selected.scopes.length) {
+      cancelSearch();
+      clearSearchFilter();
+      searchStatus('検索対象を1つ以上選んでください');
+      return;
+    }
+    if (immediate) {
+      if (SEARCH_TIMER) { window.clearTimeout(SEARCH_TIMER); SEARCH_TIMER = null; }
+      runSearch(text, false);
+      return;
+    }
+    if (SEARCH_TIMER) { window.clearTimeout(SEARCH_TIMER); }
+    SEARCH_TIMER = window.setTimeout(function () {
+      SEARCH_TIMER = null;
+      runSearch(SEARCH_QUERY, true);
+    }, 200);
+  }
+
+  function resetSearch() {
+    var input = document.getElementById('sb-search-input');
+    if (input) { input.value = ''; }
+    SEARCH_QUERY = '';
+    SEARCH_RENDERED = false;
+    SEARCH_HIDDEN_OPEN = null;
+    cancelSearch();
+    clearSearchFilter();
+    searchStatus('');
+    render(LAST_DATA);
+    var next = document.getElementById('sb-search-input');
+    if (next) { next.focus(); }
+  }
+
+  function searchBar() {
+    var form = el('form', 'sb-searchbar');
+    form.setAttribute('role', 'search');
+    var docs = searchFacets(LAST_DATA);
+    var typeCount = {};
+    var fieldCount = {};
+    docs.forEach(function (doc) {
+      typeCount[doc.type] = (typeCount[doc.type] || 0) + 1;
+      Object.keys(SEARCH_FIELD_LABEL).forEach(function (field) {
+        if (str(doc.fields[field])) { fieldCount[field] = (fieldCount[field] || 0) + 1; }
+      });
+    });
+    var hiddenData = isObj(LAST_DATA && LAST_DATA.hidden) ? LAST_DATA.hidden : {};
+    var hiddenIds = {};
+    var hiddenCount = 0;
+    objects(LAST_DATA && LAST_DATA.threads).forEach(function (t) {
+      if (t.hidden !== true) { return; }
+      var id = str(t.id);
+      if (id) { hiddenIds[id] = true; }
+      hiddenCount += 1;
+    });
+    objects(hiddenData.threads).forEach(function (t) {
+      var id = str(t.thread_id) || str(t.id);
+      if (!id || hiddenIds[id]) { return; }
+      hiddenIds[id] = true;
+      hiddenCount += 1;
+    });
+    typeCount.hidden = hiddenCount;
+
+    var fieldBox = el('div', 'sb-search-input-wrap');
+    var leading = icon('search');
+    leading.setAttribute('class', 'sb-ico sb-search-leading');
+    var input = el('input', 'sb-search-input');
+    input.id = 'sb-search-input';
+    input.type = 'search';
+    input.value = SEARCH_QUERY;
+    input.placeholder = 'メール・要約・予定を検索';
+    input.setAttribute('aria-label', '検索');
+    input.autocomplete = 'off';
+    var clear = el('button', 'sb-search-clear');
+    clear.type = 'button';
+    clear.title = '検索語を消す';
+    clear.setAttribute('aria-label', '検索語を消す');
+    clear.appendChild(icon('close'));
+    clear.hidden = !input.value;
+    add(fieldBox, leading, input, clear);
+    form.appendChild(fieldBox);
+    input.title = '空白で絞り込み、OR でいずれか、-語 で除外します。';
+    input.setAttribute('aria-description', input.title);
+
+    var opts = el('details', 'sb-search-opts');
+    opts.setAttribute('data-state-key', 'search-options');
+    var sum = el('summary', 'sb-search-filter');
+    sum.title = '絞り込み';
+    sum.setAttribute('aria-label', '絞り込み');
+    var badge = el('span', 'sb-search-badge');
+    badge.hidden = true;
+    add(sum, icon('filter'), badge);
+    opts.appendChild(sum);
+    var body = el('div', 'sb-search-opt-body');
+    var actions = el('div', 'sb-search-actions');
+    var all = el('button', 'sb-live-btn', 'すべて選択');
+    all.type = 'button';
+    var defaults = el('button', 'sb-live-btn', '既定に戻す');
+    defaults.type = 'button';
+    add(actions, all, defaults);
+    body.appendChild(actions);
+
+    var scopeChecks = {};
+    var scopeGroup = el('section', 'sb-search-opt-section');
+    scopeGroup.appendChild(el('h4', 'sb-search-opt-title', 'パネル'));
+    var scopeGrid = el('div', 'sb-search-opt-grid');
+    SEARCH_SCOPES_META.forEach(function (meta) {
+      var l = el('label', 'sb-search-option');
+      var cb = el('input');
+      cb.type = 'checkbox';
+      cb.checked = SEARCH_SCOPES[meta.key] !== false;
+      cb.setAttribute('aria-label', meta.label);
+      var ic = icon(meta.icon);
+      ic.setAttribute('class', 'sb-ico sb-search-option-icon');
+      var count = el('span', 'sb-search-option-count', String(typeCount[meta.key] || 0));
+      add(l, cb, ic, el('span', 'sb-search-option-label', meta.label), count);
+      cb.addEventListener('change', function () {
+        SEARCH_SCOPES[meta.key] = cb.checked;
+        refresh();
+        executeSearch(SEARCH_QUERY, true);
+      });
+      scopeChecks[meta.key] = cb;
+      scopeGrid.appendChild(l);
+    });
+    scopeGroup.appendChild(scopeGrid);
+    body.appendChild(scopeGroup);
+
+    var fieldGroup = el('section', 'sb-search-opt-section');
+    fieldGroup.appendChild(el('h4', 'sb-search-opt-title', '項目'));
+    var fieldGrid = el('div', 'sb-search-opt-grid');
+    var fieldChecks = {};
+    Object.keys(SEARCH_FIELD_LABEL).forEach(function (field) {
+      var l = el('label', 'sb-search-option');
+      var cb = el('input');
+      cb.type = 'checkbox';
+      cb.checked = SEARCH_FIELDS[field] !== false;
+      cb.setAttribute('aria-label', SEARCH_FIELD_LABEL[field]);
+      var ic = icon(SEARCH_FIELD_ICON[field] || 'file');
+      ic.setAttribute('class', 'sb-ico sb-search-option-icon');
+      var count = el('span', 'sb-search-option-count', String(fieldCount[field] || 0));
+      add(l, cb, ic, el('span', 'sb-search-option-label', SEARCH_FIELD_LABEL[field]), count);
+      cb.addEventListener('change', function () {
+        SEARCH_FIELDS[field] = cb.checked;
+        refresh();
+        executeSearch(SEARCH_QUERY, true);
+      });
+      fieldChecks[field] = cb;
+      fieldGrid.appendChild(l);
+    });
+    fieldGroup.appendChild(fieldGrid);
+    body.appendChild(fieldGroup);
+
+    var footer = el('div', 'sb-search-actions sb-search-actions-foot');
+    var close = el('button', 'sb-live-btn', '閉じる');
+    close.type = 'button';
+    close.addEventListener('click', function () {
+      opts.open = false;
+      sum.focus();
+    });
+    footer.appendChild(close);
+    body.appendChild(footer);
+    opts.appendChild(body);
+    form.appendChild(opts);
+
+    var status = el('div', 'sb-search-status');
+    status.id = 'sb-search-status';
+    status.setAttribute('role', 'status');
+    status.setAttribute('aria-live', 'polite');
+    status.hidden = true;
+    var statusIcon = el('span', 'sb-search-status-icon');
+    statusIcon.appendChild(icon('search'));
+    var statusText = el('p', 'sb-search-status-text');
+    var statusClear = el('button', 'sb-search-status-clear', '検索を消す');
+    statusClear.type = 'button';
+    statusClear.title = '検索語を消して、すべての項目を戻す';
+    statusClear.addEventListener('click', resetSearch);
+    add(status, statusIcon, statusText, statusClear);
+    form.appendChild(status);
+
+    var active = el('div', 'sb-search-active');
+    form.appendChild(active);
+
+    function setAll() {
+      SEARCH_SCOPES_META.forEach(function (meta) {
+        SEARCH_SCOPES[meta.key] = true;
+        scopeChecks[meta.key].checked = true;
+      });
+      Object.keys(SEARCH_FIELD_LABEL).forEach(function (field) {
+        SEARCH_FIELDS[field] = true;
+        fieldChecks[field].checked = true;
+      });
+      refresh();
+      executeSearch(SEARCH_QUERY, true);
+    }
+    all.addEventListener('click', setAll);
+    defaults.addEventListener('click', setAll);
+
+    function restore(key, kind) {
+      if (kind === 'scope') {
+        SEARCH_SCOPES[key] = true;
+        scopeChecks[key].checked = true;
+      } else {
+        SEARCH_FIELDS[key] = true;
+        fieldChecks[key].checked = true;
+      }
+      refresh();
+      executeSearch(SEARCH_QUERY, true);
+    }
+
+    function chip(iconName, label, key, kind) {
+      var b = el('button', 'sb-search-active-chip');
+      b.type = 'button';
+      b.title = label + 'を検索対象に戻す';
+      b.setAttribute('aria-label', label + 'を検索対象に戻す');
+      add(b, icon(iconName), el('span', null, label + 'を除外'), icon('close'));
+      b.addEventListener('click', function () { restore(key, kind); });
+      return b;
+    }
+
+    function refresh() {
+      var excluded = 0;
+      SEARCH_SCOPES_META.forEach(function (meta) {
+        if (SEARCH_SCOPES[meta.key] === false) { excluded++; }
+      });
+      Object.keys(SEARCH_FIELD_LABEL).forEach(function (fieldKey) {
+        if (SEARCH_FIELDS[fieldKey] === false) { excluded++; }
+      });
+      badge.textContent = String(excluded);
+      badge.hidden = excluded === 0;
+      var label = excluded ? '絞り込み（' + excluded + '件を除外）' : '絞り込み';
+      sum.title = label;
+      sum.setAttribute('aria-label', label);
+      while (active.firstChild) { active.removeChild(active.firstChild); }
+      SEARCH_SCOPES_META.forEach(function (meta) {
+        if (SEARCH_SCOPES[meta.key] === false) {
+          active.appendChild(chip(meta.icon, meta.label, meta.key, 'scope'));
+        }
+      });
+      Object.keys(SEARCH_FIELD_LABEL).forEach(function (fieldKey) {
+        if (SEARCH_FIELDS[fieldKey] === false) {
+          active.appendChild(chip(SEARCH_FIELD_ICON[fieldKey] || 'file', SEARCH_FIELD_LABEL[fieldKey], fieldKey, 'field'));
+        }
+      });
+      active.hidden = !active.firstChild;
+    }
+
+    function syncClear() { clear.hidden = !input.value; }
+    input.addEventListener('compositionstart', function () {
+      SEARCH_COMPOSING = true;
+      SEARCH_DEFERRED = 0;
+      if (SEARCH_TIMER) { window.clearTimeout(SEARCH_TIMER); SEARCH_TIMER = null; }
+    });
+    input.addEventListener('compositionend', function () {
+      SEARCH_COMPOSING = false;
+      var deferred = SEARCH_DEFERRED;
+      SEARCH_DEFERRED = 0;
+      clientEvent('search_ime', { composition_guard: true, search_deferred: deferred });
+      executeSearch(input.value, false);
+    });
+    input.addEventListener('input', function (event) {
+      syncClear();
+      if (SEARCH_COMPOSING || (event && event.isComposing)) {
+        SEARCH_DEFERRED += 1;
+        return;
+      }
+      executeSearch(input.value, false);
+    });
+    clear.addEventListener('click', function () {
+      syncClear();
+      resetSearch();
+    });
+    form.addEventListener('submit', function (ev) {
+      ev.preventDefault();
+      executeSearch(input.value, true);
+    });
+    refresh();
+    return form;
+  }
+
 
   function roleSelect(value, onChange) {
     var select = el('select', 'sb-settings-select');
@@ -657,7 +1747,7 @@
         del.appendChild(icon('trash'));
         del.addEventListener('click', function () {
           draft.categories = draft.categories.filter(function (x) { return x.id !== item.id; });
-          settingsMessage = '「' + item.label + '」を削除しました。保存すると、この分類のメールは不明になります。';
+          settingsMessage = '「' + item.label + '」を削除しました。保存すると、この分類だったメールは「不明」になります。';
           settingsError = '';
           render(LAST_DATA);
         });
@@ -681,19 +1771,19 @@
     addButton.addEventListener('click', function () {
       var label = addName.value.trim();
       if (!label) {
-        settingsError = '分類の名前を入れてください。';
+        settingsError = '分類の名前を入力してください。';
         settingsMessage = '';
         render(LAST_DATA);
         return;
       }
       if (draft.categories.length >= 12) {
-        settingsError = '分類は12個までです。';
+        settingsError = '分類は12個まで追加できます。';
         settingsMessage = '';
         render(LAST_DATA);
         return;
       }
       if (draft.categories.some(function (x) { return x.label === label; })) {
-        settingsError = '同じ名前の分類があります。';
+        settingsError = '同じ名前の分類がすでにあります。';
         settingsMessage = '';
         render(LAST_DATA);
         return;
@@ -743,7 +1833,18 @@
     time.appendChild(models);
     panel.appendChild(time);
 
-    if (settingsError) { panel.appendChild(el('p', 'sb-settings-error', settingsError)); }
+    if (settingsError) {
+      var errorNode = el('div', 'sb-settings-error', settingsError);
+      errorNode.setAttribute('role', 'alert');
+      if (settingsErrorCode && settingsError === settingsErrorWithCode) {
+        var detail = el('details', 'sb-settings-error-detail');
+        detail.setAttribute('data-state-key', 'settings:error-detail');
+        detail.appendChild(el('summary', null, '詳細'));
+        detail.appendChild(el('code', null, settingsErrorCode));
+        errorNode.appendChild(detail);
+      }
+      panel.appendChild(errorNode);
+    }
     if (settingsMessage) { panel.appendChild(el('p', 'sb-settings-message', settingsMessage)); }
 
     var foot = el('div', 'sb-settings-foot');
@@ -760,10 +1861,148 @@
     return backdrop;
   }
 
-  function settingsFail(message) {
+  function settingsFail(message, code) {
     settingsError = message;
+    settingsErrorCode = code ? String(code) : '';
+    settingsErrorWithCode = code ? message : '';
     settingsMessage = '';
     render(LAST_DATA);
+  }
+
+  // サーバのエラーコードは、画面の日本語の文にだけ変える。
+  // 未知のコードは「原因が分かりません」と書き、コードは折りたたみに置く。
+  var SETTINGS_ERROR_MESSAGES = {
+    // 設定全体
+    'settings': '設定の形式が正しくありません。画面を更新して、もう一度お試しください。',
+    'bad_request': '送信した設定を読み取れませんでした。画面を更新して、もう一度お試しください。',
+    'unknown': '保存できませんでした。原因が分かりません。画面を更新して、もう一度お試しください。',
+    // 通信
+    'network': '画面とサーバが通信できませんでした。サーバが動いているか確認して、もう一度お試しください。',
+    'timeout': 'サーバの応答が時間内に返りませんでした。少し待って、もう一度お試しください。',
+    // ファイル
+    'PermissionError': '設定ファイルに書き込めませんでした。ファイルが読み取り専用か、権限がありません。保存先の権限を確認してください。',
+    'FileNotFoundError': '設定ファイルの保存先が見つかりませんでした。保存先のフォルダを確認してください。',
+    'NotADirectoryError': '設定ファイルの保存先が正しくありません。保存先のパスを確認してください。',
+    'IsADirectoryError': '設定ファイルの保存先が正しくありません。保存先のパスを確認してください。',
+    'TimeoutError': '設定の保存が時間内に終わりませんでした。少し待って、もう一度お試しください。',
+    'OSError': '設定ファイルを保存できませんでした。他のアプリがファイルを使用しているか、ディスクの空き容量が足りない可能性があります。ファイルを閉じて、空き容量を確認してください。',
+    'IOError': '設定ファイルを保存できませんでした。他のアプリがファイルを使用しているか、ディスクの空き容量が足りない可能性があります。ファイルを閉じて、空き容量を確認してください。',
+    'ConnectionError': '設定ファイルの保存先に接続できませんでした。保存先を確認してください。',
+    // プロンプト
+    'prompts': 'プロンプト設定の形式が正しくありません。画面を更新して、もう一度お試しください。',
+    'prompt_persona': 'プロンプトの人格が不明です。一覧から選び直してください。',
+    'prompt_tasks': 'プロンプトのタスク一覧が正しくありません。画面を更新して、もう一度お試しください。',
+    'prompt_task': 'プロンプトのタスクが正しくありません。画面を更新して、もう一度お試しください。',
+    'prompt_task_id': 'プロンプトのタスク名が不明です。画面を更新して、もう一度お試しください。',
+    'prompt_base': 'プロンプトの基本文が正しくありません。画面を更新して、もう一度お試しください。',
+    'prompt_base_text': 'プロンプトの基本文が空です。文を入れてください。',
+    'prompt_base_length': 'プロンプトの基本文が長すぎます。短くしてください。',
+    'prompt_control': 'プロンプトに使えない制御文字が入っています。除いてください。',
+    'prompt_base_stale': 'プロンプトの基本文が更新されています。画面を更新して、もう一度編集してください。',
+    'prompt_persona_task': 'プロンプトの人格が正しくありません。画面を更新して、もう一度お試しください。',
+    'prompt_persona_mode': 'プロンプトの人格の指定が不明です。既定か独自かを選び直してください。',
+    'prompt_persona_unsupported': 'このタスクでは独自の人格を使えません。既定の人格に戻してください。',
+    'prompt_persona_text': '独自の人格が空です。文を入れてください。',
+    'prompt_persona_length': '独自の人格が長すぎます。短くしてください。',
+    'prompt_extra_length': '追加の指示が長すぎます。短くしてください。',
+    'prompt_aux_length': '継続の指示が長すぎます。短くしてください。',
+    'prompt_total': 'プロンプト全体が長すぎます。基本文か追加の指示を短くしてください。',
+    // 相手分類
+    'identity': '相手分類の形式が正しくありません。画面を更新して、もう一度お試しください。',
+    'identity_match_mode': '一致方式が不明です。ドメインかメールを選んでください。',
+    'identity_email': 'メールアドレスを入れてください。',
+    'identity_email_mode_invalid': 'メール方式のグループに、メールアドレスの形式でない値があります。値を直すか、ドメイン方式に戻してください。',
+    'identity_email_mode_duplicate': 'メール方式のグループに、同じメールアドレスが複数あります。1つにまとめてください。',
+    'identity_domain_duplicate': '同じドメインが複数のグループにあります。1つにまとめてください。',
+    'identity_domain': 'ドメインは英数字と . - で入れてください。メールアドレスを入れたときは、メール方式に切り替えてください。',
+    'identity_label_empty': 'ドメインかメールアドレスに対応するラベルを入れてください。',
+    'identity_label_control': 'ラベルに使えない制御文字が入っています。除いてください。',
+    'identity_label_length': 'ラベルは80文字までです。短くしてください。',
+    'identity_me': '自分のメールアドレスの形式が正しくありません。メールアドレスを確認してください。',
+    'identity_team': '同チームのメールアドレスの形式が正しくありません。メールアドレスを確認してください。',
+    'identity_me_names': '自分の表示名が正しくありません。80文字以内で入れてください。',
+    'identity_team_names': '同チームの表示名が正しくありません。80文字以内で入れてください。',
+    'identity_limit': '相手分類の登録数が多すぎます。不要な行を削除してください。',
+    // 自動整理
+    'organize': '自動整理の設定が正しくありません。画面を更新して、もう一度お試しください。',
+    'organize_enabled': '自動整理のオン・オフを読み取れませんでした。切り替え直してください。',
+    'organize_display': '自動整理の表示方法が不明です。一覧から選び直してください。',
+    'organize_days': '自動整理の日数は1〜30で入れてください。',
+    'organize_interval': '自動整理の間隔は0〜3600秒で入れてください。',
+    'organize_summary': '要約の間隔は0〜86400秒で入れてください。',
+    'organize_diff': '差分の間隔は0〜86400秒で入れてください。',
+    'organize_batch': '一度に処理する件数は1〜50で入れてください。',
+    // 接続
+    'connection': '接続設定の形式が正しくありません。画面を更新して、もう一度お試しください。',
+    'connection_bool': '接続のオン・オフを読み取れませんでした。切り替え直してください。',
+    'connection_port': 'ポート番号は1〜65535で入れてください。',
+    // AI
+    'ai': 'AI 設定の形式が正しくありません。画面を更新して、もう一度お試しください。',
+    'ai_enabled': 'AI のオン・オフを読み取れませんでした。切り替え直してください。',
+    'ai_key_source': 'API キーの保存方法が不明です。環境変数かファイルを選び直してください。',
+    'ai_base_url': 'AI の URL は http:// または https:// で始めてください。',
+    'ai_model': 'モデル ID を入れてください。200文字までです。',
+    'ai_timeout': 'タイムアウトは10〜600秒で入れてください。',
+    'ai_key_env': '環境変数名は英数字と _ で入れてください。',
+    'ai_api_key': 'API キーに使えない文字が入っているか、長すぎます。確認してください。',
+    // ログ
+    'logging': 'ログ設定の形式が正しくありません。画面を更新して、もう一度お試しください。',
+    'logging_days': 'ログの保存日数は1〜3650日で入れてください。',
+    // 分類
+    'categories': '分類の一覧が正しくありません。画面を更新して、もう一度お試しください。',
+    'category': '分類の形式が正しくありません。画面を更新して、もう一度お試しください。',
+    'builtin_label': '既定の分類の名前は変更できません。名前を戻してください。',
+    'builtin_role': '既定の分類の役割は変更できません。役割を戻してください。',
+    'category_label': '分類の名前は1〜24文字で入れてください。',
+    'category_role': '分類の役割が不明です。一覧から選び直してください。',
+    'category_id': '分類の ID が正しくありません。画面を更新して、もう一度お試しください。',
+    'category_duplicate': '同じ分類が重なっています。1つにまとめてください。',
+    'category_label_duplicate': '同じ名前の分類があります。別の名前にしてください。',
+    'category_builtin_missing': '既定の分類が足りません。画面を更新して、もう一度お試しください。',
+    'category_limit': '分類は12個までです。不要な分類を削除してください。',
+    // 勤務時間と工数
+    'workday': '勤務時間の形式が正しくありません。画面を更新して、もう一度お試しください。',
+    'workday_time': '勤務時間は HH:MM の形式で入れてください。',
+    'workday_order': '勤務時間は、開始時刻を終了時刻より前にしてください。',
+    'effort_models': '工数モデルの一覧が正しくありません。画面を更新して、もう一度お試しください。',
+    'effort_models_empty': '工数モデルがありません。画面を更新して、もう一度お試しください。',
+    'effort_model': '工数モデルの形式が正しくありません。画面を更新して、もう一度お試しください。',
+    'effort_model_id': '工数モデルが不明です。一覧から選び直してください。',
+    'effort_minutes': '工数の分は5〜480の整数で入れてください。',
+    'effort_models_missing': '工数モデルが足りません。画面を更新して、もう一度お試しください。',
+    'effort_default': '既定の工数モデルが一覧にありません。選び直してください。'
+  };
+  var SETTINGS_ERROR_PREFIXES = [
+    ['prompt_contract:', 'プロンプトに必要な項目が足りません。必須の項目を入れてください。']
+  ];
+  var SETTINGS_UNKNOWN_MESSAGE = '保存できませんでした。原因が分かりません。画面を更新して、もう一度お試しください。';
+
+  function settingsErrorNeedsCode(code) {
+    var text = String(code || '');
+    if (SETTINGS_ERROR_MESSAGES[text]) { return false; }
+    for (var i = 0; i < SETTINGS_ERROR_PREFIXES.length; i += 1) {
+      if (text.indexOf(SETTINGS_ERROR_PREFIXES[i][0]) === 0) { return false; }
+    }
+    return true;
+  }
+
+  function settingsErrorMessage(code) {
+    var text = String(code || '');
+    if (SETTINGS_ERROR_MESSAGES[text]) { return SETTINGS_ERROR_MESSAGES[text]; }
+    for (var i = 0; i < SETTINGS_ERROR_PREFIXES.length; i += 1) {
+      if (text.indexOf(SETTINGS_ERROR_PREFIXES[i][0]) === 0) {
+        return SETTINGS_ERROR_PREFIXES[i][1];
+      }
+    }
+    return SETTINGS_UNKNOWN_MESSAGE;
+  }
+
+  function outlookAccountError(code) {
+    if (code === 'unsupported_platform') { return 'この機能は Windows でだけ使えます。'; }
+    if (code === 'dummy_data') { return 'デモデータでは Outlook に接続しません。'; }
+    if (code === 'outlook_not_running') { return 'Outlook が起動していません。Outlook を起動してから、もう一度お試しください。'; }
+    if (code === 'com_error') { return 'Outlook からメールアドレスを取得できませんでした。'; }
+    return 'Outlook からメールアドレスを取得できませんでした。';
   }
 
   function legacySaveSettings() {
@@ -776,16 +2015,16 @@
       var item = draft.categories[i];
       var label = str(item.label);
       label = label ? label.trim() : '';
-      if (!label) { settingsFail('分類の名前を入れてください。'); return; }
-      if (ids[item.id] || labels[label]) { settingsFail('分類の名前か id が重なっています。'); return; }
+      if (!label) { settingsFail('分類の名前を入力してください。'); return; }
+      if (ids[item.id] || labels[label]) { settingsFail('分類の名前が重なっています。'); return; }
       ids[item.id] = true;
       labels[label] = true;
       categories.push({ id: item.id, label: label, role: item.role, builtin: item.builtin === true });
     }
-    if (categories.length > 12) { settingsFail('分類は12個までです。'); return; }
+    if (categories.length > 12) { settingsFail('分類は12個まで追加できます。'); return; }
     if (!/^\d\d:\d\d$/.test(draft.workday.start) || !/^\d\d:\d\d$/.test(draft.workday.end)
       || draft.workday.start >= draft.workday.end) {
-      settingsFail('勤務時間は、開始を終了より前にしてください。');
+      settingsFail('勤務時間は、開始時刻を終了時刻より前にしてください。');
       return;
     }
     var models = [];
@@ -814,20 +2053,25 @@
       settingsDraft = null;
       settingsMessage = '';
       settingsError = '';
+      settingsErrorCode = '';
+      settingsErrorWithCode = '';
       render(LAST_DATA);
     }).catch(function (e) {
-      settingsFail('保存できません: ' + (e && e.message ? e.message : 'unknown'));
+      var code = e && e.message ? e.message : 'unknown';
+      settingsFail(settingsErrorMessage(code), settingsErrorNeedsCode(code) ? code : '');
     });
   }
 
   function settingsTabButton(key, label, iconName) {
     var active = settingsTab === key;
-    var button = el('button', 'sb-settings-tab' + (active ? ' is-active' : ''));
+    var button = el('button', 'sb-settings-nav-btn' + (active ? ' is-selected' : ''));
     button.type = 'button';
     button.id = 'sb-settings-tab-' + key;
     button.setAttribute('role', 'tab');
     button.setAttribute('aria-selected', active ? 'true' : 'false');
     button.setAttribute('aria-controls', 'sb-' + key + '-section');
+    button.setAttribute('aria-label', label);
+    button.title = label;
     button.tabIndex = active ? 0 : -1;
     button.appendChild(icon(iconName));
     button.appendChild(el('span', null, label));
@@ -841,8 +2085,8 @@
     button.addEventListener('keydown', function (ev) {
       var keys = ['prompt', 'identity', 'category', 'connection', 'effort', 'workday', 'ai', 'log'];
       var index = keys.indexOf(settingsTab);
-      if (ev.key === 'ArrowRight') { index = (index + 1) % keys.length; }
-      else if (ev.key === 'ArrowLeft') { index = (index + keys.length - 1) % keys.length; }
+      if (ev.key === 'ArrowRight' || ev.key === 'ArrowDown') { index = (index + 1) % keys.length; }
+      else if (ev.key === 'ArrowLeft' || ev.key === 'ArrowUp') { index = (index + keys.length - 1) % keys.length; }
       else if (ev.key === 'Home') { index = 0; }
       else if (ev.key === 'End') { index = keys.length - 1; }
       else { return; }
@@ -877,63 +2121,79 @@
     head.appendChild(close);
     panel.appendChild(head);
 
-    panel.appendChild(el('p', 'sb-settings-intro',
-      '設定は8節です。AI の書き方は「AI プロンプト」、相手の判定は「相手の見分け方」、メールの置き場所は「メールの分け方」、作業の時間は「作業見積り」で変えます。'));
+    var body = el('div', 'sb-settings-body');
+    var nav = el('div', 'sb-settings-nav');
+    nav.setAttribute('role', 'tablist');
+    nav.setAttribute('aria-label', '設定の節');
+    nav.setAttribute('aria-orientation', 'vertical');
+    nav.appendChild(settingsTabButton('prompt', 'AI への指示', 'spark'));
+    nav.appendChild(settingsTabButton('identity', '相手の分類', 'users'));
+    nav.appendChild(settingsTabButton('category', 'メールの分類', 'filter'));
+    nav.appendChild(settingsTabButton('connection', 'Outlook と画面', 'monitor'));
+    nav.appendChild(settingsTabButton('effort', '作業時間の見積り', 'clock'));
+    nav.appendChild(settingsTabButton('workday', '勤務時間', 'calendar'));
+    nav.appendChild(settingsTabButton('ai', 'AI 接続', 'plug'));
+    nav.appendChild(settingsTabButton('log', 'ログと環境', 'file'));
+    nav.appendChild(settingsTabButton('about', 'このアプリについて', 'info'));
 
-    var tabs = el('div', 'sb-settings-tabs');
-    tabs.setAttribute('role', 'tablist');
-    tabs.setAttribute('aria-label', '設定の節');
-    tabs.appendChild(settingsTabButton('prompt', 'AI プロンプト', 'spark'));
-    tabs.appendChild(settingsTabButton('identity', '相手の見分け方', 'users'));
-    tabs.appendChild(settingsTabButton('category', 'メールの分け方', 'filter'));
-    tabs.appendChild(settingsTabButton('connection', 'Outlook と画面', 'monitor'));
-    tabs.appendChild(settingsTabButton('effort', '作業見積り', 'clock'));
-    tabs.appendChild(settingsTabButton('workday', '勤務時間', 'calendar'));
-    tabs.appendChild(settingsTabButton('ai', 'AI 接続と調整', 'plug'));
-    tabs.appendChild(settingsTabButton('log', 'ログと環境', 'file'));
-    panel.appendChild(tabs);
-
-    if (settingsLoading) {
-      var loading = el('p', 'sb-settings-note', '設定を読み込み中…');
-      loading.setAttribute('role', 'status');
-      panel.appendChild(loading);
-    } else if (!isObj(settingsDraft)) {
-      panel.appendChild(el('p', 'sb-settings-error', '設定を読み込めません。'));
-    } else {
-      if (settingsTab === 'prompt') { panel.appendChild(settingsPromptSection(settingsDraft)); }
-      else if (settingsTab === 'identity') { panel.appendChild(settingsIdentitySection(settingsDraft)); }
-      else if (settingsTab === 'category') { panel.appendChild(settingsCategorySection(settingsDraft)); }
-      else if (settingsTab === 'connection') { panel.appendChild(settingsConnectionSection(settingsDraft)); }
-      else if (settingsTab === 'effort') { panel.appendChild(settingsEffortSection(settingsDraft)); }
-      else if (settingsTab === 'workday') { panel.appendChild(settingsWorkdaySection(settingsDraft)); }
-      else if (settingsTab === 'ai') { panel.appendChild(settingsAISection(settingsDraft)); }
-      else { panel.appendChild(settingsLogSection(settingsDraft)); }
+    var main = el('div', 'sb-settings-main');
+    main.appendChild(el('p', 'sb-settings-intro', '左の一覧で節を選び、右で変更します。'));
+    if (isObj(settingsDraft) && Array.isArray(settingsDraft.missing_keys) && settingsDraft.missing_keys.length) {
+      var missing = el('p', 'sb-settings-missing',
+        '更新で追加された設定が ' + settingsDraft.missing_keys.length + ' 件あります。現在は既定値で動いています。');
+      missing.setAttribute('role', 'status');
+      main.appendChild(missing);
     }
-
     if (settingsError) {
       var errorNode = el('p', 'sb-settings-error', settingsError);
       errorNode.setAttribute('role', 'alert');
-      panel.appendChild(errorNode);
+      main.appendChild(errorNode);
     }
     if (settingsMessage) {
       var messageNode = el('p', 'sb-settings-message', settingsMessage);
       messageNode.setAttribute('role', 'status');
-      panel.appendChild(messageNode);
+      main.appendChild(messageNode);
     }
 
+    var panels = el('div', 'sb-settings-panels');
+    if (settingsLoading) {
+      var loading = el('p', 'sb-settings-note', '設定を読み込み中…');
+      loading.setAttribute('role', 'status');
+      panels.appendChild(loading);
+    } else if (!isObj(settingsDraft)) {
+      if (!settingsError) {
+        panels.appendChild(el('p', 'sb-settings-error', '設定を読み込めませんでした。'));
+      }
+    } else {
+      if (settingsTab === 'prompt') { panels.appendChild(settingsPromptSection(settingsDraft)); }
+      else if (settingsTab === 'identity') { panels.appendChild(settingsIdentitySection(settingsDraft)); }
+      else if (settingsTab === 'category') { panels.appendChild(settingsCategorySection(settingsDraft)); }
+      else if (settingsTab === 'connection') { panels.appendChild(settingsConnectionSection(settingsDraft)); }
+      else if (settingsTab === 'effort') { panels.appendChild(settingsEffortSection(settingsDraft)); }
+      else if (settingsTab === 'workday') { panels.appendChild(settingsWorkdaySection(settingsDraft)); }
+      else if (settingsTab === 'ai') { panels.appendChild(settingsAISection(settingsDraft)); }
+      else if (settingsTab === 'about') { panels.appendChild(settingsAboutSection()); }
+      else { panels.appendChild(settingsLogSection(settingsDraft)); }
+    }
+    main.appendChild(panels);
+    body.appendChild(nav);
+    body.appendChild(main);
+    panel.appendChild(body);
+
     var foot = el('div', 'sb-settings-foot');
+    var cancel = el('button', 'sb-live-btn sb-settings-cancel');
+    cancel.type = 'button';
+    cancel.appendChild(icon('close'));
+    cancel.appendChild(el('span', null, 'キャンセル'));
+    cancel.addEventListener('click', closeSettings);
     var save = el('button', 'sb-live-btn is-primary sb-settings-save');
     save.type = 'button';
     save.id = 'sb-settings-save';
     save.appendChild(icon('check'));
     save.appendChild(el('span', null, '保存'));
+    save.disabled = settingsLoading;
     save.addEventListener('click', saveSettings);
-    var cancel = el('button', 'sb-live-btn sb-settings-cancel');
-    cancel.type = 'button';
-    cancel.appendChild(icon('close'));
-    cancel.appendChild(el('span', null, '閉じる'));
-    cancel.addEventListener('click', closeSettings);
-    add(foot, save, cancel);
+    add(foot, cancel, save);
     panel.appendChild(foot);
 
     backdrop.appendChild(panel);
@@ -985,14 +2245,14 @@
     section.tabIndex = -1;
     var title = el('h3', 'sb-settings-h');
     title.appendChild(icon('spark'));
-    title.appendChild(el('span', null, 'AI プロンプト'));
+    title.appendChild(el('span', null, 'AI への指示'));
     section.appendChild(title);
     section.appendChild(el('p', 'sb-settings-note',
-      '出力の必須キー、禁止事項、制約は変えない。基本プロンプトとペルソナは別の入力欄で、上級者向けの基本編集は折りたたむ。'));
+      '出力に必要なキー、禁止事項、制約は変えられません。基本プロンプトとペルソナは別の入力欄です。基本プロンプトの編集は上級者向けのため、折りたたんでいます。'));
 
     var prompts = isObj(draft.prompts) ? draft.prompts : null;
     if (!prompts) {
-      section.appendChild(el('p', 'sb-settings-error', 'プロンプト設定を読み込めません。'));
+      section.appendChild(el('p', 'sb-settings-error', 'プロンプト設定を読み込めませんでした。'));
       return section;
     }
 
@@ -1022,7 +2282,7 @@
     var layout = el('div', 'sb-prompt-layout');
     var list = el('div', 'sb-prompt-list');
     list.setAttribute('role', 'group');
-    list.setAttribute('aria-label', 'プロンプトのタスク');
+    list.setAttribute('aria-label', 'プロンプトの種類');
     objects(prompts.tasks).forEach(function (task) {
       var button = el('button', 'sb-prompt-task' + (task.id === promptActive ? ' is-selected' : ''));
       button.type = 'button';
@@ -1053,17 +2313,17 @@
       baseHead.appendChild(el('b', null, '1. 基本プロンプト'));
       baseHead.appendChild(el('span', 'sb-chip', task.base_version));
       if (task.base_changed) { baseHead.appendChild(el('span', 'sb-chip is-go', '変更あり')); }
-      if (task.base_stale) { baseHead.appendChild(el('span', 'sb-chip is-late', '版が古い')); }
+      if (task.base_stale) { baseHead.appendChild(el('span', 'sb-chip is-late', '古い版')); }
       baseCard.appendChild(baseHead);
       baseCard.appendChild(el('p', 'sb-prompt-layer-note',
-        '同梱の文を土台にする。出力の形が変わると画面が読めなくなるので、上級者だけが触る。'));
+        'アプリに付属する文を土台にします。出力の形が変わると画面が読めなくなるため、必要なときだけ編集してください。'));
 
       if (task.base_stale) {
         var stale = el('p', 'sb-settings-warning',
-          '同梱の基本プロンプトが ' + (task.base_override && task.base_override.version || '前の版') + ' から ' + task.base_version + ' に変わりました。保存し直すまで、前の文は使いません。');
+          'アプリに付属する基本プロンプトが ' + (task.base_override && task.base_override.version || '前の版') + ' から ' + task.base_version + ' に変わりました。保存し直すまで、前の文は使いません。');
         baseCard.appendChild(stale);
         var staleActions = el('div', 'sb-settings-prompt-actions');
-        var useNew = el('button', 'sb-live-btn', '新しい標準に置き換える');
+        var useNew = el('button', 'sb-live-btn', '新しい標準文に置き換える');
         useNew.type = 'button';
         useNew.addEventListener('click', function () {
           task.base_override = null;
@@ -1087,12 +2347,12 @@
       if (!promptBaseEdit) {
         var view = el('details', 'sb-prompt-base-view');
         view.setAttribute('data-state-key', 'prompt-base:' + task.id);
-        view.appendChild(el('summary', null, '基本プロンプトを見る'));
+        view.appendChild(el('summary', null, '基本プロンプトを表示'));
         var pre = el('pre', 'sb-prompt-preview', promptBaseText(task));
         view.appendChild(pre);
         baseCard.appendChild(view);
         var actions = el('div', 'sb-settings-prompt-actions');
-        var edit = el('button', 'sb-live-btn', '編集する');
+        var edit = el('button', 'sb-live-btn', '編集');
         edit.type = 'button';
         edit.addEventListener('click', function () {
           promptBaseEdit = true;
@@ -1100,7 +2360,7 @@
         });
         actions.appendChild(edit);
         if (task.base_override) {
-          var reset = el('button', 'sb-live-btn', '同梱に戻す');
+          var reset = el('button', 'sb-live-btn', '初期値に戻す');
           reset.type = 'button';
           reset.addEventListener('click', function () {
             task.base_override = null;
@@ -1121,8 +2381,8 @@
           var missing = promptMissing(baseArea.value, task.required_keys);
           status.className = 'sb-prompt-contract ' + (missing.length ? 'is-bad' : 'is-ok');
           status.textContent = missing.length
-            ? '必須キーが足りません: ' + missing.join(', ')
-            : '必須キー: ' + strings(task.required_keys).join(', ');
+            ? '必要なキーが足りません: ' + missing.join(', ')
+            : '必要なキー: ' + strings(task.required_keys).join(', ');
         }
         baseArea.addEventListener('input', function () {
           drawStatus();
@@ -1141,7 +2401,7 @@
           render(LAST_DATA);
         });
         editActions.appendChild(closeEdit);
-        var resetEdit = el('button', 'sb-live-btn', '同梱に戻す');
+        var resetEdit = el('button', 'sb-live-btn', '初期値に戻す');
         resetEdit.type = 'button';
         resetEdit.addEventListener('click', function () {
           task.base_override = null;
@@ -1156,7 +2416,7 @@
 
       if (task.base_stale) {
         baseCard.appendChild(el('p', 'sb-settings-note',
-          '「今の文を残す」を選ぶと、今の同梱版を土台にした編集として保存します。'));
+          '「今の文を残す」を選ぶと、今のアプリに付属する文を土台にした編集として保存します。'));
       }
       detail.appendChild(baseCard);
 
@@ -1167,12 +2427,12 @@
       personaCard.appendChild(personaHead);
       if (task.persona_supported === false) {
         personaCard.appendChild(el('p', 'sb-prompt-layer-note',
-          'このタスクはペルソナを使わない。基本プロンプトと追加指示だけを使う。'));
+          'このタスクではペルソナを使いません。基本プロンプトと追加指示だけを使います。'));
       } else {
         personaCard.appendChild(el('p', 'sb-prompt-layer-note',
-          'ペルソナを切り替えても、基本プロンプトの編集内容は変わらない。'));
+          'ペルソナを切り替えても、基本プロンプトの編集内容は変わりません。'));
         var modes = el('div', 'sb-settings-prompt-modes');
-      [['preset', 'ペルソナ標準'], ['custom', '自由入力']].forEach(function (pair) {
+      [['preset', '標準のペルソナ'], ['custom', '自由入力']].forEach(function (pair) {
         var label = el('label', 'sb-settings-radio');
         var radio = el('input');
         radio.type = 'radio';
@@ -1206,7 +2466,7 @@
 
       var extraCard = el('div', 'sb-prompt-layer');
       extraCard.appendChild(el('b', null, '3. 追加指示'));
-      extraCard.appendChild(el('p', 'sb-prompt-layer-note', '基本とペルソナの後に必ず足す。空でもよい。'));
+      extraCard.appendChild(el('p', 'sb-prompt-layer-note', '基本プロンプトとペルソナの後に必ず追加します。空でもかまいません。'));
       var extraArea = el('textarea', 'sb-settings-textarea');
       extraArea.value = str(task.extra) || '';
       extraArea.maxLength = num(prompts.limits && prompts.limits.extra) || 2000;
@@ -1238,7 +2498,7 @@
       detail.appendChild(effective);
 
       detail.appendChild(el('p', 'sb-settings-warning',
-        'プロンプトは端末の設定ファイルに保存され、設定した AI に送られます。メール本文、件名、宛先、会社名は書かないでください。'));
+        'プロンプトは端末の設定ファイルに保存され、設定した AI に送信されます。メール本文、件名、宛先、会社名は書かないでください。'));
     }
     layout.appendChild(detail);
     section.appendChild(layout);
@@ -1272,23 +2532,23 @@
     return row;
   }
 
-  function settingsNumberField(label, value, min, max, step, unit, onInput) {
-    var input = el('input', 'sb-settings-input');
+  function numberFieldWidth(min, max) {
+    var digits = Math.max(String(min).length, String(max).length);
+    return 'calc(' + digits + 'ch + 2.4rem)';
+  }
+
+  function settingsNumberField(label, value, min, max, step, unit, onInput, inputId) {
+    var input = el('input', 'sb-settings-input sb-settings-number');
     input.type = 'number';
     input.min = String(min);
     input.max = String(max);
     input.step = String(step || 1);
     input.value = String(value);
+    input.style.width = numberFieldWidth(min, max);
+    if (inputId) { input.id = inputId; }
     input.setAttribute('aria-label', label);
     input.addEventListener('input', function () { onInput(Number(input.value)); });
     return settingsValueField(label, input, unit);
-  }
-
-  function splitList(raw, japanese) {
-    var pattern = japanese ? /[;,\u3001\s]+/ : /[;,\s]+/;
-    return String(raw || '').split(pattern).map(function (value) {
-      return value.trim();
-    }).filter(function (value) { return value !== ''; });
   }
 
   function normalizeLabel(value) {
@@ -1300,9 +2560,57 @@
     return text.indexOf('@') >= 0 ? text.split('@').pop() : text;
   }
 
+  function identityMatchModeOf(entry) {
+    return entry && entry.match_mode === 'email' ? 'email' : 'domain';
+  }
+
+  function identityModeLabel(mode) {
+    return mode === 'email' ? 'メール' : 'ドメイン';
+  }
+
+  function identityModeHelp(mode) {
+    return mode === 'email'
+      ? 'メールアドレスが完全に一致する相手だけを、このグループとして扱います。'
+      : '同じドメインの相手を、このグループとして扱います。';
+  }
+
+  function identityEmptyText(mode) {
+    return mode === 'email'
+      ? '「ラベルを追加」からメールアドレスを登録すると、このグループの相手を分類できます。'
+      : '「ラベルを追加」からドメインを登録すると、このグループの相手を分類できます。';
+  }
+
+  function identityModeSwitch(draft, group) {
+    var groupValue = draft.identity[group.id];
+    var current = identityMatchModeOf(groupValue);
+    var wrap = el('div', 'sb-settings-mode');
+    wrap.setAttribute('role', 'group');
+    wrap.setAttribute('aria-label', group.title + 'の一致方式');
+    wrap.appendChild(el('span', 'sb-settings-mode-caption', '一致方式'));
+    [['domain', 'ドメイン'], ['email', 'メール']].forEach(function (option) {
+      var selected = current === option[0];
+      var button = el('button', 'sb-settings-mode-btn' + (selected ? ' is-selected' : ''), option[1]);
+      button.type = 'button';
+      button.id = 'sb-identity-' + group.id + '-mode-' + option[0];
+      button.setAttribute('aria-pressed', selected ? 'true' : 'false');
+      button.addEventListener('click', function () {
+        if (identityMatchModeOf(groupValue) === option[0]) { return; }
+        groupValue.match_mode = option[0];
+        settingsError = '';
+        settingsMessage = '「' + group.title + '」の一致方式を' + option[1] + 'に切り替えました。入力済みの値はそのまま残しています。';
+        render(LAST_DATA);
+        var target = document.getElementById('sb-identity-' + group.id + '-mode-' + option[0]);
+        if (target) { target.focus(); }
+      });
+      wrap.appendChild(button);
+    });
+    return wrap;
+  }
+
   function identityGroupsFromPairs(entry) {
     var groups = [];
     var byKey = {};
+    var mode = identityMatchModeOf(entry);
     var count = Math.max(entry.addresses.length, entry.names.length);
     for (var i = 0; i < count; i += 1) {
       var label = String(entry.names[i] || '').trim();
@@ -1311,7 +2619,7 @@
       var key = normalizeLabel(label).toLowerCase() || '__unset__';
       var group = byKey[key];
       if (!group) {
-        group = { label: label, addresses: [] };
+        group = { label: label, addresses: [], match_mode: mode };
         byKey[key] = group;
         groups.push(group);
       }
@@ -1320,64 +2628,10 @@
     return groups;
   }
 
-  function identityTagList(draft, groupId, field, label, placeholder, isEmail) {
-    var values = draft.identity[groupId][field];
-    var wrap = el('div', 'sb-settings-identity-field');
-    wrap.appendChild(el('span', 'sb-settings-identity-label', label));
-    var tags = el('div', 'sb-settings-tags');
-    if (!values.length) { tags.appendChild(el('span', 'sb-settings-tags-empty', '未設定')); }
-    values.forEach(function (value, index) {
-      var tag = el('span', 'sb-settings-tag');
-      tag.appendChild(el('span', null, value));
-      var remove = el('button', 'sb-settings-tag-remove', '\u00d7');
-      remove.type = 'button';
-      remove.title = '削除';
-      remove.setAttribute('aria-label', value + 'を削除');
-      remove.addEventListener('click', function () {
-        values.splice(index, 1);
-        render(LAST_DATA);
-      });
-      tag.appendChild(remove);
-      tags.appendChild(tag);
-    });
-
-    var addRow = el('div', 'sb-settings-tag-add');
-    var input = el('input', 'sb-settings-input sb-settings-tag-input');
-    input.type = 'text';
-    input.id = 'sb-identity-' + groupId + '-tag-input-' + field;
-    input.placeholder = placeholder;
-    input.setAttribute('aria-label', label + 'を追加');
-    var button = el('button', 'sb-live-btn sb-settings-tag-btn', '追加');
-    button.type = 'button';
-    function commit() {
-      var added = splitList(input.value, field === 'names');
-      if (!added.length) { return; }
-      for (var i = 0; i < added.length; i += 1) {
-        var value = added[i].toLowerCase();
-        if (field === 'addresses' && isEmail && value.indexOf('@') < 0) {
-          settingsError = 'メールアドレスを入れてください。';
-          settingsMessage = '';
-          render(LAST_DATA);
-          return;
-        }
-        if (values.indexOf(value) < 0) { values.push(value); }
-      }
-      settingsError = '';
-      render(LAST_DATA);
-    }
-    input.addEventListener('keydown', function (ev) {
-      if (ev.key !== 'Enter') { return; }
-      ev.preventDefault();
-      commit();
-    });
-    button.addEventListener('click', commit);
-    add(addRow, input, button);
-    add(wrap, tags, addRow);
-    return wrap;
-  }
-
   function identityLabelGroups(draft, group) {
     var groupValue = draft.identity[group.id];
+    var mode = identityMatchModeOf(groupValue);
+    var valueLabel = mode === 'email' ? 'メールアドレス' : 'ドメイン';
     var wrap = el('div', 'sb-settings-label-groups');
     var datalist = el('datalist');
     datalist.id = 'sb-identity-' + group.id + '-labels';
@@ -1391,7 +2645,12 @@
       datalist.appendChild(option);
     });
     wrap.appendChild(datalist);
-    if (!groupValue.groups.length) { wrap.appendChild(el('p', 'sb-settings-tags-empty', '未設定')); }
+    if (!groupValue.groups.length) {
+      var empty = el('p', 'sb-settings-tags-empty sb-settings-identity-empty');
+      empty.appendChild(el('b', null, '未設定です。'));
+      empty.appendChild(el('span', null, identityEmptyText(mode)));
+      wrap.appendChild(empty);
+    }
 
     groupValue.groups.forEach(function (labelGroup, groupIndex) {
       var box = el('div', 'sb-settings-label-group');
@@ -1443,8 +2702,8 @@
         input.type = 'text';
         input.id = 'sb-identity-' + group.id + '-domain-' + groupIndex + '-' + addressIndex;
         input.value = address;
-        input.placeholder = group.addressPlaceholder;
-        input.setAttribute('aria-label', group.title + 'の' + group.addressLabel + ' ' + (groupIndex + 1) + '-' + (addressIndex + 1));
+        input.placeholder = mode === 'email' ? group.emailPlaceholder : group.addressPlaceholder;
+        input.setAttribute('aria-label', group.title + 'の' + valueLabel + ' ' + (groupIndex + 1) + '-' + (addressIndex + 1));
         input.addEventListener('input', function () { labelGroup.addresses[addressIndex] = input.value; });
         var removeAddress = el('button', 'sb-settings-tag-remove sb-settings-label-address-remove', '\u00d7');
         removeAddress.type = 'button';
@@ -1466,7 +2725,7 @@
       });
       box.appendChild(addresses);
 
-      var addAddress = el('button', 'sb-live-btn sb-settings-label-address-add', 'アドレスを追加');
+      var addAddress = el('button', 'sb-live-btn sb-settings-label-address-add', valueLabel + 'を追加');
       addAddress.type = 'button';
       addAddress.id = 'sb-identity-' + group.id + '-add-address-' + groupIndex;
       addAddress.addEventListener('click', function () {
@@ -1492,37 +2751,103 @@
     return wrap;
   }
 
+  function identityGroupIcon(group) {
+    if (group.id === 'customer') { return 'customer'; }
+    if (group.id === 'partner') { return 'partner'; }
+    if (group.id === 'internal') { return 'internal'; }
+    if (group.id === 'team') { return 'team'; }
+    return 'users';
+  }
+
   function settingsIdentitySection(draft) {
     var section = el('div', 'sb-settings-section');
     section.id = 'sb-identity-section';
     section.tabIndex = -1;
-    section.appendChild(settingsHeading('users', '相手の見分け方'));
+    section.appendChild(settingsHeading('users', '相手の分類'));
     section.appendChild(el('p', 'sb-settings-note',
-      '誰が同チームで、誰が顧客か、誰がパートナーかを決める。社内、顧客、パートナーは、1つのラベルに複数のドメインをまとめる。'));
+      '同じチームの人、社内の他部門、顧客、パートナーを登録します。自分と同チームはメールアドレスで、社内、顧客、パートナーはドメインかメールアドレスのどちらで一致させるかを選べます。'));
+    var details = el('details', 'sb-settings-details');
+    details.setAttribute('data-state-key', 'settings:match');
+    details.appendChild(el('summary', null, '一致のしくみ'));
+    details.appendChild(el('p', null,
+      'ドメインを選ぶと、同じドメインの全アドレスをまとめて分類します。メールを選ぶと、登録したアドレスだけを分類します。自分と同チームは、常にメールアドレスで登録します。'));
+    section.appendChild(details);
 
     var groups = [
-      { id: 'me', title: '自分', note: '自分のメールと表示名。社内ドメインの判定に使う。', addressLabel: 'メールアドレス', addressPlaceholder: 'me@example.invalid', nameLabel: '表示名', namePlaceholder: '自分' },
-      { id: 'team', title: '同チーム', note: '部下、同僚、上長。ここに入れた相手はスパムとして学習しない。', addressLabel: 'メールアドレス', addressPlaceholder: 'member@example.invalid', nameLabel: '表示名', namePlaceholder: '部下B' },
-      { id: 'internal', title: '社内', note: '別の部門や別チーム。共有が中心の相手。', addressLabel: 'ドメイン', addressPlaceholder: 'internal.example.invalid', nameLabel: '表示名（ラベル）', namePlaceholder: '他部門D' },
-      { id: 'customer', title: '顧客', note: '約束や検収の相手。返信が必要かを判断する。', addressLabel: 'ドメイン', addressPlaceholder: 'customer.example.invalid', nameLabel: '表示名（ラベル）', namePlaceholder: '顧客A' },
-      { id: 'partner', title: 'パートナー', note: '社外の協力会社。複数社を登録できる。', addressLabel: 'ドメイン', addressPlaceholder: 'partner.example.invalid', nameLabel: '表示名（ラベル）', namePlaceholder: 'A社' }
+      { id: 'me', title: '自分', note: '自分のメールアドレスと表示名を登録します。社内ドメインの判定に使います。', addressLabel: 'メールアドレス', addressPlaceholder: 'me@example.invalid', emailPlaceholder: 'me@example.invalid', nameLabel: '表示名（ラベル）', namePlaceholder: '自分' },
+      { id: 'team', title: '同チーム', note: '部下、同僚、上長など、同じチームの人を登録します。ここに登録した相手は、スパム判定の対象にしません。', addressLabel: 'メールアドレス', addressPlaceholder: 'member@example.invalid', emailPlaceholder: 'member@example.invalid', nameLabel: '表示名（ラベル）', namePlaceholder: '部下B' },
+      { id: 'internal', title: '社内', note: '別の部門やチームの人を登録します。社内で情報を共有する相手です。', addressLabel: 'ドメイン', addressPlaceholder: 'example.invalid', emailPlaceholder: 'name@example.invalid', nameLabel: '表示名（ラベル）', namePlaceholder: '他部門D' },
+      { id: 'customer', title: '顧客', note: '契約や検収を担当する顧客を登録します。返信が必要かどうかの判断に使います。', addressLabel: 'ドメイン', addressPlaceholder: 'example.invalid', emailPlaceholder: 'name@example.invalid', nameLabel: '表示名（ラベル）', namePlaceholder: '顧客A' },
+      { id: 'partner', title: 'パートナー', note: '社外の協力会社を登録します。複数社を登録できます。', addressLabel: 'ドメイン', addressPlaceholder: 'example.invalid', emailPlaceholder: 'name@example.invalid', nameLabel: '表示名（ラベル）', namePlaceholder: 'A社' }
     ];
     var grid = el('div', 'sb-settings-identity-grid');
     groups.forEach(function (group) {
-      var card = el('div', 'sb-settings-identity-card');
-      card.appendChild(el('h4', null, group.title));
-      card.appendChild(el('p', 'sb-settings-identity-note', group.note));
-      if (group.id === 'me' || group.id === 'team') {
-        card.appendChild(identityTagList(draft, group.id, 'addresses', group.addressLabel, group.addressPlaceholder, true));
-        card.appendChild(identityTagList(draft, group.id, 'names', group.nameLabel, group.namePlaceholder, false));
+      var card = el('div', 'sb-settings-identity-card sb-settings-identity-card-' + group.id);
+      var head = el('div', 'sb-settings-identity-card-head');
+      var title = el('div', 'sb-settings-identity-title');
+      add(title, icon(identityGroupIcon(group)), el('h4', null, group.title));
+      head.appendChild(title);
+      var isEmail = group.id === 'me' || group.id === 'team';
+      if (isEmail) {
+        var fixed = el('span', 'sb-settings-mode-static', 'メールアドレス');
+        fixed.setAttribute('aria-label', group.title + 'はメールアドレスで登録します');
+        head.appendChild(fixed);
       } else {
-        card.appendChild(identityLabelGroups(draft, group));
+        head.appendChild(identityModeSwitch(draft, group));
+      }
+      card.appendChild(head);
+      card.appendChild(el('p', 'sb-settings-identity-note', group.note));
+      if (!isEmail) {
+        card.appendChild(el('p', 'sb-settings-identity-modehelp',
+          identityModeHelp(identityMatchModeOf(draft.identity[group.id]))));
+      }
+      card.appendChild(identityLabelGroups(draft, group));
+      if (group.id === 'me') {
+        card.appendChild(el('p', 'sb-settings-note',
+          'Outlook の自分のアカウントを読み取り専用で確認し、メールアドレスを追加します。'));
+        var detect = el('button', 'sb-live-btn', 'Outlook からメールアドレスを取得');
+        detect.type = 'button';
+        detect.addEventListener('click', function () {
+          if (typeof window.SB_DETECT_OUTLOOK !== 'function') {
+            settingsFail('この画面では Outlook から取得できません。');
+            return;
+          }
+          settingsError = '';
+          settingsMessage = 'Outlook から読み取っています…';
+          render(LAST_DATA);
+          window.SB_DETECT_OUTLOOK().then(function (result) {
+            var emails = Array.isArray(result.emails) ? result.emails : [];
+            var added = 0;
+            if (!draft.identity.me.groups.length) {
+              draft.identity.me.groups.push({ label: '自分', addresses: [] });
+            }
+            emails.forEach(function (email) {
+              var value = (str(email) || '').trim();
+              if (!value) { return; }
+              var exists = draft.identity.me.groups.some(function (groupValue) {
+                return groupValue.addresses.indexOf(value) >= 0;
+              });
+              if (!exists) {
+                draft.identity.me.groups[0].addresses.push(value);
+                added += 1;
+              }
+            });
+            settingsError = '';
+            settingsMessage = added
+              ? 'Outlook から ' + emails.join('、') + ' を取得しました。保存すると反映されます。'
+              : 'Outlook のメールアドレスは、すでに登録されています。';
+            render(LAST_DATA);
+          }).catch(function (error) {
+            settingsFail(outlookAccountError(error.message));
+          });
+        });
+        card.appendChild(detect);
       }
       grid.appendChild(card);
     });
     section.appendChild(grid);
     section.appendChild(el('p', 'sb-settings-note',
-      '自分と同チームは、メールアドレスと表示名を別々に追加する。社内、顧客、パートナーは、ラベルを選ぶか新しく入力し、同じラベルのアドレスをまとめる。'));
+      '一致方式を切り替えても、入力済みの値は消えず、自動で変換もしません。表示名（ラベル）とメールアドレスは対で追加します。1つのラベルに複数のメールアドレスを登録できます。'));
     return section;
   }
 
@@ -1531,26 +2856,19 @@
     section.id = 'sb-connection-section';
     section.tabIndex = -1;
     section.appendChild(settingsHeading('monitor', 'Outlook と画面'));
-    section.appendChild(el('p', 'sb-settings-note', 'メールと予定は読むだけ。送信、削除、移動、予定の作成、変更はしない。'));
+    section.appendChild(el('p', 'sb-settings-note', 'メールと予定は読み取るだけです。送信、削除、移動、予定の作成や変更はしません。'));
     section.appendChild(settingsToggle('Outlook Classic のメールを読む', draft.connection.outlook, function (value) {
       draft.connection.outlook = value;
-    }, '切るとデモデータで動く。'));
-    var port = el('input', 'sb-settings-input');
-    port.type = 'number';
-    port.min = '1';
-    port.max = '65535';
-    port.step = '1';
-    port.value = String(draft.connection.port);
-    port.id = 'sb-connection-port';
-    port.setAttribute('aria-label', '画面のポート番号');
-    port.addEventListener('input', function () { draft.connection.port = Number(port.value); });
-    section.appendChild(settingsValueField('画面のポート番号', port, ''));
+    }, 'オフにすると、デモデータで動きます。'));
+    section.appendChild(settingsNumberField('画面のポート番号', draft.connection.port, 1, 65535, 1, '', function (value) {
+      draft.connection.port = value;
+    }, 'sb-connection-port'));
     section.appendChild(settingsToggle('Outlook の予定を読む', draft.connection.calendar, function (value) {
       draft.connection.calendar = value;
-    }, '予定は読むだけで、作成、変更、招待、承諾、辞退をしない。'));
-    section.appendChild(settingsToggle('未回答の予定を空きに入れる', draft.connection.count_tentative, function (value) {
+    }, '予定は読み取るだけです。作成、変更、招待、承諾、辞退はしません。'));
+    section.appendChild(settingsToggle('未回答の予定を空き時間に含める', draft.connection.count_tentative, function (value) {
       draft.connection.count_tentative = value;
-    }, '切ると、未回答の予定は空き時間から除く。'));
+    }, 'オフにすると、未回答の予定は空き時間に含めません。'));
     return section;
   }
 
@@ -1558,11 +2876,11 @@
     var section = el('div', 'sb-settings-section');
     section.id = 'sb-ai-section';
     section.tabIndex = -1;
-    section.appendChild(settingsHeading('plug', 'AI 接続と調整'));
-    section.appendChild(el('p', 'sb-settings-note', 'AI は分類、要約、分割候補、注釈、下書きだけに使う。取得、保存、外部チケットの操作はしない。'));
+    section.appendChild(settingsHeading('plug', 'AI 接続'));
+    section.appendChild(el('p', 'sb-settings-note', 'AI は分類、要約、分割候補、注釈、下書きにだけ使います。メールの取得や保存、外部チケットの操作はしません。'));
     section.appendChild(settingsToggle('AI を使う', draft.ai.enabled, function (value) {
       draft.ai.enabled = value;
-    }, '切ると、分類と要約は決定的なルールだけで作る。'));
+    }, 'オフにすると、分類と要約は本文の語句だけで作ります。'));
     var url = el('input', 'sb-settings-input sb-settings-wide');
     url.type = 'url';
     url.value = draft.ai.base_url;
@@ -1573,38 +2891,32 @@
     var model = el('input', 'sb-settings-input');
     model.type = 'text';
     model.value = draft.ai.model;
-    model.placeholder = 'モデルID';
-    model.setAttribute('aria-label', 'AI のモデルID');
+    model.placeholder = 'モデル ID';
+    model.setAttribute('aria-label', 'AI のモデル ID');
     model.addEventListener('input', function () { draft.ai.model = model.value; });
-    section.appendChild(settingsValueField('モデルID', model, ''));
-    var timeout = el('input', 'sb-settings-input');
-    timeout.type = 'number';
-    timeout.min = '10';
-    timeout.max = '600';
-    timeout.step = '1';
-    timeout.value = String(draft.ai.timeout);
-    timeout.setAttribute('aria-label', 'AI の応答待ち時間');
-    timeout.addEventListener('input', function () { draft.ai.timeout = Number(timeout.value); });
-    section.appendChild(settingsValueField('応答待ち', timeout, '秒'));
+    section.appendChild(settingsValueField('モデル ID', model, ''));
+    section.appendChild(settingsNumberField('応答待ち時間', draft.ai.timeout, 10, 600, 1, '秒', function (value) {
+      draft.ai.timeout = value;
+    }));
     var keySource = el('select', 'sb-settings-select');
-    [['env', '環境変数を使う'], ['file', '端末の設定ファイルに置く'], ['none', '未設定']].forEach(function (pair) {
+    [['env', '環境変数を使う'], ['file', '端末の設定ファイルに保存する'], ['none', '未設定']].forEach(function (pair) {
       var option = el('option', null, pair[1]);
       option.value = pair[0];
       if (draft.ai.key_source === pair[0]) { option.selected = true; }
       keySource.appendChild(option);
     });
-    keySource.setAttribute('aria-label', 'APIキーの置き場所');
+    keySource.setAttribute('aria-label', 'API キーの保存方法');
     keySource.addEventListener('change', function () {
       draft.ai.key_source = keySource.value;
       render(LAST_DATA);
     });
-    section.appendChild(settingsValueField('APIキーの置き場所', keySource, ''));
+    section.appendChild(settingsValueField('API キーの保存方法', keySource, ''));
     if (draft.ai.key_source === 'env') {
       var env = el('input', 'sb-settings-input');
       env.type = 'text';
       env.value = draft.ai.key_env;
       env.placeholder = 'SITUATIONBOARD_AI_API_KEY';
-      env.setAttribute('aria-label', 'APIキーを読む環境変数名');
+      env.setAttribute('aria-label', 'API キーを読み取る環境変数名');
       env.addEventListener('input', function () { draft.ai.key_env = env.value; });
       section.appendChild(settingsValueField('環境変数名', env, ''));
     }
@@ -1613,17 +2925,17 @@
       key.type = 'password';
       key.value = '';
       key.autocomplete = 'off';
-      key.placeholder = '変更するときだけ入力';
-      key.setAttribute('aria-label', 'APIキー');
+      key.placeholder = '変更するときだけ入力してください';
+      key.setAttribute('aria-label', 'API キー');
       key.addEventListener('input', function () { draft.ai.api_key = key.value; });
-      section.appendChild(settingsValueField('APIキー', key, ''));
-      section.appendChild(el('p', 'sb-settings-note', 'APIキーは端末の設定ファイルにだけ保存する。共有フォルダ、ログ、画面には出さない。'));
+      section.appendChild(settingsValueField('API キー', key, ''));
+      section.appendChild(el('p', 'sb-settings-note', 'API キーは端末の設定ファイルにだけ保存します。共有フォルダ、ログ、画面には表示しません。'));
     }
-    section.appendChild(el('p', 'sb-settings-note', 'AI パラメータの自動調整は、モデルのコンテキスト、JSON モード、出力上限を測り、変更候補を作る。適用は人が決める。'));
+    section.appendChild(el('p', 'sb-settings-note', 'AI 設定を自動で調整する画面を開きます。モデルのコンテキスト、JSON モード、出力上限を調べ、変更候補を作ります。適用するかどうかは人が決めます。'));
     var actions = el('div', 'sb-settings-actions');
     var tune = el('button', 'sb-live-btn');
     tune.type = 'button';
-    add(tune, icon('spark'), el('span', null, 'AI調整を開く'));
+    add(tune, icon('spark'), el('span', null, 'AI 設定の調整を開く'));
     tune.addEventListener('click', function () {
       closeSettings(true);
       if (typeof window.SB_SHOW_TUNE === 'function') { window.SB_SHOW_TUNE(); }
@@ -1633,10 +2945,10 @@
 
     section.appendChild(settingsHeading('rotate', '自動整理'));
     section.appendChild(el('p', 'sb-settings-note',
-      '起動後、メールを少しずつ分類し、要約と差分を裏で更新する。間隔 0 で停止する。'));
+      '起動後、メールを少しずつ分類し、要約と差分を画面の裏で更新します。間隔を0にすると停止します。'));
     section.appendChild(settingsToggle('自動整理を続ける', draft.organize.enabled, function (value) {
       draft.organize.enabled = value;
-    }, '切ると、起動時の1回だけ整理する。'));
+    }, 'オフにすると、起動時に1回だけ整理します。'));
     section.appendChild(settingsNumberField('間隔', draft.organize.interval, 0, 3600, 1, '秒', function (value) {
       draft.organize.interval = value;
     }));
@@ -1657,7 +2969,7 @@
     display.addEventListener('change', function () { draft.organize.display = display.value; });
     section.appendChild(settingsValueField('進み具合の表示', display, ''));
     section.appendChild(el('p', 'sb-settings-note',
-      '表示方法は自動整理だけに使う。更新ボタンで始めた更新は、いつも大きなパネルで出す。'));
+      'この表示方法は自動整理にだけ使います。更新ボタンで始めた更新は、常に大きなパネルで表示します。'));
     return section;
   }
 
@@ -1666,36 +2978,108 @@
     section.id = 'sb-log-section';
     section.tabIndex = -1;
     section.appendChild(settingsHeading('file', 'ログと環境'));
-    section.appendChild(el('p', 'sb-settings-note', 'ログに残すのは件数、分類、処理時間、失敗理由、操作回数だけ。件名、本文、宛先、下書きは残さない。'));
-    var retention = el('input', 'sb-settings-input');
-    retention.type = 'number';
-    retention.min = '1';
-    retention.max = '3650';
-    retention.step = '1';
-    retention.value = String(draft.logging.retention_days);
-    retention.setAttribute('aria-label', 'ログの保持日数');
-    retention.addEventListener('input', function () { draft.logging.retention_days = Number(retention.value); });
-    section.appendChild(settingsValueField('ログの保持日数', retention, '日'));
+    section.appendChild(el('p', 'sb-settings-note',
+      'ログに残すのは、件数、分類、処理時間、失敗理由、操作回数だけです。件名、本文、宛先、下書きは残しません。'));
+
+    section.appendChild(settingsNumberField('ログの保持日数', draft.logging.retention_days, 1, 3650, 1, '日', function (value) {
+      draft.logging.retention_days = value;
+    }));
+
     var dir = el('code', 'sb-settings-path', draft.logging.dir || '—');
     section.appendChild(settingsValueField('ログの保存先', dir, ''));
-    section.appendChild(el('p', 'sb-settings-note', '持ち帰りログには、実行結果、環境確認、失敗理由だけを入れる。件名、本文、宛先は入れない。'));
-    var actions = el('div', 'sb-settings-actions');
-    var bundle = el('button', 'sb-live-btn');
-    bundle.type = 'button';
-    add(bundle, icon('download'), el('span', null, '持ち帰りログを開く'));
-    bundle.addEventListener('click', function () {
+
+    var operations = el('div', 'sb-settings-operations');
+
+    var bundle = el('div', 'sb-settings-operation');
+    bundle.appendChild(el('b', null, '持ち帰りログ'));
+    bundle.appendChild(el('p', 'sb-settings-note',
+      '実行結果、環境確認、失敗理由を1つの zip にまとめます。'));
+    var bundleButton = el('button', 'sb-live-btn');
+    bundleButton.type = 'button';
+    add(bundleButton, icon('download'), el('span', null, '持ち帰り用ログを開く'));
+    bundleButton.addEventListener('click', function () {
       closeSettings(true);
       if (typeof window.SB_SHOW_LOGS === 'function') { window.SB_SHOW_LOGS(); }
     });
-    var doctor = el('button', 'sb-live-btn');
-    doctor.type = 'button';
-    add(doctor, icon('activity'), el('span', null, '環境測定を開く'));
-    doctor.addEventListener('click', function () {
+    bundle.appendChild(bundleButton);
+    operations.appendChild(bundle);
+
+    var doctor = el('div', 'sb-settings-operation');
+    doctor.appendChild(el('b', null, '環境チェック'));
+    doctor.appendChild(el('p', 'sb-settings-note',
+      'Outlook、AI、検索、予定の接続を確認します。'));
+    var doctorButton = el('button', 'sb-live-btn');
+    doctorButton.type = 'button';
+    add(doctorButton, icon('activity'), el('span', null, '環境チェックを開く'));
+    doctorButton.addEventListener('click', function () {
       closeSettings(true);
       if (typeof window.SB_SHOW_DOCTOR === 'function') { window.SB_SHOW_DOCTOR(); }
     });
-    add(actions, bundle, doctor);
-    section.appendChild(actions);
+    doctor.appendChild(doctorButton);
+    operations.appendChild(doctor);
+
+    var reset = el('div', 'sb-settings-operation');
+    reset.appendChild(el('b', null, '表示データ'));
+    reset.appendChild(el('p', 'sb-settings-note',
+      'view.json、ai-cache.json、ai-profile.json を data/reset-<timestamp> へ移動します。削除はしません。メール、設定、ログは対象外です。'));
+    var resetButton = el('button', 'sb-live-btn is-danger');
+    resetButton.type = 'button';
+    add(resetButton, icon('trash'), el('span', null, '表示データをリセット'));
+    resetButton.addEventListener('click', function () {
+      if (!window.confirm('表示データを data/reset-<timestamp> へ移動します。削除はしません。続けますか？')) {
+        return;
+      }
+      if (typeof window.SB_RESET_DISPLAY !== 'function') {
+        settingsFail('この画面では表示データをリセットできません。');
+        return;
+      }
+      settingsError = '';
+      settingsMessage = '表示データを移動しています…';
+      render(LAST_DATA);
+      window.SB_RESET_DISPLAY().then(function (result) {
+        settingsError = '';
+        settingsMessage = result.folder
+          ? '表示データを ' + result.folder + ' へ移動しました。'
+          : '移動する表示データはありませんでした。';
+        render(LAST_DATA);
+      }).catch(function () {
+        settingsFail('表示データを移動できませんでした。');
+      });
+    });
+    reset.appendChild(resetButton);
+    operations.appendChild(reset);
+
+    section.appendChild(operations);
+
+    var env = el('div', 'sb-settings-operation');
+    env.appendChild(el('b', null, 'ユーザー環境変数'));
+    env.appendChild(el('p', 'sb-settings-note',
+      '保存と削除はコマンド画面の configure.cmd で行います。画面からは変更しません。既存の値は上書きしません。'));
+    env.appendChild(el('code', 'sb-settings-path', 'configure.cmd --write-user-env'));
+    env.appendChild(el('p', 'sb-settings-note',
+      'このアプリが保存した値だけを削除するときは、configure.cmd --clear-user-env を使います。'));
+    section.appendChild(env);
+
+    return section;
+  }
+
+  function settingsAboutSection() {
+    var section = el('div', 'sb-settings-section');
+    section.id = 'sb-about-section';
+    section.setAttribute('role', 'tabpanel');
+    section.tabIndex = -1;
+    var title = el('h3', 'sb-settings-h');
+    title.appendChild(icon('info'));
+    title.appendChild(el('span', null, 'このアプリについて'));
+    section.appendChild(title);
+    var meta = isObj(window.SB_META) ? window.SB_META : {};
+    var version = str(meta.version) || '不明';
+    var row = el('div', 'sb-settings-operation');
+    row.appendChild(el('b', null, 'バージョン'));
+    row.appendChild(el('code', 'sb-settings-path', version));
+    row.appendChild(el('p', 'sb-settings-note',
+      '不具合を連絡するときは、このバージョンを伝えてください。'));
+    section.appendChild(row);
     return section;
   }
 
@@ -1706,10 +3090,10 @@
     section.tabIndex = -1;
     var title = el('h3', 'sb-settings-h');
     title.appendChild(icon('filter'));
-    title.appendChild(el('span', null, 'メールの分け方'));
+    title.appendChild(el('span', null, 'メールの分類'));
     section.appendChild(title);
     section.appendChild(el('p', 'sb-settings-note',
-      'メールを置く列を決める。作業の種類ではない。既定の4分類は名前と役割を変えられない。'));
+      'メールをどの列に置くかを決めます。作業の種類を分ける設定ではありません。既定の4分類は、名前と役割を変えられません。'));
     var preview = el('div', 'sb-settings-cats-preview');
     draft.categories.forEach(function (item) {
       if (!item.builtin) { return; }
@@ -1746,14 +3130,14 @@
       del.appendChild(icon('trash'));
       del.addEventListener('click', function () {
         draft.categories = draft.categories.filter(function (x) { return x.id !== item.id; });
-        settingsMessage = '「' + item.label + '」を削除しました。保存すると、この分類のメールは不明になります。';
+        settingsMessage = '「' + item.label + '」を削除しました。保存すると、この分類だったメールは「不明」になります。';
         settingsError = '';
         render(LAST_DATA);
       });
       row.appendChild(del);
       list.appendChild(row);
     });
-    if (!custom) { list.appendChild(el('p', 'sb-settings-note', '追加した分類はない。')); }
+    if (!custom) { list.appendChild(el('p', 'sb-settings-note', '追加した分類はありません。')); }
     section.appendChild(list);
 
     var addRow = el('div', 'sb-settings-add');
@@ -1769,10 +3153,10 @@
     addButton.appendChild(el('span', null, '追加'));
     addButton.addEventListener('click', function () {
       var label = addName.value.trim();
-      if (!label) { settingsFail('分類の名前を入れてください。'); return; }
-      if (draft.categories.length >= 12) { settingsFail('分類は12個までです。'); return; }
+      if (!label) { settingsFail('分類の名前を入力してください。'); return; }
+      if (draft.categories.length >= 12) { settingsFail('分類は12個まで追加できます。'); return; }
       if (draft.categories.some(function (x) { return x.label === label; })) {
-        settingsFail('同じ名前の分類があります。');
+        settingsFail('同じ名前の分類がすでにあります。');
         return;
       }
       var used = {};
@@ -1796,12 +3180,33 @@
     section.tabIndex = -1;
     var title = el('h3', 'sb-settings-h');
     title.appendChild(icon('clock'));
-    title.appendChild(el('span', null, '作業見積り'));
+    title.appendChild(el('span', null, '作業時間の見積り'));
     section.appendChild(title);
     section.appendChild(el('p', 'sb-settings-note',
-      '1件の作業にかかる時間。3手の順位には使わず、空き時間との比較にだけ使う。分は内部の値で、画面は時間で出す。'));
-    var models = el('div', 'sb-settings-models');
+      '1件の作業にかかる時間を設定します。順位は決めず、空き時間との比較にだけ使います。'));
+
+    section.appendChild(el('p', 'sb-settings-sample',
+      '例：返信が0.25時間なら、空き時間が2時間の日は8件分に相当します。'));
+
+    var defaultModel = el('select', 'sb-settings-select');
+    draft.effort_models.forEach(function (item) {
+      var option = el('option', null, item.label + '（' + duration(item.minutes) + '）');
+      option.value = item.id;
+      if (draft.default_effort_model === item.id) { option.selected = true; }
+      defaultModel.appendChild(option);
+    });
+    defaultModel.setAttribute('aria-label', '既定の工数モデル');
+    defaultModel.addEventListener('change', function () {
+      draft.default_effort_model = defaultModel.value;
+    });
+    section.appendChild(settingsValueField('既定の作業時間', defaultModel, ''));
+    section.appendChild(el('p', 'sb-settings-note',
+      'AI が作業時間を判断できないときに使います。期限と順位はアプリが決め、AI には決めさせません。'));
+
+    var models = el('div', 'sb-settings-models sb-settings-effort-cards');
     draft.effort_models.forEach(function (item, index) {
+      var card = el('div', 'sb-settings-effort-card');
+      add(card, el('b', null, item.label), el('small', null, '1件あたりの時間'));
       var minutes = el('input', 'sb-settings-input sb-settings-minutes');
       minutes.type = 'number';
       minutes.min = '0.25';
@@ -1809,16 +3214,15 @@
       minutes.step = '0.25';
       minutes.value = String(Math.round((Number(item.minutes) / 60) * 100) / 100);
       minutes.setAttribute('aria-label', item.label + 'の時間');
-      minutes.addEventListener('input', function () { draft.effort_models[index].hours = minutes.value; });
-      var row = el('label', 'sb-settings-field');
-      row.appendChild(el('span', null, item.label));
-      row.appendChild(minutes);
-      row.appendChild(el('span', 'sb-settings-unit', '時間'));
-      models.appendChild(row);
+      minutes.addEventListener('input', function () {
+        draft.effort_models[index].hours = minutes.value;
+      });
+      var hoursRow = el('label', 'sb-settings-field sb-settings-hours');
+      add(hoursRow, minutes, el('span', null, '時間'));
+      card.appendChild(hoursRow);
+      models.appendChild(card);
     });
     section.appendChild(models);
-    section.appendChild(el('p', 'sb-settings-sample',
-      '返信だけ 0.25時間。今日の空きが2時間なら、単純計算で8件分。'));
     return section;
   }
 
@@ -1832,7 +3236,7 @@
     title.appendChild(el('span', null, '勤務時間'));
     section.appendChild(title);
     section.appendChild(el('p', 'sb-settings-note',
-      '空き時間を計算する範囲。予定の作成、変更、削除はしない。'));
+      '空き時間を計算する時間帯を決めます。予定の作成、変更、削除はしません。'));
     var work = el('div', 'sb-settings-time');
     var start = el('input', 'sb-settings-input');
     start.type = 'time';
@@ -1849,18 +3253,42 @@
     return section;
   }
 
+  function identityGroupTitle(groupId) {
+    return {
+      me: '自分', team: '同チーム', internal: '社内', customer: '顧客', partner: 'パートナー'
+    }[groupId] || groupId;
+  }
+
+  function identityLabelProblem(draft) {
+    var groups = ['me', 'team', 'internal', 'customer', 'partner'];
+    for (var i = 0; i < groups.length; i += 1) {
+      var groupId = groups[i];
+      var value = draft.identity[groupId] || {};
+      var list = Array.isArray(value.groups) ? value.groups : [];
+      for (var j = 0; j < list.length; j += 1) {
+        var label = normalizeLabel(list[j].label);
+        var hasAddress = (list[j].addresses || []).some(function (address) {
+          return String(address || '').trim() !== '';
+        });
+        if (hasAddress && !label) {
+          return '「' + identityGroupTitle(groupId) + '」の表示名（ラベル）を入れてください。';
+        }
+      }
+    }
+    return '';
+  }
+
   function identityPayload(draft) {
     var out = {};
     ['me', 'team', 'internal', 'customer', 'partner'].forEach(function (groupId) {
       var value = draft.identity[groupId];
-      if (groupId === 'me' || groupId === 'team') {
-        out[groupId] = { addresses: value.addresses.slice(), names: value.names.slice() };
-        return;
-      }
+      var groups = Array.isArray(value.groups) && value.groups.length
+        ? value.groups
+        : identityGroupsFromPairs(value);
       var addresses = [];
       var names = [];
       var labelOnly = [];
-      value.groups.forEach(function (group) {
+      groups.forEach(function (group) {
         var label = normalizeLabel(group.label);
         if (label && !group.addresses.length) { labelOnly.push(label); return; }
         group.addresses.forEach(function (address) {
@@ -1870,7 +3298,13 @@
         });
       });
       names = names.concat(labelOnly);
-      out[groupId] = { addresses: addresses, names: names };
+      out[groupId] = {
+        addresses: addresses,
+        names: names
+      };
+      if (groupId !== 'me' && groupId !== 'team') {
+        out[groupId].match_mode = identityMatchModeOf(value);
+      }
     });
     return out;
   }
@@ -1885,16 +3319,16 @@
       var item = draft.categories[i];
       var label = str(item.label);
       label = label ? label.trim() : '';
-      if (!label) { settingsFail('分類の名前を入れてください。'); return; }
-      if (ids[item.id] || labels[label]) { settingsFail('分類の名前か id が重なっています。'); return; }
+      if (!label) { settingsFail('分類の名前を入力してください。'); return; }
+      if (ids[item.id] || labels[label]) { settingsFail('分類の名前が重なっています。'); return; }
       ids[item.id] = true;
       labels[label] = true;
       categories.push({ id: item.id, label: label, role: item.role, builtin: item.builtin === true });
     }
-    if (categories.length > 12) { settingsFail('分類は12個までです。'); return; }
+    if (categories.length > 12) { settingsFail('分類は12個まで追加できます。'); return; }
     if (!/^\d\d:\d\d$/.test(draft.workday.start) || !/^\d\d:\d\d$/.test(draft.workday.end)
       || draft.workday.start >= draft.workday.end) {
-      settingsFail('勤務時間は、開始を終了より前にしてください。');
+      settingsFail('勤務時間は、開始時刻を終了時刻より前にしてください。');
       return;
     }
     var models = [];
@@ -1907,10 +3341,15 @@
       }
       models.push({ id: model.id, label: model.label, minutes: Math.round(hours * 60) });
     }
+    if (!models.some(function (model) { return model.id === draft.default_effort_model; })) {
+      settingsFail('既定の作業時間を選んでください。');
+      return;
+    }
     var payload = {
       categories: categories,
       workday: { start: draft.workday.start, end: draft.workday.end },
-      effort_models: models
+      effort_models: models,
+      default_effort_model: str(draft.default_effort_model)
     };
     if (isObj(draft.prompts)) {
       var prompts = draft.prompts;
@@ -1920,7 +3359,7 @@
         var task = promptTaskList[k];
         if (task.base_stale) {
           settingsTab = 'prompt';
-          settingsFail(task.label + 'の基本プロンプトが古い。置き換えるか、今の文を残してください。');
+          settingsFail(task.label + 'の基本プロンプトが古い版です。新しい標準文に置き換えるか、今の文を残してください。');
           return;
         }
         var entry = { id: task.id };
@@ -1968,6 +3407,12 @@
         payload.prompts.aux = prompts.aux;
       }
     }
+    var identityProblem = identityLabelProblem(draft);
+    if (identityProblem) {
+      settingsTab = 'identity';
+      settingsFail(identityProblem);
+      return;
+    }
     payload.identity = identityPayload(draft);
     payload.connection = {
       outlook: draft.connection.outlook === true,
@@ -2006,9 +3451,13 @@
       settingsDraft = null;
       settingsMessage = '';
       settingsError = '';
+      settingsErrorCode = '';
+      settingsErrorWithCode = '';
       render(LAST_DATA);
     }).catch(function (e) {
-      settingsFail('保存できません: ' + (e && e.message ? e.message : 'unknown'));
+      var code = e && e.message ? e.message : 'unknown';
+      if (String(code).indexOf('identity_') === 0) { settingsTab = 'identity'; }
+      settingsFail(settingsErrorMessage(code), settingsErrorNeedsCode(code) ? code : '');
     });
   }
 
@@ -2133,6 +3582,13 @@
     return h;
   }
 
+  function searchEmptyNote() {
+    var empty = el('p', 'sb-empty sb-search-empty', 'このパネルに一致なし');
+    empty.setAttribute('data-search-empty', '');
+    empty.hidden = true;
+    return empty;
+  }
+
   function threadNode(threadId) {
     return document.querySelector('[data-thread-id="' + String(threadId).replace(/"/g, '') + '"]');
   }
@@ -2150,7 +3606,7 @@
       if (!thread && str(t.id) === threadId) { thread = t; }
     });
     if (!thread) {
-      return { ok: false, reason: 'このメールは一覧にありません。更新してください。' };
+      return { ok: false, reason: 'このメールは一覧にありません。一覧を更新してください。' };
     }
     if (thread.hidden === true) {
       return { ok: false, reason: 'このメールは非表示です。HIDDEN で戻すとカードを開けます。' };
@@ -2201,7 +3657,7 @@
       e.stopPropagation();
       if (button.getAttribute('aria-disabled') === 'true') { return; }
       if (!revealThread(str(threadId))) {
-        markControlDisabled(button, 'カードを表示できませんでした。更新してください。');
+        markControlDisabled(button, 'カードを表示できませんでした。一覧を更新してください。');
       }
     }, 'is-jump', available.ok ? 'カードへ: ' + show(subject) : available.reason);
     if (!available.ok) { markControlDisabled(button, available.reason); }
@@ -2236,8 +3692,15 @@
     }, 'is-open', 'Outlook で開く');
   }
 
-  function noteItem(x, byId) {
+  function lensSearchKey(x, scope, extra, title, index) {
+    var threadId = str(x && x.thread_id);
+    if (threadId) { return 'mail:' + threadId; }
+    return 'lens:' + (scope || '') + ':' + (extra || '') + ':' + (title || 'list') + ':' + index;
+  }
+
+  function noteItem(x, byId, key) {
     var li = el('li', 'sb-lens-item is-' + (x.importance === 'high' || x.importance === 'low' ? x.importance : 'mid'));
+    if (key) { li.setAttribute('data-search-key', key); }
     var line = el('div', 'sb-lens-line');
     var badge = el('span', 'sb-priority is-' + (x.importance === 'high' || x.importance === 'low' ? x.importance : 'mid'),
       x.importance === 'high' ? '重要' : x.importance === 'low' ? '低' : '中');
@@ -2256,7 +3719,7 @@
     return li;
   }
 
-  function lens(title, items, byId, extra, summary) {
+  function lens(title, items, byId, extra, summary, scope) {
     var list = objects(items);
     if (!list.length && !str(summary)) { return null; }
     var sec = el('section', 'sb-lens' + (extra ? ' ' + extra : ''));
@@ -2266,28 +3729,27 @@
 
     var ul = el('ul', 'sb-lens-list');
     var first = Math.min(2, list.length);
-    list.slice(0, first).forEach(function (x) { ul.appendChild(noteItem(x, byId)); });
+    list.slice(0, first).forEach(function (x, index) {
+      ul.appendChild(noteItem(x, byId, lensSearchKey(x, scope, extra, title, index)));
+    });
     sec.appendChild(ul);
     if (list.length <= first) { return sec; }
 
-    var rest = el('div', 'sb-lens-rest');
-    rest.hidden = true;
+    var more = el('details', 'sb-more');
+    more.setAttribute('data-state-key', 'lens:' + (scope || '') + ':' + (extra || '') + ':' + (title || 'list') + ':more');
+    var sum = el('summary');
+    add(sum, chevron(),
+      el('span', 'sb-when-closed', 'もっと見る（残り ' + (list.length - first) + ' 件）'),
+      el('span', 'sb-when-open', '閉じる'));
+    more.appendChild(sum);
+    var rest = el('div', 'sb-more-body');
     var restList = el('ul', 'sb-lens-list');
-    list.slice(first).forEach(function (x) { restList.appendChild(noteItem(x, byId)); });
-    rest.appendChild(restList);
-    sec.appendChild(rest);
-
-    var btn = el('button', 'sb-note-more', 'もっと見る（残り ' + (list.length - first) + ' 件）');
-    btn.type = 'button';
-    var open = false;
-    btn.addEventListener('click', function () {
-      open = !open;
-      rest.hidden = !open;
-      btn.textContent = open ? '閉じる' : 'もっと見る（残り ' + (list.length - first) + ' 件）';
-      btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    list.slice(first).forEach(function (x, index) {
+      restList.appendChild(noteItem(x, byId, lensSearchKey(x, scope, extra, title, first + index)));
     });
-    btn.setAttribute('aria-expanded', 'false');
-    sec.appendChild(btn);
+    rest.appendChild(restList);
+    more.appendChild(rest);
+    sec.appendChild(more);
     return sec;
   }
 
@@ -2299,13 +3761,17 @@
     return isObj(panel.overview) ? panel.overview : {};
   }
 
-  function bulletList(bullets, byId, limit) {
+  function bulletList(bullets, byId, limit, prefix) {
     var list = el('div', 'sb-bullets');
+    var index = 0;
     function append(x) {
       var kind = KIND[x.kind] ? x.kind : 'change';
       var thread = byId[x.thread_id];
       var hasBody = str(x.evidence) || thread;
       var item = el('details', 'sb-bullet is-' + (x.importance === 'high' ? 'high' : 'normal') + (hasBody ? '' : ' is-plain'));
+      item.setAttribute('data-state-key', 'bullet:' + (prefix || 'list') + ':' + (str(x.thread_id) || ('i' + index)));
+      item.setAttribute('data-search-key', (prefix || 'list') + ':' + index);
+      index += 1;
       var sum = el('summary');
       var k = el('span', 'sb-kind is-' + kind);
       add(k, icon(kind), el('span', null, KIND[kind]));
@@ -2332,12 +3798,19 @@
     }
     bullets.slice(0, limit).forEach(append);
     if (bullets.length > limit) {
-      var more = el('button', 'sb-note-more', '残り ' + (bullets.length - limit) + ' 件を見る');
-      more.type = 'button';
-      more.addEventListener('click', function () {
-        bullets.slice(limit).forEach(append);
-        more.remove();
+      var more = el('details', 'sb-more');
+      more.setAttribute('data-state-key', (prefix || 'list') + ':more');
+      var sum = el('summary');
+      add(sum, chevron(),
+        el('span', 'sb-when-closed', 'もっと見る（残り ' + (bullets.length - limit) + ' 件）'),
+        el('span', 'sb-when-open', '閉じる'));
+      more.appendChild(sum);
+      var rest = el('div', 'sb-more-body');
+      bullets.slice(limit).forEach(function (x) {
+        append(x);
+        rest.appendChild(list.lastChild);
       });
+      more.appendChild(rest);
       list.appendChild(more);
     }
     return list;
@@ -2346,14 +3819,18 @@
   function brief(d, byId) {
     var b = isObj(d.brief) ? d.brief : {};
     var sec = el('section', 'sb-panel sb-brief');
+    sec.setAttribute('data-search-panel', 'brief');
     var head = panelHead('BRIEF', '今日の自分の動き');
-    if (b.status === 'fallback') { head.appendChild(el('span', 'sb-panel-sub sb-brief-mode', '決定的な要約')); }
+    if (b.status === 'fallback') { head.appendChild(el('span', 'sb-panel-sub sb-brief-mode', 'AI を使わない要約')); }
     if (b.status === 'stale') { head.appendChild(el('span', 'sb-panel-sub sb-brief-mode', '前回の要約')); }
     sec.appendChild(head);
 
     if (str(b.notice)) { sec.appendChild(el('p', 'sb-notice', b.notice)); }
 
     var bullets = objects(b.bullets);
+    var countEl = el('span', 'sb-panel-sub', String(bullets.length));
+    countEl.setAttribute('data-search-count', '');
+    head.appendChild(countEl);
     var activity = objects(b.activity);
     var report = objects(b.report);
     var insights = objects(b.insights);
@@ -2365,13 +3842,13 @@
     var ov = overviewOf(b);
     var lanes = el('div', 'sb-brief-lanes');
     add(lanes,
-      lens('自分の動き', activity, byId, 'is-activity', ov.activity),
-      lens('上長に共有するなら', report, byId, 'is-report', ov.report),
-      lens('気づき', insights, byId, 'is-insight', ov.insights));
+      lens('自分の動き', activity, byId, 'is-activity', ov.activity, 'brief'),
+      lens('上長に共有するなら', report, byId, 'is-report', ov.report, 'brief'),
+      lens('気づき', insights, byId, 'is-insight', ov.insights, 'brief'));
     if (lanes.firstChild) { sec.appendChild(lanes); }
     if (bullets.length) {
       sec.appendChild(focusHead('今日の焦点'));
-      sec.appendChild(bulletList(bullets, byId, 3));
+      sec.appendChild(bulletList(bullets, byId, 3, 'brief'));
     }
 
     var unknowns = strings(b.unknowns);
@@ -2381,6 +3858,7 @@
       u.appendChild(document.createTextNode(unknowns.join(' / ')));
       sec.appendChild(u);
     }
+    sec.appendChild(searchEmptyNote());
     return sec;
   }
 
@@ -2683,7 +4161,7 @@
             ev.stopPropagation();
             if (jump.getAttribute('aria-disabled') === 'true') { return; }
             if (!jumpToThread(t.id)) {
-              markControlDisabled(jump, 'カードを表示できませんでした。更新してください。', 'メールのカードを開けません');
+              markControlDisabled(jump, 'カードを表示できませんでした。一覧を更新してください。', 'メールのカードを開けません');
             }
           });
           add(row, jump, el('span', null, show(t.subject)));
@@ -3037,6 +4515,25 @@
     return link;
   }
 
+  // 予定を Outlook で開く。ID は action の中だけに置き、画面には出さない。
+  function sched2OpenEventButton(e, extraClass) {
+    var action = isObj(e.local_action) ? e.local_action : null;
+    if (!action || action.kind !== 'open_event' || typeof window.SB_OPEN_EVENT !== 'function') {
+      return null;
+    }
+    var button = el('button', 'sb-sched-open sb-sched2-open-text' + (extraClass ? ' ' + extraClass : ''));
+    button.type = 'button';
+    button.title = 'Outlook で開く';
+    button.setAttribute('aria-label', 'Outlook で開く');
+    add(button, icon('external'), el('span', null, 'Outlook で開く'));
+    button.addEventListener('click', function (ev) {
+      ev.stopPropagation();
+      ev.preventDefault();
+      window.SB_OPEN_EVENT(action);
+    });
+    return button;
+  }
+
   function sched2EnsureDialogs() {
     if (!SCHED2_EVENT_DIALOG) {
       var dlg = el('dialog', 'sb-sched2-dialog');
@@ -3130,8 +4627,12 @@
     kv(dl, '詳細', e.private === true ? '非公開の予定です。' : (str(e.detail) || DASH));
     body.appendChild(dl);
 
+    var actions = el('div', 'sb-sched2-actions');
     var teams = sched2TeamsLink(e, true);
-    if (teams) { body.appendChild(teams); }
+    if (teams) { actions.appendChild(teams); }
+    var openEvent = sched2OpenEventButton(e);
+    if (openEvent) { actions.appendChild(openEvent); }
+    if (actions.firstChild) { body.appendChild(actions); }
 
     if (e.private !== true) {
       var tickets = ticketIndex(d.threads);
@@ -3193,6 +4694,8 @@
       li.appendChild(main);
       var teams = sched2TeamsLink(e, false);
       if (teams) { li.appendChild(teams); }
+      var openEvent = sched2OpenEventButton(e);
+      if (openEvent) { li.appendChild(openEvent); }
       list.appendChild(li);
     });
     if (!dlg.open) {
@@ -3279,6 +4782,7 @@
       (e.private === true ? ' is-private' : '') + (e.tentative === true ? ' is-tentative' : '') +
       (cluster.events.length > 1 ? ' is-overlap' : '') + (front ? ' is-front' : ''));
     card.tabIndex = 0;
+    card.setAttribute('data-search-key', 'schedule:' + searchEventKey(e));
     card.setAttribute('role', 'button');
     card.setAttribute('aria-controls', cluster.events.length > 1 ? 'sb-sched2-overlap-dialog' : 'sb-sched2-event-dialog');
     card.setAttribute('aria-expanded', 'false');
@@ -3293,10 +4797,16 @@
     card.style.zIndex = front ? '20' : String(2 + item.clusterIndex);
     var line = el('div', 'sb-sched2-eventline');
     add(line, el('span', 'sb-sched2-time', hm(e.start_at) || DASH), el('span', 'sb-sched2-subject', eventSubject(e)));
-    line.appendChild(sched2StatusChips(e, isLive, isPast, cluster.events.length, false));
+    line.appendChild(sched2StatusChips(e, isLive, isPast, count > 1 ? count : 0, false));
     var teams = sched2TeamsLink(e, false);
     if (teams) { line.appendChild(teams); }
     card.appendChild(line);
+    var openEvent = sched2OpenEventButton(e, 'sb-sched2-card-open');
+    if (openEvent) {
+      var action = el('div', 'sb-sched2-eventopen');
+      action.appendChild(openEvent);
+      card.appendChild(action);
+    }
     function open() {
       if (cluster.events.length > 1) { sched2OpenOverlap(d, day, cluster, card); }
       else { sched2OpenEvent(d, day, e, 0, card); }
@@ -3322,6 +4832,7 @@
       allDay.forEach(function (e) {
         var chip = el('button', 'sb-sched2-allday-chip');
         chip.type = 'button';
+        chip.setAttribute('data-search-key', 'schedule:' + searchEventKey(e));
         chip.title = '終日。押すと詳細';
         chip.setAttribute('aria-label', '終日 ' + eventSubject(e) + '。押すと詳細');
         add(chip, icon('calendar'), el('span', null, eventSubject(e)));
@@ -3329,6 +4840,8 @@
         row.appendChild(chip);
         var allDayTeams = sched2TeamsLink(e, false);
         if (allDayTeams) { row.appendChild(allDayTeams); }
+        var allDayOpen = sched2OpenEventButton(e);
+        if (allDayOpen) { row.appendChild(allDayOpen); }
       });
       band.appendChild(row);
     }
@@ -3415,9 +4928,15 @@
   function schedulePanel(d) {
     var s = isObj(d.schedule) ? d.schedule : null;
     var sec = el('section', 'sb-panel sb-sched sb-sched2');
+    sec.setAttribute('data-search-panel', 'schedule');
     if (!s || s.enabled === false || s.status === 'disabled') {
-      sec.appendChild(panelHead('SCHEDULE', '今日は何時が空くか'));
+      var disabledHead = panelHead('SCHEDULE', '今日は何時が空くか');
+      var disabledCount = el('span', 'sb-panel-sub', '0');
+      disabledCount.setAttribute('data-search-count', '');
+      disabledHead.appendChild(disabledCount);
+      sec.appendChild(disabledHead);
       sec.appendChild(el('p', 'sb-empty', '予定は使っていません。期限だけで3手を出します。'));
+      sec.appendChild(searchEmptyNote());
       return sec;
     }
 
@@ -3451,6 +4970,9 @@
       stats.title = nextText + ' ／ ' + (stale ? '前回の空き ' : '今日の空き ') + (free === null ? DASH : duration(free)) +
         (today.largest_gap_minutes !== null ? '（最長 ' + duration(today.largest_gap_minutes) + '）' : '');
       head.appendChild(stats);
+      var countEl = el('span', 'sb-panel-sub', String(today.events.length));
+      countEl.setAttribute('data-search-count', '');
+      head.appendChild(countEl);
       sec.appendChild(head);
       if (s.status === 'failed') {
         sec.appendChild(el('p', 'sb-notice', today.events.length
@@ -3479,6 +5001,7 @@
           draw(focus ? date : null);
         }));
       sec.appendChild(body);
+      sec.appendChild(searchEmptyNote());
 
       if (focusDate) {
         var card = sec.querySelector('.sb-sched2-card[data-date="' + focusDate + '"]');
@@ -3631,10 +5154,13 @@
   function actionPanel(d, byId) {
     var actions = objects(d.actions);
     var sec = el('section', 'sb-panel sb-today');
+    sec.setAttribute('data-search-panel', 'action');
     var head = sectionCode('TODAY', '今日の3手', 'bolt');
     var candidate = actions.length && actions[0].candidate === true;
     if (candidate) { head.appendChild(el('span', 'sb-panel-sub sb-brief-mode', 'ACT 0 の候補')); }
-    head.appendChild(el('span', 'sb-count', String(actions.length)));
+    var countEl = el('span', 'sb-count', String(actions.length));
+    countEl.setAttribute('data-search-count', '');
+    head.appendChild(countEl);
     sec.appendChild(head);
 
     var s = isObj(d.schedule) ? d.schedule : null;
@@ -3671,11 +5197,13 @@
 
     if (!actions.length) {
       sec.appendChild(el('p', 'sb-empty', '今日動かすものはない。分類と期限を見直す。'));
+      sec.appendChild(searchEmptyNote());
       return sec;
     }
     var list = el('ol', 'sb-actions');
     actions.forEach(function (a, index) {
       var row = el('li', 'sb-action' + (a.candidate === true ? ' is-candidate' : ''));
+      row.setAttribute('data-search-key', str(a.thread_id) ? 'mail:' + str(a.thread_id) : 'action:' + index);
       var top = el('div', 'sb-action-top');
       var labels = el('div', 'sb-action-labels');
       var buttons = el('div', 'sb-action-buttons');
@@ -3724,6 +5252,7 @@
       list.appendChild(row);
     });
     sec.appendChild(list);
+    sec.appendChild(searchEmptyNote());
     if (candidate) {
       sec.appendChild(el('p', 'sb-note', 'ACT が0件のため、期限・重要・返信待ち・未読から候補を出している。'));
     }
@@ -3753,8 +5282,10 @@
     if (!cases.length && !looseThreads.length && count === 0) { return null; }
     var newSpam = num(hidden.new_spam) || 0;
     var badge = el('span', 'sb-count', String(count));
+    badge.setAttribute('data-search-count', '');
     badge.title = '非表示のスレッド数';
-    var f = foldSection('sb-hidden', 'HIDDEN', '非表示にした案件とメール', 'hidden', badge);
+    var f = foldSection('sb-hidden', 'HIDDEN', '非表示にした案件とメール', 'hidden', badge, 'hidden');
+    f.wrap.setAttribute('data-search-panel', 'hidden');
     if (newSpam > 0) {
       var spamChip = el('span', 'sb-chip is-spam', '新着 ' + newSpam);
       spamChip.title = 'スパムに指定した送信者から届いた新着。戻すと送信者の指定も解除する。';
@@ -3767,12 +5298,10 @@
     var totalPages = Math.max(1, Math.ceil(entries.length / HIDDEN_PAGE_SIZE));
     var page = Math.min(HIDDEN_PAGE, totalPages - 1);
     var list = el('div', 'sb-hidden-list');
-    var pager = el('div', 'sb-pager');
-    var prev = el('button', 'sb-live-btn sb-page-btn', '前へ');
-    var next = el('button', 'sb-live-btn sb-page-btn', '次へ');
-    var label = el('span', 'sb-page-label');
-    prev.type = 'button';
-    next.type = 'button';
+    var pg = pageNav('非表示のページ送り');
+    var pager = pg.nav;
+    var prev = pg.prev;
+    var next = pg.next;
 
     var restoreAll = iconButton('check', 'すべて戻す', function () {
       if (typeof window.SB_TRIAGE_ALL === 'function') { window.SB_TRIAGE_ALL(); }
@@ -3786,6 +5315,12 @@
       entries.slice(start, end).forEach(function (entry) {
         var item = entry.item;
         var row = el('div', 'sb-hidden-item');
+        if (entry.type === 'thread') {
+          var hiddenKey = str(item.thread_id) || str(item.id);
+          if (hiddenKey) {
+            row.setAttribute('data-search-key', 'mail:' + hiddenKey);
+          }
+        }
         var content = el('div', 'sb-hidden-body');
         content.appendChild(el('b', null, show(item.name || item.title)));
         var meta = el('div', 'sb-hidden-meta');
@@ -3829,14 +5364,15 @@
         list.appendChild(row);
       });
       HIDDEN_PAGE = page;
-      label.textContent = (page + 1) + ' / ' + totalPages + '（' + (start + 1) + '-' + end + ' / ' + entries.length + '）';
-      prev.disabled = page <= 0;
-      next.disabled = page >= totalPages - 1;
+      updatePageNav(pg, page, totalPages, entries.length, start, end);
     }
-    prev.addEventListener('click', function () { if (page > 0) { page -= 1; draw(); } });
-    next.addEventListener('click', function () { if (page < totalPages - 1) { page += 1; draw(); } });
+    prev.addEventListener('click', function () {
+      if (page > 0) { page -= 1; draw(); focusPage(pg, page, totalPages); }
+    });
+    next.addEventListener('click', function () {
+      if (page < totalPages - 1) { page += 1; draw(); focusPage(pg, page, totalPages); }
+    });
     body.appendChild(list);
-    add(pager, prev, label, next);
     if (totalPages > 1) { body.appendChild(pager); }
     body.appendChild(el('p', 'sb-note', '非表示は Outlook を変更しない。この端末の triage.json だけに保存する。'));
     f.details.appendChild(body);
@@ -3869,6 +5405,287 @@
 
   function elapsedText(days) { return days === 0 ? '今日' : days + '日'; }
 
+  // 最新の送信先。2件までを出し、残りは件数にする。全部は title に置く。
+  function recipientChip(to) {
+    var chip = el('span', 'sb-chip sb-recipients');
+    if (!to.length) {
+      chip.textContent = DASH;
+      chip.title = '最新の送信先は不明';
+      return chip;
+    }
+    chip.textContent = to.length > 2
+      ? to.slice(0, 2).join('、') + ' ほか' + (to.length - 2) + '名'
+      : to.join('、');
+    chip.title = '最新の送信先: ' + to.join('、');
+    return chip;
+  }
+
+  // 詳細の送信先。長い一覧は折り返す。
+  function recipientDetail(dl, t) {
+    dl.appendChild(el('dt', null, '送信先'));
+    var dd = el('dd', 'sb-recipient-detail');
+    dd.appendChild(el('span', null, 'TO: ' + (strings(t.last_to).join('、') || DASH)));
+    dd.appendChild(el('span', null, 'CC: ' + (strings(t.last_cc).join('、') || DASH)));
+    dl.appendChild(dd);
+  }
+
+  // 最後が自分のときだけ、相手の最新返信を出す。本文抜粋と同じなら重ねない。
+  function latestReceived(t) {
+    if (t.last_from !== '自分') { return null; }
+    var text = str(t.latest_received_excerpt);
+    if (!text || text === str(t.excerpt)) { return null; }
+    var box = el('div', 'sb-latest');
+    var head = el('div', 'sb-latest-head');
+    head.appendChild(el('span', 'sb-latest-h', '最新の受信'));
+    var meta = [str(t.latest_received_from), mdhm(t.latest_received_at)].filter(function (v) { return !!v; });
+    if (meta.length) { head.appendChild(el('span', 'sb-latest-meta', meta.join(' / '))); }
+    box.appendChild(head);
+    var long = text.length > 200;
+    var body = el('p', 'sb-latest-text', long ? text.slice(0, 200) + '…' : text);
+    box.appendChild(body);
+    if (meta.length) { box.title = '最新の受信: ' + meta.join(' / '); }
+    if (long) {
+      var open = false;
+      var toggle = el('button', 'sb-latest-toggle');
+      toggle.type = 'button';
+      toggle.setAttribute('aria-expanded', 'false');
+      add(toggle, chevron(), el('span', 'sb-latest-label', 'もっと見る'));
+      toggle.addEventListener('click', function () {
+        animateHeight(body, function () {
+          open = !open;
+          body.textContent = open ? text : text.slice(0, 200) + '…';
+          toggle.querySelector('.sb-latest-label').textContent = open ? '閉じる' : 'もっと見る';
+          toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+        });
+      });
+      box.appendChild(toggle);
+    }
+    return box;
+  }
+
+  function addressAliasEditor(t) {
+    var email = str(t.sender_email);
+    if (!email) { return null; }
+    var box = el('details', 'sb-card-alias');
+    box.setAttribute('data-state-key', 'alias:' + t.id);
+    var summary = el('summary');
+    add(summary, icon('users'), el('span', null, '別アドレスを登録'));
+    box.appendChild(summary);
+    box.appendChild(el('p', 'sb-thread-note',
+      '同じ相手の別アドレスを登録します。保存先は site/config.json だけです。'));
+    var input = el('input', 'sb-thread-filter');
+    input.type = 'email';
+    input.placeholder = '別アドレス（例: alias@example.invalid）';
+    input.setAttribute('aria-label', '別アドレス');
+    var button = el('button', 'sb-live-btn', 'このアドレスを ' + email + ' として登録');
+    button.type = 'button';
+    button.addEventListener('click', function () {
+      var alias = input.value.trim();
+      if (!alias || alias.indexOf('@') < 0) {
+        input.focus();
+        return;
+      }
+      if (typeof window.SB_CONFIRM !== 'function') { return; }
+      window.SB_CONFIRM({
+        title: '別アドレスを登録',
+        message: '「' + alias + '」を「' + email + '」と同じ相手として扱います。',
+        confirm: '登録'
+      }).then(function (ok) {
+        if (ok && typeof window.SB_ADDRESS_ALIAS === 'function') {
+          window.SB_ADDRESS_ALIAS(alias, email);
+        }
+      });
+    });
+    add(box, input, button);
+    return box;
+  }
+
+  function threadEditor(t) {
+    var tid = str(t.id);
+    var messages = objects(t.messages);
+    var box = el('details', 'sb-card-thread');
+    box.setAttribute('data-state-key', 'thread:' + tid);
+    var summary = el('summary');
+    add(summary, icon('mail'), el('span', null, 'スレッドを分ける・統合する'));
+    box.appendChild(summary);
+    box.appendChild(el('p', 'sb-thread-note',
+      'モックではなく、選んだ内容をローカルの triage.json に保存します。Outlook は変更しません。'));
+
+    if (messages.length > 1) {
+      box.appendChild(el('p', 'sb-card-thread-h', 'このスレッドから分ける'));
+      var list = el('div', 'sb-thread-list');
+      var filter = el('input', 'sb-thread-filter');
+      filter.type = 'search';
+      filter.placeholder = 'メールを絞り込む（例: 見積、11/13）';
+      filter.value = str(UI_STATE.splitQuery[tid]) || '';
+      var selected = Array.isArray(UI_STATE.splitSelection[tid]) ? UI_STATE.splitSelection[tid] : [];
+      var knownIds = messages.map(function (message) { return str(message.id) || ''; });
+      selected = selected.filter(function (value) { return knownIds.indexOf(value) >= 0; });
+      UI_STATE.splitSelection[tid] = selected;
+      var rows = [];
+      messages.forEach(function (message) {
+        var label = el('label', 'sb-thread-row');
+        var checkbox = el('input');
+        checkbox.type = 'checkbox';
+        checkbox.value = str(message.id) || '';
+        checkbox.checked = selected.indexOf(checkbox.value) >= 0;
+        checkbox.setAttribute('data-split-message', checkbox.value);
+        checkbox.addEventListener('change', function () {
+          var values = (UI_STATE.splitSelection[tid] || []).filter(function (value) {
+            return value !== checkbox.value;
+          });
+          if (checkbox.checked) { values.push(checkbox.value); }
+          UI_STATE.splitSelection[tid] = values;
+        });
+        label.appendChild(checkbox);
+        label.appendChild(el('span', 'sb-thread-row-main',
+          show(message.from_name) + (message.from_me === true ? '（自分）' : '')));
+        label.appendChild(el('span', 'sb-thread-row-meta',
+          show(message.at) + (str(message.subject) ? ' / ' + message.subject : '')));
+        list.appendChild(label);
+        rows.push({ label: label, text: label.textContent.toLowerCase() });
+      });
+      var applyFilter = function () {
+        var q = filter.value.trim().toLowerCase();
+        UI_STATE.splitQuery[tid] = filter.value;
+        rows.forEach(function (row) {
+          row.label.hidden = !!q && row.text.indexOf(q) < 0;
+        });
+      };
+      filter.addEventListener('input', applyFilter);
+      box.appendChild(filter);
+      box.appendChild(list);
+      applyFilter();
+      var split = el('button', 'sb-live-btn sb-thread-action', '選んだメールを分ける');
+      split.type = 'button';
+      split.addEventListener('click', function () {
+        var values = UI_STATE.splitSelection[tid] || [];
+        if (!values.length || values.length >= messages.length) {
+          window.alert('分けるメールを1通以上、すべてではない数だけ選んでください。');
+          return;
+        }
+        if (typeof window.SB_CONFIRM !== 'function') { return; }
+        window.SB_CONFIRM({
+          title: 'スレッドを分ける',
+          message: '選んだ ' + values.length + ' 通を新しいスレッドへ移します。',
+          confirm: '分ける'
+        }).then(function (ok) {
+          if (ok && typeof window.SB_THREAD_SPLIT === 'function') {
+            window.SB_THREAD_SPLIT(tid, values.slice());
+          }
+        });
+      });
+      box.appendChild(split);
+    }
+
+    var others = objects(LAST_DATA && LAST_DATA.threads).filter(function (other) {
+      return str(other.id) && str(other.id) !== tid && other.hidden !== true;
+    });
+    if (others.length) {
+      box.appendChild(el('p', 'sb-card-thread-h', '別のスレッドと統合する'));
+      var mergeFilter = el('input', 'sb-thread-filter');
+      mergeFilter.type = 'search';
+      mergeFilter.placeholder = '統合するスレッドを絞り込む（例: 見積、顧客A）';
+      mergeFilter.value = str(UI_STATE.mergeQuery[tid]) || '';
+      var mergeList = el('div', 'sb-thread-merge-list');
+      var mergeRows = [];
+      var target = str(UI_STATE.mergeTarget[tid]) || '';
+      others.forEach(function (other) {
+        var label = el('label', 'sb-thread-merge-row');
+        var radio = el('input');
+        radio.type = 'radio';
+        radio.name = 'sb-merge-' + tid;
+        radio.value = str(other.id);
+        radio.checked = radio.value === target;
+        radio.addEventListener('change', function () {
+          UI_STATE.mergeTarget[tid] = radio.value;
+        });
+        label.appendChild(radio);
+        label.appendChild(el('span', 'sb-thread-row-main', show(other.subject)));
+        label.appendChild(el('span', 'sb-thread-row-meta', show(other.counterpart)));
+        mergeList.appendChild(label);
+        mergeRows.push({ label: label, text: label.textContent.toLowerCase() });
+      });
+      var applyMergeFilter = function () {
+        var q = mergeFilter.value.trim().toLowerCase();
+        UI_STATE.mergeQuery[tid] = mergeFilter.value;
+        mergeRows.forEach(function (row) {
+          row.label.hidden = !!q && row.text.indexOf(q) < 0;
+        });
+      };
+      mergeFilter.addEventListener('input', applyMergeFilter);
+      box.appendChild(mergeFilter);
+      box.appendChild(mergeList);
+      applyMergeFilter();
+      box.appendChild(el('p', 'sb-thread-note',
+        '統合先にも判断がある場合は、新しい判断を残し、食い違った項目だけを「未判定」に戻します。'));
+      var merge = el('button', 'sb-live-btn sb-thread-action', '選んだスレッドと統合');
+      merge.type = 'button';
+      merge.addEventListener('click', function () {
+        var selectedTarget = str(UI_STATE.mergeTarget[tid]);
+        if (!selectedTarget) {
+          window.alert('統合するスレッドを選んでください。');
+          return;
+        }
+        var other = others.filter(function (item) { return str(item.id) === selectedTarget; })[0];
+        if (!other || typeof window.SB_CONFIRM !== 'function') { return; }
+        window.SB_CONFIRM({
+          title: 'スレッドを統合',
+          message: '「' + show(other.subject) + '」と統合します。旧スレッドの判断は新しいスレッドへ引き継ぎます。',
+          confirm: '統合'
+        }).then(function (ok) {
+          if (ok && typeof window.SB_THREAD_MERGE === 'function') {
+            window.SB_THREAD_MERGE(tid, selectedTarget);
+          }
+        });
+      });
+      box.appendChild(merge);
+    }
+
+    if (window.SB_MANUAL_UNDO_AVAILABLE === true) {
+      var undo = el('button', 'sb-live-btn sb-thread-undo', '直前の分割・統合を取り消す');
+      undo.type = 'button';
+      undo.addEventListener('click', function () {
+        if (typeof window.SB_THREAD_MANUAL_UNDO === 'function') {
+          window.SB_THREAD_MANUAL_UNDO();
+        }
+      });
+      box.appendChild(undo);
+    }
+    if (messages.length <= 1 && !others.length && window.SB_MANUAL_UNDO_AVAILABLE !== true) {
+      return null;
+    }
+    return box;
+  }
+
+  function folderPath(t) {
+    return str(t.folder_path) || str(t.folder_name) || '';
+  }
+
+  function folderName(t) {
+    var name = str(t.folder_name);
+    if (name) { return name; }
+    var path = folderPath(t).replace(/^[\\/]+/, '').replace(/[\\/]+$/, '');
+    var parts = path.split(/[\\/]/);
+    return parts[parts.length - 1] || '';
+  }
+
+  function isDefaultInbox(t) {
+    var path = folderPath(t).replace(/^[\\/]+/, '').toLowerCase();
+    var name = folderName(t).toLowerCase();
+    return path === '受信トレイ' || path === 'inbox' || name === '受信トレイ' || name === 'inbox';
+  }
+
+  function folderChip(t) {
+    var name = folderName(t);
+    if (!name || isDefaultInbox(t)) { return null; }
+    var chip = el('span', 'sb-chip is-folder');
+    add(chip, icon('folder'), el('span', null, name));
+    chip.title = 'フォルダ: ' + folderPath(t);
+    chip.setAttribute('aria-label', 'フォルダ ' + folderPath(t));
+    return chip;
+  }
+
   function card(t, asOf) {
     var c = COUNTERPART[t.counterpart] || COUNTERPART.unknown;
     var item = el('details', 'sb-card ' + c.cls);
@@ -3886,6 +5703,7 @@
     if (str(t.id)) {
       item.setAttribute('data-thread-id', t.id);
       item.setAttribute('data-state-key', 'card:' + t.id);
+      item.setAttribute('data-search-key', 'mail:' + t.id);
     }
     var sum = el('summary');
 
@@ -3914,17 +5732,26 @@
 
     var meta = el('div', 'sb-card-meta');
     var fromMe = t.last_from === '自分';
-    if (str(t.last_from)) {
-      var dir = el('span', 'sb-chip ' + (fromMe ? 'is-to' : 'is-from'), fromMe ? 'TO' : 'FROM');
-      dir.title = fromMe ? '最新のメールは自分が送信した' : '最新のメールは相手から届いた';
-      meta.appendChild(dir);
-      if (!fromMe) {
-        var fromName = el('span', 'sb-sender-inline', show(t.last_from));
-        fromName.title = '最新の送信者';
-        meta.appendChild(fromName);
-      }
+    if (fromMe) {
+      var toChip = el('span', 'sb-chip is-to', 'TO');
+      toChip.title = '最新の送信先';
+      meta.appendChild(toChip);
+      meta.appendChild(recipientChip(strings(t.last_to)));
+    } else if (str(t.last_from)) {
+      var fromChip = el('span', 'sb-chip is-from', 'FROM');
+      fromChip.title = '最新の送信者';
+      meta.appendChild(fromChip);
+      var fromName = el('span', 'sb-sender-inline', show(t.last_from));
+      fromName.title = '最新の送信者';
+      meta.appendChild(fromName);
     }
-    if (t.addressed === 'cc') { meta.appendChild(el('span', 'sb-chip is-cc', 'CC')); }
+    if (t.addressed === 'cc') {
+      var ccChip = el('span', 'sb-chip is-cc', 'CC');
+      ccChip.title = 'このメールは自分宛（CC）';
+      meta.appendChild(ccChip);
+    }
+    var folder = folderChip(t);
+    if (folder) { meta.appendChild(folder); }
     if (parts(t.due)) {
       var left = dayDiff(asOf, t.due);
       var due = el('span', 'sb-chip' + (left !== null && left < 0 ? ' is-late' : left !== null && left <= 2 ? ' is-warn' : ''));
@@ -3983,12 +5810,15 @@
     item.appendChild(sum);
 
     var body = el('div', 'sb-card-body');
-    if (str(t.reason)) { body.appendChild(el('p', 'sb-reason', t.reason)); }
-    if (str(t.evidence)) { body.appendChild(el('blockquote', 'sb-quote', '「' + t.evidence + '」')); }
+    if (str(t.reason)) { body.appendChild(el('p', 'sb-reason', '判定の理由: ' + t.reason)); }
+    if (str(t.evidence)) { body.appendChild(el('blockquote', 'sb-quote', '根拠の引用: 「' + t.evidence + '」')); }
+    var latest = latestReceived(t);
+    if (latest) { body.appendChild(latest); }
     var dl = el('dl', 'sb-kv');
-    kv(dl, '決め方', (DECIDED[t.decided_by] || DASH) + (CONF[t.confidence] ? '（確信度 ' + CONF[t.confidence] + (t.confidence === 'low' ? '。AI の見立て' : '') + '）' : ''));
-    kv(dl, '相手', c.label + ' / 最新 ' + (fromMe ? 'TO（自分が送信）' : 'FROM ' + show(t.last_from)));
+    kv(dl, '決め方', (DECIDED[t.decided_by] || '判定方法は不明') + (CONF[t.confidence] ? '（AI の確信度: ' + CONF[t.confidence] + '）' : ''));
     kv(dl, '宛先', t.addressed === 'to' ? '自分宛（TO）' : t.addressed === 'cc' ? '自分宛（CC）' : DASH);
+    if (fromMe) { recipientDetail(dl, t); }
+    kv(dl, 'フォルダ', folderPath(t) || DASH);
     var caseLabels = strings(t.case_labels).slice(0, 3);
     if (caseLabels.length) { kv(dl, '案件', caseLabels.join('、')); }
     kv(dl, '期限', md(t.due) + (t.due_source === 'ai' ? '（AI 推定）' : ''));
@@ -4002,14 +5832,17 @@
       var text = el('p', 'sb-excerpt-text is-clamped', long ? t.excerpt.slice(0, 400) + '…' : t.excerpt);
       ex.appendChild(text);
       var open = false;
-      var toggle = el('button', 'sb-excerpt-toggle', long ? '続きを読む' : '本文を開く');
+      var toggle = el('button', 'sb-excerpt-toggle');
       toggle.type = 'button';
       toggle.setAttribute('aria-expanded', 'false');
+      add(toggle, chevron(), el('span', 'sb-excerpt-label', 'もっと見る'));
       toggle.addEventListener('click', function () {
-        open = !open;
-        text.className = 'sb-excerpt-text' + (open ? '' : ' is-clamped');
-        toggle.textContent = open ? '閉じる' : (long ? '続きを読む' : '本文を開く');
-        toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+        animateHeight(text, function () {
+          open = !open;
+          text.className = 'sb-excerpt-text' + (open ? '' : ' is-clamped');
+          toggle.querySelector('.sb-excerpt-label').textContent = open ? '閉じる' : 'もっと見る';
+          toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+        });
       });
       ex.appendChild(toggle);
       body.appendChild(ex);
@@ -4062,22 +5895,51 @@
     var classifyMore = el('details', 'sb-card-classify');
     classifyMore.setAttribute('data-state-key', 'classify:' + t.id);
     var classifySummary = el('summary');
+    var classifyTarget = classifyCounterpart(t);
+    var classifyNow = classifyCurrent(t);
     add(classifySummary, icon('users'), el('span', null, '相手を分類'));
+    if (classifyTarget && classifyTarget.name) {
+      add(classifySummary, el('span', 'sb-classify-target', classifyTarget.name));
+    }
+    add(classifySummary, classifyNow
+      ? classifyState(classifyNow)
+      : el('span', 'sb-classify-state', '未分類'));
+    classifySummary.appendChild(caret());
     classifyMore.appendChild(classifySummary);
+    var classifyBody = el('div', 'sb-card-classify-body');
+    classifyBody.appendChild(el('p', 'sb-card-classify-note',
+      'この相手を、選んだ分類に追加する候補を入れます。保存は設定画面で確認します。アドレスが取れないときは、表示名だけ入れます。'));
+    if (!classifyTarget) {
+      classifyBody.appendChild(el('p', 'sb-card-classify-note',
+        'このメールから相手を読み取れませんでした。設定から追加してください。'));
+    }
     var classifyActions = el('div', 'sb-card-classify-actions');
-    [
-      ['team', '同チームに追加'],
-      ['internal', '社内に追加'],
-      ['customer', '顧客に追加'],
-      ['partner', 'パートナーに追加']
-    ].forEach(function (pair) {
-      var button = el('button', 'sb-live-btn', pair[1]);
+    CLASSIFY_GROUPS.forEach(function (choice) {
+      var isCurrent = choice[0] === classifyNow;
+      var button = el('button', 'sb-live-btn sb-card-classify-btn' + (isCurrent ? ' is-current' : ''));
       button.type = 'button';
-      button.addEventListener('click', function () { classifyFromCard(pair[0], t); });
+      add(button, icon(isCurrent ? 'check' : choice[2]),
+        el('span', null, isCurrent ? choice[1] : choice[1] + 'に追加'));
+      if (isCurrent) {
+        // すでに同じ分類なので、二度押させない。
+        button.disabled = true;
+        button.title = 'すでに' + choice[1] + 'に分類されています';
+        button.setAttribute('aria-label', choice[1] + '（いまの分類）');
+      } else if (!classifyTarget) {
+        button.disabled = true;
+        button.title = 'このメールから相手を読み取れません';
+      } else {
+        button.addEventListener('click', function () { classifyFromCard(choice[0], t); });
+      }
       classifyActions.appendChild(button);
     });
-    classifyMore.appendChild(classifyActions);
+    classifyBody.appendChild(classifyActions);
+    classifyMore.appendChild(classifyBody);
+    var aliasEditor = addressAliasEditor(t);
+    if (aliasEditor) { classifyMore.appendChild(aliasEditor); }
     body.appendChild(classifyMore);
+    var threadBox = threadEditor(t);
+    if (threadBox) { body.appendChild(threadBox); }
     var action = isObj(t.local_action) ? t.local_action : null;
     var btn = el('button', 'sb-btn' + (action ? '' : ' is-disabled'), '');
     btn.type = 'button';
@@ -4107,50 +5969,52 @@
     wrap.appendChild(box);
     if (list.length === 0) { return wrap; }
 
+    var searching = !!SEARCH_QUERY;
     var pages = Math.max(1, Math.ceil(list.length / size));
     var page = Math.min(PAGES[key] || 0, pages - 1);
-    var nav = el('div', 'sb-pager');
-    var prev = el('button', 'sb-live-btn sb-page-btn', '前へ');
-    var label = el('span', 'sb-page-label');
-    var next = el('button', 'sb-live-btn sb-page-btn', '次へ');
-    prev.type = 'button';
-    next.type = 'button';
-    prev.title = '前のページを表示します。';
-    next.title = '次のページを表示します。';
+    var pg = pageNav(key === 'read' ? '読む一覧のページ送り' : 'カードのページ送り');
+    var nav = pg.nav;
+    var prev = pg.prev;
+    var next = pg.next;
 
     function draw() {
       while (box.firstChild) { box.removeChild(box.firstChild); }
-      var start = page * size;
-      var end = Math.min(list.length, start + size);
+      var start = searching ? 0 : page * size;
+      var end = searching ? list.length : Math.min(list.length, start + size);
       appendCards(box, list.slice(start, end), asOf);
       PAGES[key] = page;
-      label.textContent = (page + 1) + ' / ' + pages + ' ページ（' + (start + 1) + '-' + end + ' / ' + list.length + '件）';
-      prev.disabled = page <= 0;
-      next.disabled = page >= pages - 1;
+      if (!searching) { updatePageNav(pg, page, pages, list.length, start, end); }
     }
 
     prev.addEventListener('click', function () {
-      if (page > 0) { page -= 1; draw(); }
+      if (page > 0) { page -= 1; draw(); focusPage(pg, page, pages); }
     });
     next.addEventListener('click', function () {
-      if (page < pages - 1) { page += 1; draw(); }
+      if (page < pages - 1) { page += 1; draw(); focusPage(pg, page, pages); }
     });
-    add(nav, prev, label, next);
     draw();
-    if (pages > 1) { wrap.appendChild(nav); }
+    if (pages > 1 && !searching) { wrap.appendChild(nav); }
     return wrap;
   }
 
   function column(key, code, question, list, count, asOf, role) {
     var cls = key === 'act' || key === 'wait' || key === 'read' ? key : 'custom';
     var sec = el('section', 'sb-panel sb-col sb-col-' + cls + (role ? ' sb-role-' + role : ''));
+    sec.setAttribute('data-search-panel', key);
     var head = panelHead(code, question);
     var high = list.filter(function (t) { return t.importance === 'high'; }).length;
     if (high > 0) { head.appendChild(el('span', 'sb-priority-count', '重要 ' + high)).title = '重要度が高いスレッドの数。期限2日以内、ACTは2日以上、WAITは3日以上など。'; }
-    head.appendChild(el('span', 'sb-count', count));
+    var countEl = el('span', 'sb-count', count);
+    countEl.setAttribute('data-search-count', '');
+    head.appendChild(countEl);
     sec.appendChild(head);
-    if (list.length === 0) { sec.appendChild(el('p', 'sb-empty', 'なし')); return sec; }
+    if (list.length === 0) {
+      sec.appendChild(el('p', 'sb-empty', 'なし'));
+      sec.appendChild(searchEmptyNote());
+      return sec;
+    }
     sec.appendChild(pagedCards(key, list, asOf));
+    sec.appendChild(searchEmptyNote());
     return sec;
   }
 
@@ -4196,9 +6060,14 @@
 
   function split(d, byId, asOf) {
     var sec = el('section', 'sb-panel sb-split');
+    sec.setAttribute('data-search-panel', 'split');
     var list = objects(d.splits);
+    var totalTopics = 0;
+    list.forEach(function (s) { totalTopics += objects(s.topics).length; });
     var head = panelHead('SPLIT', '長いスレッドに何が混ざっているか');
-    if (list.length) { head.appendChild(el('span', 'sb-panel-sub', '全 ' + list.length + ' 件')); }
+    var countEl = el('span', 'sb-panel-sub', String(totalTopics));
+    countEl.setAttribute('data-search-count', '');
+    head.appendChild(countEl);
     var reprocess = el('button', 'sb-live-btn sb-split-reprocess', '再処理');
     reprocess.type = 'button';
     reprocess.title = 'SPLIT を作り直します。メール取得から再計算します。';
@@ -4212,8 +6081,7 @@
     var pages = Math.max(1, Math.ceil(list.length / SPLIT_PAGE_SIZE));
     var page = Math.min(SPLIT_PAGE, pages - 1);
     var body = el('div', 'sb-split-list');
-    var nav = null;
-    var label = null;
+    var pg = pages > 1 ? pageNav('分割候補のページ送り') : null;
 
     function draw() {
       while (body.firstChild) { body.removeChild(body.firstChild); }
@@ -4242,12 +6110,13 @@
         item.appendChild(sum);
 
         var box = el('div', 'sb-topics');
-        function appendTopic(t) {
+        function appendTopic(t, topicIndex) {
           var card = el('div', 'sb-topic');
+          card.setAttribute('data-search-key', 'split:' + str(s.thread_id) + ':' + topicIndex);
           card.appendChild(el('p', 'sb-topic-title', show(t.title)));
           var meta = el('div', 'sb-topic-meta');
           var action = el('span', 'sb-chip' + (t.action_needed ? ' is-warn' : ' is-na'),
-            (t.action_needed ? '要処置' : '参考') + (t.decided_by === 'llm' ? ' / AI' : ' / ルール'));
+            (t.action_needed ? '要処置' : '参考') + (t.decided_by === 'llm' ? ' / AI の見立て' : ' / 本文の語句で判定'));
           meta.appendChild(action);
           meta.appendChild(el('span', 'sb-chip', (TOPIC_KIND[t.kind] || DASH) + ' / 動くのは ' + (WHO[t.who_acts] || DASH)));
           if (t.is_latest) {
@@ -4286,18 +6155,21 @@
             var full = str(t.excerpt);
             var cut = 180;
             var quote = el('blockquote', 'sb-quote');
-            var body = el('span', 'sb-quote-text', '「' + (full.length > cut ? full.slice(0, cut) + '…' : full) + '」');
+            var body = el('div', 'sb-quote-text', '「' + (full.length > cut ? full.slice(0, cut) + '…' : full) + '」');
             quote.appendChild(body);
             if (full.length > cut) {
               var openText = false;
-              var toggle = el('button', 'sb-quote-toggle', 'もっと見る');
+              var toggle = el('button', 'sb-quote-toggle');
               toggle.type = 'button';
               toggle.setAttribute('aria-expanded', 'false');
+              add(toggle, chevron(), el('span', 'sb-quote-label', 'もっと見る'));
               toggle.addEventListener('click', function () {
-                openText = !openText;
-                body.textContent = '「' + (openText ? full : full.slice(0, cut) + '…') + '」';
-                toggle.textContent = openText ? 'もう見ない' : 'もっと見る';
-                toggle.setAttribute('aria-expanded', openText ? 'true' : 'false');
+                animateHeight(body, function () {
+                  openText = !openText;
+                  body.textContent = '「' + (openText ? full : full.slice(0, cut) + '…') + '」';
+                  toggle.querySelector('.sb-quote-label').textContent = openText ? '閉じる' : 'もっと見る';
+                  toggle.setAttribute('aria-expanded', openText ? 'true' : 'false');
+                });
               });
               quote.appendChild(toggle);
             }
@@ -4305,27 +6177,21 @@
           }
           box.appendChild(card);
         }
-        topics.slice(0, 3).forEach(appendTopic);
+        topics.slice(0, 3).forEach(function (t, i) { appendTopic(t, i); });
         if (topics.length > 3) {
-          var restTopics = el('div', 'sb-topic-rest');
-          restTopics.hidden = true;
-          topics.slice(3).forEach(function (t) {
-            var holder = el('div');
-            appendTopic(t);
-            holder.appendChild(box.lastChild);
-            restTopics.appendChild(holder);
+          var moreTopics = el('details', 'sb-more');
+          moreTopics.setAttribute('data-state-key', 'split-more:' + (s.thread_id || index));
+          var moreSum = el('summary');
+          add(moreSum, chevron(),
+            el('span', 'sb-when-closed', 'もっと見る（残り ' + (topics.length - 3) + ' 件）'),
+            el('span', 'sb-when-open', '閉じる'));
+          moreTopics.appendChild(moreSum);
+          var restTopics = el('div', 'sb-more-body');
+          topics.slice(3).forEach(function (t, i) {
+            appendTopic(t, i + 3);
+            restTopics.appendChild(box.lastChild);
           });
-          box.appendChild(restTopics);
-          var moreTopics = el('button', 'sb-note-more', 'もっと見る（残り ' + (topics.length - 3) + ' 件）');
-          moreTopics.type = 'button';
-          var moreOpen = false;
-          moreTopics.setAttribute('aria-expanded', 'false');
-          moreTopics.addEventListener('click', function () {
-            moreOpen = !moreOpen;
-            restTopics.hidden = !moreOpen;
-            moreTopics.textContent = moreOpen ? 'もう見ない' : 'もっと見る（残り ' + (topics.length - 3) + ' 件）';
-            moreTopics.setAttribute('aria-expanded', moreOpen ? 'true' : 'false');
-          });
+          moreTopics.appendChild(restTopics);
           box.appendChild(moreTopics);
         }
         item.appendChild(box);
@@ -4349,33 +6215,21 @@
         body.appendChild(item);
       });
       SPLIT_PAGE = page;
-      if (label) {
-        label.textContent = (page + 1) + ' / ' + pages + ' ページ（' + (start + 1) + '-' + end + ' / ' + list.length + '件）';
-      }
-      if (nav) {
-        nav.querySelector('.sb-page-prev').disabled = page <= 0;
-        nav.querySelector('.sb-page-next').disabled = page >= pages - 1;
-      }
+      if (pg) { updatePageNav(pg, page, pages, list.length, start, end); }
     }
 
     sec.appendChild(body);
-    if (pages > 1) {
-      nav = el('div', 'sb-pager');
-      var prev = el('button', 'sb-live-btn sb-page-btn sb-page-prev', '前へ');
-      var next = el('button', 'sb-live-btn sb-page-btn sb-page-next', '次へ');
-      label = el('span', 'sb-page-label');
-      prev.type = 'button';
-      next.type = 'button';
-      prev.addEventListener('click', function () {
-        if (page > 0) { page -= 1; draw(); }
+    if (pg) {
+      pg.prev.addEventListener('click', function () {
+        if (page > 0) { page -= 1; draw(); focusPage(pg, page, pages); }
       });
-      next.addEventListener('click', function () {
-        if (page < pages - 1) { page += 1; draw(); }
+      pg.next.addEventListener('click', function () {
+        if (page < pages - 1) { page += 1; draw(); focusPage(pg, page, pages); }
       });
-      add(nav, prev, label, next);
-      sec.appendChild(nav);
+      sec.appendChild(pg.nav);
     }
     draw();
+    sec.appendChild(searchEmptyNote());
     return sec;
   }
 
@@ -4385,8 +6239,10 @@
     var w = isObj(d.weekly) ? d.weekly : null;
     if (!w) { return null; }
     var sec = el('section', 'sb-panel sb-weekly');
+    sec.setAttribute('data-search-panel', 'weekly');
     var head = panelHead('WEEK', '1週間の自分の動き');
-    if (w.status === 'fallback') { head.appendChild(el('span', 'sb-panel-sub sb-brief-mode', '決定的な要約')); }
+    if (w.status === 'fallback') { head.appendChild(el('span', 'sb-panel-sub sb-brief-mode', 'AI を使わない要約')); }
+    if (w.status === 'stale') { head.appendChild(el('span', 'sb-panel-sub sb-brief-mode', '前回の要約')); }
     var scope = isObj(d.scope) ? d.scope : {};
     var scopeDays = num(scope.days);
     if (scopeDays !== null) {
@@ -4403,21 +6259,24 @@
     if (report) { sec.appendChild(report); }
 
     var bullets = objects(w.bullets);
+    var countEl = el('span', 'sb-panel-sub', String(bullets.length));
+    countEl.setAttribute('data-search-count', '');
+    head.appendChild(countEl);
     var work = isObj(w.work) ? w.work : {};
     var ov = overviewOf(w);
     var ovWork = isObj(ov.work) ? ov.work : {};
-    sec.appendChild(lens('上長に共有するなら', w.report, byId, 'is-report', ov.report));
+    sec.appendChild(lens('上長に共有するなら', w.report, byId, 'is-report', ov.report, 'weekly'));
     var grid = el('div', 'sb-week-work');
     add(grid,
-      lens('今週やったこと', work.done, byId, 'is-done', ovWork.done),
-      lens('受けたこと', work.received, byId, 'is-received', ovWork.received),
-      lens('続けていること', work.doing, byId, 'is-doing', ovWork.doing),
-      lens('詰まりそうなこと', work.blocked, byId, 'is-blocked', ovWork.blocked));
+      lens('今週やったこと', work.done, byId, 'is-done', ovWork.done, 'weekly'),
+      lens('受けたこと', work.received, byId, 'is-received', ovWork.received, 'weekly'),
+      lens('続けていること', work.doing, byId, 'is-doing', ovWork.doing, 'weekly'),
+      lens('詰まりそうなこと', work.blocked, byId, 'is-blocked', ovWork.blocked, 'weekly'));
     if (grid.firstChild) { sec.appendChild(grid); }
-    sec.appendChild(lens('気づき', w.insights, byId, 'is-insight', ov.insights));
+    sec.appendChild(lens('気づき', w.insights, byId, 'is-insight', ov.insights, 'weekly'));
     if (bullets.length) {
       sec.appendChild(focusHead('今週の焦点'));
-      sec.appendChild(bulletList(bullets, byId, 3));
+      sec.appendChild(bulletList(bullets, byId, 3, 'weekly'));
     }
     var unknowns = strings(w.unknowns);
     if (unknowns.length) {
@@ -4426,6 +6285,7 @@
       u.appendChild(document.createTextNode(unknowns.join(' / ')));
       sec.appendChild(u);
     }
+    sec.appendChild(searchEmptyNote());
     return sec;
   }
 
@@ -4444,7 +6304,7 @@
     item('モデル', show(meta.model));
     item('埋め込み', show(meta.embed_model));
     item('プロンプト', show(meta.prompt_version));
-    item('分類', meta.classify_mode === 'rule' ? 'ルールだけ' : show(meta.classify_mode));
+    item('分類', meta.classify_mode === 'rule' ? '本文の語句だけで判定' : meta.classify_mode === 'llm' ? 'AI の見立て' : show(meta.classify_mode));
     if (isObj(meta.organized)) {
       var org = meta.organized;
       var left = num(org.remaining);
@@ -4496,20 +6356,164 @@
     return threads.filter(function (t) { return counterpartKey(t.counterpart) === COUNTERPART_FILTER; });
   }
 
+  function loadUiState() {
+    try {
+      var raw = window.sessionStorage.getItem(UI_STATE_STORAGE_KEY);
+      if (!raw) { return; }
+      var saved = JSON.parse(raw);
+      if (!isObj(saved)) { return; }
+      UI_STATE.scrollX = num(saved.scrollX) || 0;
+      UI_STATE.scrollY = num(saved.scrollY) || 0;
+      UI_STATE.focusId = str(saved.focusId) || '';
+      UI_STATE.settingsScroll = num(saved.settingsScroll) || 0;
+      UI_STATE.details = isObj(saved.details) ? saved.details : {};
+      UI_STATE.mergeTarget = isObj(saved.mergeTarget) ? saved.mergeTarget : {};
+      UI_STATE.splitSelection = isObj(saved.splitSelection) ? saved.splitSelection : {};
+    } catch (e) { /* 状態を読めなくても画面は出す */ }
+  }
+
+  function saveUiState() {
+    try {
+      window.sessionStorage.setItem(UI_STATE_STORAGE_KEY, JSON.stringify({
+        scrollX: UI_STATE.scrollX,
+        scrollY: UI_STATE.scrollY,
+        focusId: UI_STATE.focusId,
+        settingsScroll: UI_STATE.settingsScroll,
+        details: UI_STATE.details,
+        mergeTarget: UI_STATE.mergeTarget,
+        splitSelection: UI_STATE.splitSelection
+      }));
+    } catch (e) { /* 保存できなくても操作は続ける */ }
+  }
+
+  function captureUiState(root) {
+    UI_STATE.scrollX = window.pageXOffset || 0;
+    UI_STATE.scrollY = window.pageYOffset || 0;
+    UI_STATE.focusId = (document.activeElement && document.activeElement.id) || '';
+    var panel = root.querySelector('.sb-settings');
+    if (panel) {
+      var scroller = panel.querySelector('.sb-settings-panels');
+      UI_STATE.settingsScroll = scroller ? scroller.scrollTop : panel.scrollTop;
+    }
+    Array.prototype.forEach.call(root.querySelectorAll('details'), function (det) {
+      var key = det.getAttribute('data-state-key');
+      if (key) { UI_STATE.details[key] = !!det.open; }
+    });
+  }
+
+  function applyUiState(root) {
+    Array.prototype.forEach.call(root.querySelectorAll('details'), function (det) {
+      var key = det.getAttribute('data-state-key');
+      if (key && Object.prototype.hasOwnProperty.call(UI_STATE.details, key)) {
+        det.open = !!UI_STATE.details[key];
+      }
+    });
+    var panel = root.querySelector('.sb-settings');
+    if (panel) {
+      var scroller = panel.querySelector('.sb-settings-panels');
+      if (scroller) { scroller.scrollTop = UI_STATE.settingsScroll || 0; }
+      else { panel.scrollTop = UI_STATE.settingsScroll || 0; }
+    }
+    if (UI_STATE.focusId) {
+      var target = document.getElementById(UI_STATE.focusId);
+      if (target) { target.focus({ preventScroll: true }); }
+    }
+    window.scrollTo(UI_STATE.scrollX || 0, UI_STATE.scrollY || 0);
+  }
+
+  function searchSortControl() {
+    var current = SEARCH_SORT_META.filter(function (item) {
+      return item.key === SEARCH_SORT;
+    })[0] || SEARCH_SORT_META[0];
+    var box = el('details', 'sb-search-sort');
+    box.setAttribute('data-state-key', 'search-sort');
+    var summary = el('summary', 'sb-btn is-compact is-ghost sb-search-sort-btn');
+    summary.title = '並び順: ' + current.label;
+    summary.setAttribute('aria-label', '並び順: ' + current.label);
+    add(summary, icon('sort'), el('span', 'sb-search-sort-value', current.label));
+    var menu = el('div', 'sb-search-sort-menu');
+    SEARCH_SORT_META.forEach(function (item) {
+      var option = el('button', 'sb-search-sort-option');
+      option.type = 'button';
+      option.setAttribute('aria-pressed', item.key === SEARCH_SORT ? 'true' : 'false');
+      option.title = item.hint;
+      add(option,
+        icon(item.icon),
+        el('span', 'sb-search-sort-text',
+          el('strong', null, item.label),
+          el('small', null, item.hint)));
+      if (item.key === SEARCH_SORT) {
+        var check = icon('check');
+        check.setAttribute('class', 'sb-ico sb-search-sort-check');
+        option.appendChild(check);
+      }
+      option.addEventListener('click', function () {
+        SEARCH_SORT = item.key;
+        box.open = false;
+        summary.title = '並び順: ' + item.label;
+        summary.setAttribute('aria-label', '並び順: ' + item.label);
+        var value = box.querySelector('.sb-search-sort-value');
+        if (value) { value.textContent = item.label; }
+        Array.prototype.forEach.call(box.querySelectorAll('.sb-search-sort-option'), function (node) {
+          var pressed = node.getAttribute('data-sort-key') === item.key;
+          node.setAttribute('aria-pressed', pressed ? 'true' : 'false');
+          var check = node.querySelector('.sb-search-sort-check');
+          if (pressed && !check) {
+            check = icon('check');
+            check.setAttribute('class', 'sb-ico sb-search-sort-check');
+            node.appendChild(check);
+          } else if (!pressed && check) {
+            check.remove();
+          }
+        });
+        executeSearch(SEARCH_QUERY, true);
+        summary.focus();
+      });
+      option.setAttribute('data-sort-key', item.key);
+      menu.appendChild(option);
+    });
+    add(box, summary, menu);
+    return box;
+  }
+
+  function searchOffscreen() {
+    var sec = el('section', 'sb-panel sb-search-results');
+    sec.id = 'sb-search-offscreen';
+    sec.hidden = true;
+    var head = el('div', 'sb-panel-head');
+    add(head, el('span', 'sb-panel-code', 'SEARCH'), el('span', 'sb-panel-q', '検索結果'));
+    var tools = el('div', 'sb-search-result-tools');
+    tools.appendChild(searchSortControl());
+    var count = el('span', 'sb-count', '0');
+    count.setAttribute('data-search-count', '');
+    tools.appendChild(count);
+    head.appendChild(tools);
+    sec.appendChild(head);
+    sec.appendChild(el('p', 'sb-note', '一致した内容をページで表示します。各パネルにも一致を残しています。'));
+    var empty = el('p', 'sb-empty sb-search-empty', '一致なし');
+    empty.setAttribute('data-search-empty', '');
+    empty.hidden = true;
+    sec.appendChild(empty);
+    sec.appendChild(el('div', 'sb-search-list'));
+    var pg = pageNav('検索結果のページ送り');
+    pg.nav.hidden = true;
+    pg.prev.addEventListener('click', function () {
+      if (SEARCH_PAGE > 0) { runSearch(SEARCH_QUERY, false, SEARCH_PAGE - 1); }
+    });
+    pg.next.addEventListener('click', function () {
+      if ((SEARCH_PAGE + 1) * SEARCH_PAGE_SIZE < SEARCH_TOTAL) {
+        runSearch(SEARCH_QUERY, false, SEARCH_PAGE + 1);
+      }
+    });
+    SEARCH_PAGER = pg;
+    sec.appendChild(pg.nav);
+    return sec;
+  }
+
   function render(data) {
     var root = document.getElementById('sb-app');
     if (!root) { return; }
-    var oldPanel = document.querySelector('.sb-settings');
-    var oldScroll = oldPanel ? oldPanel.scrollTop : 0;
-    var oldFocus = document.activeElement && document.activeElement.id ? document.activeElement.id : '';
-    var oldPageX = window.pageXOffset || 0;
-    var oldPageY = window.pageYOffset || 0;
-    var oldDetails = [];
-    var detailNodes = root.querySelectorAll('details');
-    for (var di = 0; di < detailNodes.length; di += 1) {
-      if (!detailNodes[di].open) { continue; }
-      oldDetails.push(detailNodes[di].getAttribute('data-state-key') || ('index:' + di));
-    }
+    captureUiState(root);
     var d = isObj(data) ? data : {};
     LAST_DATA = d;
     var allThreads = objects(d.threads).filter(function (t) { return t.hidden !== true; });
@@ -4529,6 +6533,7 @@
     add(root,
       header(d, stale),
       telemetry(d, allThreads, counts, threads),
+      searchOffscreen(),
       dashboard,
       hiddenTray(d),
       columns(d, threads, shownCounts, d.as_of),
@@ -4536,27 +6541,21 @@
       footer(d, shownCounts),
       settingsPanel());
     flush();
-    var newDetails = root.querySelectorAll('details');
-    oldDetails.forEach(function (key) {
-      if (key.indexOf('index:') === 0) {
-        var index = Number(key.slice(6));
-        if (newDetails[index]) { newDetails[index].open = true; }
-        return;
+    applyUiState(root);
+    if (SEARCH_QUERY) {
+      var announce = SEARCH_ANNOUNCE;
+      SEARCH_ANNOUNCE = false;
+      if (SEARCH_TIMER) { window.clearTimeout(SEARCH_TIMER); SEARCH_TIMER = null; }
+      if (announce) {
+        SEARCH_TIMER = window.setTimeout(function () {
+          SEARCH_TIMER = null;
+          runSearch(SEARCH_QUERY, true, SEARCH_PAGE);
+        }, 200);
+      } else {
+        runSearch(SEARCH_QUERY, false, SEARCH_PAGE);
       }
-      for (var i = 0; i < newDetails.length; i += 1) {
-        if (newDetails[i].getAttribute('data-state-key') === key) {
-          newDetails[i].open = true;
-          return;
-        }
-      }
-    });
-    var nextPanel = document.querySelector('.sb-settings');
-    if (nextPanel) { nextPanel.scrollTop = oldScroll; }
-    if (oldFocus) {
-      var focusTarget = document.getElementById(oldFocus);
-      if (focusTarget) { focusTarget.focus({ preventScroll: true }); }
     }
-    window.scrollTo(oldPageX, oldPageY);
+    saveUiState();
   }
 
   // Esc で開いている詳細を閉じ、押したボタンへ焦点を戻す。
@@ -4564,6 +6563,13 @@
     if (ev.key === 'Escape' && settingsOpen) {
       closeSettings();
       return;
+    }
+    if (ev.key === 'Escape') {
+      var search = document.getElementById('sb-search-details');
+      if (search && search.open) {
+        closeSearchPanel();
+        return;
+      }
     }
     if (ev.key !== 'Escape' || !openDetailKey) { return; }
     var open = document.querySelector('.sb-sched-event.is-open');
@@ -4576,12 +6582,58 @@
   window.SB_ICON = icon;
   window.SB_SETTINGS_BUTTON = settingsButton;
 
+  var heartbeatId = 'w' + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+  function sendHeartbeat() {
+    if (typeof window.fetch !== 'function') { return; }
+    try {
+      window.fetch('/api/heartbeat', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: heartbeatId })
+      }).catch(function () {});
+    } catch (e) {}
+  }
+  function sendLeave() {
+    try {
+      if (typeof navigator.sendBeacon === 'function') {
+        navigator.sendBeacon('/api/leave',
+          new Blob([JSON.stringify({ id: heartbeatId })], { type: 'application/json' }));
+      }
+    } catch (e) {}
+  }
+  setInterval(sendHeartbeat, 10000);
+  sendHeartbeat();
+
+  document.addEventListener('toggle', function (ev) {
+    var det = ev.target;
+    if (!det || det.tagName !== 'DETAILS') { return; }
+    var key = det.getAttribute('data-state-key');
+    if (key) {
+      UI_STATE.details[key] = !!det.open;
+      saveUiState();
+    }
+    if (det.id === 'sb-search-details' && det.open) {
+      window.setTimeout(function () {
+        var input = document.getElementById('sb-search-input');
+        if (input) { input.focus(); }
+      }, 0);
+    }
+  }, true);
+  window.addEventListener('pagehide', function () {
+    saveUiState();
+    sendLeave();
+  });
+
   // 1分ごとに今を反映する。最後に渡されたデータで描き直す。
   setInterval(function () {
     if (LAST_DATA) { render(LAST_DATA); }
   }, 60000);
 
-  function start() { if (window.SB_DATA) { render(window.SB_DATA); } }
+  function start() {
+    loadUiState();
+    if (window.SB_DATA) { render(window.SB_DATA); }
+  }
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', start);
   } else {

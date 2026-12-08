@@ -8,10 +8,13 @@
 |---|---|---|
 | `build.ps1` | Windows で runtime と配布 zip を作る。既定は standalone | エアギャップ外のビルド機 |
 | `build.cmd` | `build.ps1` を `-ExecutionPolicy Bypass` で呼ぶ薄い入口 | エアギャップ外のビルド機 |
-| `check.cmd` | unittest、`check_mock.py`、`docs_check.py`、`check_windows_constraints.py` を順に通す薄い入口 | Windows の開発機 |
+| `check.cmd` | Git hooks を設定し、unittest、`check_mock.py`、`check_ui_text.py`、`check_ui_state.py`、`docs_check.py`、`check_harness.py`、`check_windows_constraints.py` を順に通す薄い入口 | Windows の開発機 |
+| `install_git_hooks.py` | `core.hooksPath` を `.githooks` に向け、コミット前の UI テキスト検査を有効にする | 開発環境 |
+| `install_git_hooks.cmd` | `install_git_hooks.py` を呼ぶ Windows の入口 | Windows の開発機 |
 | `build_runtime.py` | client-setup の zip、インストール済み Python、ビルド機の Python から、単体版の Python と pywin32 を取り出す | 公開者の環境 |
-| `package.py` | アプリと runtime をまとめ、manifest、SHA-256、`latest.json` を作る | 公開者の環境 |
+| `package.py` | アプリと runtime をまとめ、manifest、SHA-256、`latest.json` を作る。事前検査に unittest、UI テキスト、compileall を含む | 公開者の環境 |
 | `check_mock.py` | モックと fixture の禁止事項を検査する | 開発環境 |
+| `check_ui_text.py` | 画面に出る日本語の UI テキストを検査する | 開発環境 |
 | `docs_check.py` | 文書のリンク、frontmatter、長さを検査する | 開発環境 |
 | `check_windows_constraints.py` | Windows でだけ壊れる書き方を検査する | 開発環境 |
 | `retro_evidence.py` | 振り返りの証拠を集める | 開発環境 |
@@ -27,7 +30,11 @@ Linux / macOS では、テスト、モック検査、文書検査を順に実行
 ```bash
 PYTHONPATH=src python3 -m unittest discover -s tests
 python3 scripts/check_mock.py
+python3 scripts/check_ui_text.py
+python3 scripts/check_ui_state.py
 python3 scripts/docs_check.py
+python3 scripts/check_harness.py
+python3 scripts/check_windows_constraints.py
 ```
 
 Windows の開発機では `scripts\check.cmd` を1回実行する。
@@ -38,6 +45,26 @@ scripts\check.cmd
 
 `check.cmd` は `.venv\Scripts\python.exe` があればそれを使い、なければ `python` を使う。
 CI と同じ順序で止まるので、最初に失敗した検査だけを直せばよい。
+
+`check_ui_text.py` は、画面に出る日本語だけを検査する。
+既定では error だけが失敗する。`--strict` を付けると warning も失敗にする。
+例外は、対象行の前後1行に `// ui-text: ignore` または `<!-- ui-text: ignore -->` を置く。
+規則と対象は `docs/reference/ui-text-guidelines.md` の 3.6 にある。
+
+## Git hooks
+
+初回だけ、リポジトリのルートで次を実行する。
+
+```bash
+python3 scripts/install_git_hooks.py
+```
+
+Windows では `scripts\install_git_hooks.cmd` を実行してもよい。
+`scripts\check.cmd` も先頭で同じ設定を行う。
+
+`core.hooksPath` が `.githooks` になり、UI ファイルをステージしたコミットの前に
+`check_ui_text.py` が動く。UI ファイルをステージしていないコミットでは動かない。
+フックを外すときは `git config --local --unset core.hooksPath` を実行する。
 
 ## 単体版の runtime
 

@@ -2,8 +2,8 @@
 status: active
 type: guide
 owner: torinky
-updated: 2026-11-30
-applies_to: v0.1.46
+updated: 2026-12-06
+applies_to: v0.1.50
 supersedes: []
 superseded_by: null
 ---
@@ -36,20 +36,15 @@ macOS は開発用であり、製品の動作対象は Windows だけである�
 ```bash
 PYTHONPATH=src python3 -m unittest discover -s tests
 python3 scripts/check_mock.py
+python3 scripts/check_ui_text.py
+python3 scripts/check_ui_state.py
 python3 scripts/docs_check.py
+python3 scripts/check_harness.py
 python3 scripts/check_windows_constraints.py
 ```
 
-client-setup の zip があれば、runtime とパッケージも作れる。
+client-setup の zip から runtime とパッケージを作る手順は、15章にまとめる。
 `--from-python` は Windows でだけ使う。
-
-```bash
-python3 scripts/build_runtime.py \
-  --client-setup-zip /path/to/client-setup.zip \
-  --python-version 3.14.7 \
-  --out build/runtime
-python3 scripts/package.py --version <版数>
-```
 
 ### 2.2 Windows のビルド機
 
@@ -61,32 +56,27 @@ Windows では `scripts\build.ps1` を使う。
 `build.ps1` は別プロジェクトの配布スクリプト（`pack-distribute.ps1`）に合わせ、
 引数、時刻付きログ、手順ごとの所要、失敗時の停止を持つ。
 
-既定は standalone である。client-setup が手元にあるときだけ zip を渡す。
+既定は client-setup と standalone の両方である。client-setup が手元にあるときは zip を渡す。
+片方だけ要るときは `-Profile` を付ける。
 
 ```bat
 scripts\build.cmd
 scripts\build.cmd -ClientSetupZip C:\path\to\client-setup.zip
-scripts\build.cmd -Profile all
+scripts\build.cmd -Profile standalone
 ```
 
-`build.ps1` は次の順で runtime の供給元を選ぶ。
+`build.ps1` は `-ClientSetupZip`、`-SourceDir`（既定は `%EDGEAI_HOME%`、未設定なら
+`%LOCALAPPDATA%\EdgeAI`）の `bin\python\python\python.exe`、ビルド機の Python の順で
+runtime の供給元を選ぶ。3番目は作業用の複製を `build/runtime-src` に作り、pywin32 はそこだけに入れる。
+ネットワークのないビルド機では `-Pywin32Wheel` に wheel を渡す。
 
-1. `-ClientSetupZip`
-2. `-SourceDir`（既定は `%EDGEAI_HOME%`、未設定なら `%LOCALAPPDATA%\EdgeAI`）の `bin\python\python\python.exe`
-3. ビルド機の Python（作業用の複製を `build/runtime-src` に作り、pywin32 はその複製にだけ入れる）
-
-3 番目では、ビルド機の Python 環境を変更しない。
-ネットワークのないビルド機では `-Pywin32Wheel` に pywin32 の wheel を渡す。
-
-ビルドに使う Python は、`-PythonExe`、`.venv\Scripts\python.exe`、
+ビルドに使う Python は `-PythonExe`、`.venv\Scripts\python.exe`、
 `%EDGEAI_HOME%\bin\python\python\python.exe`、`py -3`、`python` の順で探す。
-`-SkipPrecheck` は開発中の確認だけに使う。出荷には使わない。
-テストと `compileall` は `package.py` が行う。
+`-SkipPrecheck` は開発中の確認だけに使い、テストと `compileall` は `package.py` が行う。
 `build.ps1` は UTF-8 BOM 付き、`build.cmd` は ASCII、CRLF、BOM なしにする。
 
-`-Profile all` は `client-setup` と `standalone` を同じソースから作る。
-`-Profile client-setup` だけなら runtime は要らない。Python のない配布先には standalone が必要である。
-`-Profile standalone` は既定であり `build/runtime` を使う。
+引数なしの既定は `client-setup` と `standalone` を同じソースから作る。
+`-Profile client-setup` だけなら runtime は要らず、`-Profile standalone` は既定で `build/runtime` を使う。
 
 出力は `dist/` に揃う。
 
@@ -105,6 +95,12 @@ dist/
 同じ版数で作り直すと、同じ名前の zip を置き換える。
 出荷済みの版数を再利用しない。
 修正版は `<版数>` の値を上げる。日付運用なら `20261118` のようにする。
+
+### 2.3 タグと Release
+
+公開リポジトリへの同期は `v*` タグの push で行う。
+タグの検査、同期、下書き Release の作り方は
+[release-publish.md](release-publish.md) を正本とする。
 
 ## 3. パッケージの構造
 
@@ -150,42 +146,26 @@ zip はファイルの entry に加えて、`app/`、`app/docs/` などの親フ
 
 `.cmd` は **ASCII だけ、CRLF、BOM なし、`chcp` なし** にする。
 日本語の案内は `README.md` に置く。
-理由は、導入先の `cmd.exe` が CP932 で動く場合があり、UTF-8 BOM や日本語の `rem` が文字化けの原因になったためである。
-ASCII は CP932 と UTF-8 の両方で同じに読める。
-`setup.cmd`、`install.cmd`、および `install.py` が作る `launcher.cmd`、`rollback.cmd`、`verify.cmd` のすべてに適用する。
-`scripts/package.py` は梱包時に `.cmd` を ASCII 以外なら停止し、CRLF に正規化する。
-`verify_zip` でも BOM、非 ASCII、LF だけの `.cmd` を拒否する。
-`tests/test_package.py` が同じ条件を検査する。
-
-client-setup は `setup.cmd` を UTF-8 BOM + `chcp 65001` で配っている。
-しかし、今回の導入先では SJIS でないと動かず、後続の生成スクリプトも文字化けした。
-そのため SituationBoard では、環境依存の少ない ASCII 固定を採用する。
+導入先の `cmd.exe` が CP932 で動く場合があり、UTF-8 BOM や日本語の `rem` が文字化けするためである。
+`setup.cmd`、`install.cmd`、`launcher.cmd`、`rollback.cmd`、`verify.cmd` のすべてに適用する。
+`package.py` は ASCII 以外なら停止して CRLF に正規化し、`verify_zip` と
+`tests/test_package.py` が BOM、非 ASCII、LF だけの `.cmd` を拒否する。
+client-setup は UTF-8 BOM + `chcp 65001` で配っているが、今回の導入先では SJIS でないと動かなかった。
+そのため SituationBoard では ASCII 固定を採用する。
 
 ### 3.2 runtime の作り方
 
-`scripts/build_runtime.py` は、client-setup の配布 zip か、
-インストール済み client-setup の Python home から
-`bin/python/python` の Python 本体、標準ライブラリ、`pywin32` だけを取り出す。
+`scripts/build_runtime.py` は、client-setup の配布 zip か、インストール済み client-setup の
+Python home から、Python 本体、標準ライブラリ、`pywin32` だけを取り出す。
 
 - `--client-setup-zip <zip>`: 配布 zip から取る。出荷時の既定。
-- `--source-dir <python-home>`: `%EDGEAI_HOME%\bin\python\python` のような
-  `python.exe` があるフォルダから取る。Windows のビルド機向け。
+- `--source-dir <python-home>`: `python.exe` があるフォルダから取る。Windows のビルド機向け。
 
-入れるもの:
-
-- `python.exe`、`python3.dll`、`python314.dll`、`vcruntime140*.dll`
-- `DLLs/`
-- `Lib/`（`site-packages` を除く）
-- `Lib/site-packages/` の `win32`、`win32com`、`win32comext`、`pywin32_system32`、`pywin32.pth`、`pywin32.version.txt`、`pythoncom.py`
-
-入れないもの:
-
-- Node、MCP、VS Code、Playwright
-- pandas、numpy、Pillow などの無関係な site-packages
-- client-setup の設定、ログ、証明書
-
-runtime は `runtime-meta.json` と `runtime-manifest.json` を持つ。
-`runtime-manifest.json` は runtime 内の全ファイルの SHA-256 を持つ。
+入れるものは `python.exe`、`python3.dll`、`python314.dll`、`vcruntime140*.dll`、`DLLs/`、
+`Lib/`（`site-packages` を除く）、`Lib/site-packages/` の `win32`、`win32com`、`win32comext`、
+`pywin32_system32`、`pywin32.pth`、`pywin32.version.txt`、`pythoncom.py` である。
+Node、MCP、VS Code、Playwright、無関係な site-packages、client-setup の設定・ログ・証明書は入れない。
+runtime は `runtime-meta.json` と、全ファイルの SHA-256 を持つ `runtime-manifest.json` を持つ。
 
 Linux では Windows 用 `pywin32` の DLL 探索を実行できない。
 そのため、Python embeddable と pywin32 wheel を独自に組む経路はまだ使わない。
@@ -205,6 +185,7 @@ client-setup の実績ある runtime を部分コピーする。
     "tests": true,
     "tests_passed": true,
     "tests_ran": 320,
+    "ui_text": true,
     "compileall": true
   },
   "files": [
@@ -216,15 +197,8 @@ client-setup の実績ある runtime を部分コピーする。
 
 `manifest.json` 自身は `files` に入れない。
 `install.py` は manifest に載っている全ファイルを照合する。
-次の必須ファイルが無い manifest は不合格にする。
-
-- `profile.json`
-- `install.py`
-- `install.cmd`
-- `setup.cmd`
-- `README.md`
-- `app/run.py`
-- `app/src/situation_board/__main__.py`
+`profile.json`、`install.py`、`install.cmd`、`setup.cmd`、`README.md`、`app/run.py`、
+`app/src/situation_board/__main__.py` のどれかが無い manifest は不合格にする。
 
 standalone はさらに `runtime/runtime-manifest.json` と
 `runtime/bin/python/python/python.exe` を必須にする。
@@ -235,103 +209,68 @@ standalone はさらに `runtime/runtime-manifest.json` と
 
 ## 5. 事前検査
 
-`scripts/package.py` は zip を作る前に次を実行する。
-
-1. `python -m unittest discover -s tests`
-2. `python -m compileall -q src`
-3. 全ファイルの SHA-256 を manifest に記録
-4. zip 作成
-5. zip を開き直し、manifest と runtime-manifest の全ファイルの SHA-256 を再照合
-6. 実行時データが混入していないか確認
-7. 両プロファイルの `app/` が同じ SHA-256 か確認する（テスト）
-
-テストが失敗した場合、`compileall` が失敗した場合、zip の再照合が失敗した場合は、zip を出荷しない。
-`--skip-tests` は開発中の確認だけに使う。
-その場合、manifest の `precheck.tests` は偽になる。
+`scripts/package.py` は zip を作る前に、振り返り（`check_retrospective.py --latest --require-covers`）、
+テスト（`unittest`）、UI テキスト（`check_ui_text.py --strict`）、`compileall`、全ファイルの SHA-256 の記録、
+zip 作成、zip を開き直しての再照合、実行時データの混入確認を行う。
+振り返りの `covers_commit` が現在の HEAD を覆っていないとき、または未コミットのコード変更があるときは止まる。
+両プロファイルの `app/` が同じ SHA-256 かもテストで確認する。
+テスト、UI テキスト、`compileall`、再照合のどれかが失敗したら zip を出荷しない。
+`--skip-tests` は開発中の確認だけに使い、その場合 `precheck.tests` は偽になる。
+UI テキストの検査は `--skip-tests` でも省略しない。
 
 ## 6. 何を入れるか
 
-入れる。
+入れるものは、`src/situation_board`、`config` の雛形、`fixtures/mock`、`tests`、`docs`、
+`run.py`、`pyproject.toml`、開発者向け `README.md`、`install.py`、`install.cmd`、`setup.cmd`、
+利用者向け `README.md`、`profile.json`、standalone の `runtime/` と `runtime-manifest.json` である。
 
-- `src/situation_board` の実行コード
-- `config/config.example.json` と `config/site.example.json`
-- `fixtures/mock` の匿名データ
-- `tests`
-- `docs`
-- `run.py`、`pyproject.toml`、`README.md`
-- `install.py`、`install.cmd`、`setup.cmd`、利用者向け `README.md`
-- `profile.json`
-- standalone だけ、`runtime/` と `runtime-manifest.json`
-
-入れない。
-
-- `data/`、`site/`、`logs/`、`releases/`
-- `view.json`、`ai-cache.json`
-- `dist/`、`.git/`、`__pycache__/`
-- 会社固有の設定、API キー、メール本文
-- 開発機の絶対パス
-
-`app/docs` には設計資料を入れる。
-利用者向けの案内は zip 直下の `README.md` であり、`app/README.md` は開発者向けである。
+`data/`、`site/`、`logs/`、`releases/`、`view.json`、`ai-cache.json`、`dist/`、`.git/`、
+`__pycache__/`、会社固有の設定、API キー、メール本文、開発機の絶対パスは入れない。
+`app/docs` には設計資料を入れ、利用者向けの案内は zip 直下の `README.md` に置く。
 
 ## 7. 版数と更新
 
-- 版数は `manifest.json`、zip 名、`latest.json`、`current.txt` に一致させる。
-- zip 名の版数と `src/situation_board/__init__.py` の `__version__` も一致させる。持ち帰りログの README は `__version__` を書く。
-- 導入先は `releases/<版数>/app` に版数別で置く。
-- `current.txt` が起動対象を決める。
-- 更新は新版を追加し、`current.txt` を切り替える。
-- 旧版は残す。`rollback.cmd` で戻せる。
-- 同じ版をもう一度実行したときは複写を飛ばし、設定案内だけを行う。
-  起動用ファイルは書き直す。
-- 複写の後で失敗した場合、残った `releases/<版数>` の版数が同じなら
-  次回は複写を飛ばして自己点検からやり直す。
-- 同じ版を複写し直す場合は `setup.cmd --force` を使う。
-- `site` と `data` は版数に関係なく共有する。
+版数は `manifest.json`、zip 名、`latest.json`、`current.txt`、`__version__` に一致させる。
+導入先は `releases/<版数>/app` に版数別で置き、`current.txt` が起動対象を決める。
+`site` と `data` は版数に関係なく共有する。
+
+更新は `update.cmd` で始める。`latest.json` と zip を検証し、新版を追加して `current.txt` を切り替える。
+署名はまだ検証せず、手動で開始して SHA-256 の先頭を表示する。
+更新前の `site/config.json` は `site/config.json.bak-<timestamp>` に退避し、旧版は `rollback.cmd` で戻せる。
+同じ版をもう一度実行したときは複写を飛ばし、設定案内も開かない。
+設定案内を開くときは `setup.cmd --configure`、複写し直すときは `setup.cmd --force` を使う。
 
 ## 8. 導入スクリプトの責務
 
 `install.py` は次を行う。
 
-1. `manifest.json` と `profile.json` の読み込み
-2. アプリ側の全ファイルの SHA-256 照合
-   欠落と不一致は1件目で止めず、最後まで集めてから止まる。
-   照合に失敗したときは、`logs\install-failed-<日時>.json` に
-   不足数、不一致数、パスの一覧を書く。件名、本文、`site`、`data` は書かない。
-   展開が不完全なら、展開し直す手順を画面に出す。
-3. standalone は `runtime-manifest.json` で runtime の全ファイルを照合する。
-4. `app/` を `releases/<版数>/app` へ複写する。
-   同じ版を現在使っていて `--force` が無ければ複写しない。
-5. standalone は `runtime/bin/python` を `%EDGEAI_HOME%\bin\python` へ複写する。
-   既存の `%EDGEAI_HOME%\bin\python\python\python.exe` があれば再利用する。
-   `--force` のときだけ、その Python の木を置き換える。
-6. `site/config.json` が無ければ作る。
-   `app.data_dir` は `<home>/data`、`logging.dir` は `<home>/logs` に固定する。
-   `environment.edgeai_home` と `environment.python` は、実際に選んだ共有 Python を指す。
-7. `runtime.json` に、選んだ Python の出所、版、絶対パス、`edgeai_home` を書く。
-8. `launcher.cmd`、`rollback.cmd`、`verify.cmd`、`configure.cmd`、
-   `tools/install.py`、`tools/configure.py` を書く。
-   起動用 `.cmd` は `runtime.json` の選択を固定し、起動のたびに Python を探さない。
-9. `doctor` と `build --dummy` を実行する。
-   同じ版を複写しなかったときは省略する。
-10. `logs/install-<日時>.json` と `install-history.jsonl` を書く
+1. `manifest.json` と `profile.json` を読み、アプリ側の全ファイルの SHA-256 を照合する。
+   欠落と不一致は最後まで集めてから止まる。失敗時は `logs\install-failed-<日時>.json` に
+   不足数、不一致数、パスの一覧を書き、件名、本文、`site`、`data` は書かない。
+2. standalone は `runtime-manifest.json` で runtime の全ファイルも照合する。
+3. `app/` を `releases/<版数>/app` へ複写する。同じ版を現在使っていて `--force` が無ければ複写しない。
+4. standalone は `runtime/bin/python` を `%EDGEAI_HOME%\bin\python` へ複写する。
+   既存の `python.exe` があれば再利用し、`--force` のときだけ置き換える。
+5. `site/config.json` が無ければ作り、`app.data_dir` と `logging.dir` を導入先に固定する。
+   `environment.edgeai_home` と `environment.python` は実際に選んだ共有 Python を指す。
+6. `runtime.json` に Python の出所、版、絶対パス、`edgeai_home` を書き、
+   `launcher.cmd`、`rollback.cmd`、`verify.cmd`、`configure.cmd`、`update.cmd` と
+   `tools/` の補助スクリプトを書く。起動用 `.cmd` は `runtime.json` の選択を固定する。
+7. 同じ版を複写したときは `doctor` と `build --dummy` を実行し、
+   `logs/install-<日時>.json` と `install-history.jsonl` を書く。
 
-`install.py` は外部へ送信しない。
-`site` と `data` を消さない。
-管理者権限を要求しない。
-ユーザー環境変数とマシン環境変数を変更しない。
+`install.py` は外部へ送信せず、`site` と `data` を消さず、管理者権限を要求しない。
+ユーザー環境変数とマシン環境変数も変更しない。
 
 ### 8.1 環境変数の扱い
 
 環境変数は、プロセスの起動時にだけ設定する。
 `setx`、レジストリ、システム PATH は使わない。
 
-- `SB_HOME`: `launcher.cmd` の場所。
-- `SB_RUNTIME_SOURCE`: `client-setup` または `standalone`。`doctor` が読む。
-- `SB_VERSION`: `current.txt` から読む版数。
-- `PYTHONUTF8=1`、`PYTHONIOENCODING=utf-8`、`PYTHONUNBUFFERED=1`。
-- `PYTHONNOUSERSITE=1`: 利用者 site を読まない。
-- `PYTHONPATH`: アプリの `src` だけ。親プロセスの値を足さない。
+- `SB_HOME` は `launcher.cmd` の場所、`SB_RUNTIME_SOURCE` は `client-setup` か `standalone`、
+  `SB_VERSION` は `current.txt` の版数である。
+- `PYTHONUTF8=1`、`PYTHONIOENCODING=utf-8`、`PYTHONUNBUFFERED=1`、`PYTHONNOUSERSITE=1` を設定する。
+- `PYTHONPATH` はアプリの `src` だけにし、親プロセスの値を足さない。
 
 `EDGEAI_HOME` は両方の版で使う。standalone も `%EDGEAI_HOME%\bin\python\python\python.exe` を使う。
 未設定時は `%LOCALAPPDATA%\EdgeAI` を使う。通常はユーザー環境変数を変更しない。
@@ -351,32 +290,18 @@ API キーは `site/config.json` へ複写しない。
 ## 9. 自己点検
 
 `install.py` の自己点検は、新 release を `current.txt` に切り替える前に実行する。
-`build --dummy` が失敗したら、導入を失敗させる。
-`doctor` の NO-GO は環境の事実として記録し、導入自体は止めない。
-Outlook や AI が無くても、デモデータで動くためである。
+`build --dummy` が失敗したら導入を失敗させ、`doctor` の NO-GO は環境の事実として記録して
+導入は止めない。Outlook や AI が無くてもデモデータで動くためである。
 
-`verify.cmd` は現在の release に対して次を行う。
-
-1. `doctor --json` を `logs/doctor.json` に書く
-2. `build --dummy`
-3. `logs --bundle`
-4. 結果を画面に表示する
+`verify.cmd` は現在の release に対して、`doctor --json` を `logs/doctor.json` に書き、
+`build --dummy` と `logs --bundle` を実行して結果を画面に出す。
 
 ## 10. ログと持ち帰り
 
 導入先のログは `<home>/logs` に集める。
-
-- `install-<日時>.json`
-- `install-history.jsonl`
-- `doctor-latest.json`
-- `last-run.json`
-- `run-history.jsonl`
-- `events.jsonl`
-- `usage.json`
-- `app.log`
-- `bundles/*.zip`
-
-`README.txt` と `manifest.json` はバンドル内に作る。
+`install-*.json`、`install-history.jsonl`、`doctor-latest.json`、`last-run.json`、
+`run-history.jsonl`、`events.jsonl`、`usage.json`、`app.log`、`bundles/*.zip` を置く。
+バンドルには `README.txt` と `manifest.json` を作る。
 メールの内容、`view.json`、`site/config.json`、AI キャッシュは入れない。
 
 ## 11. 信頼と配布
@@ -389,22 +314,21 @@ Outlook や AI が無くても、デモデータで動くためである。
 
 ## 12. 再現性
 
-- ファイルの列挙はソートする。
-- zip のタイムスタンプは作成時刻になるため、バイト単位の再現はしない。
-- 同じソースと同じ版数でも、zip の SHA-256 は作り直すたびに変わりうる。
-- 配布時は、その回の `latest.json` と `.sha256` を一緒に置く。
-- 版数、manifest、`latest.json` の不一致を検出したら出荷しない。
+ファイルの列挙はソートする。zip のタイムスタンプは作成時刻になるため、バイト単位の再現はせず、
+同じソースと版数でも SHA-256 は作り直すたびに変わりうる。
+配布時はその回の `latest.json` と `.sha256` を一緒に置き、版数、manifest、`latest.json` の
+不一致を検出したら出荷しない。
 
 ## 13. 変更の仕方
 
 | 変えたいもの | 直す場所 | 確認 |
 |---|---|---|
 | アプリのコード | `src/situation_board` | `tests`、`scripts/package.py` |
-| 同梱する設定の雛形 | `config/site.example.json` | 導入時の `site` 生成 |
+| 設定の雛形 | `config/site.example.json` | 導入時の `site` 生成 |
 | 利用者向け文面 | `packaging/README.dist.md` | zip 直下の `README.md` |
 | 導入の挙動 | `packaging/install.py` | `tests/test_package.py` |
 | パッケージの構成 | `scripts/package.py` の `APP_INCLUDE` | zip 一覧、manifest |
-| 版数 | `src/situation_board/__init__.py` または `--version` | `latest.json`、`current.txt` |
+| 版数 | `__init__.py` または `--version` | `latest.json`、`current.txt` |
 
 ## 14. テスト
 
@@ -414,41 +338,31 @@ PYTHONPATH=src python3 -m unittest discover -s tests
 
 `tests/test_package.py` は次を確認する。
 
-- zip に必須ファイルがある
-- zip に全ファイルの親フォルダの entry がある
-- manifest と runtime-manifest の SHA-256 が zip 内と一致する
-- 実行時データが入っていない
-- 展開が不完全なとき、不足をまとめて表示し、`logs\install-failed-<日時>.json` を書く
-- 展開した `install.py` が `releases/<版数>/app` を作る
-- `site/config.json` の `data_dir` と `logging.dir` が導入先を向く
-- 同じ版の再実行は複写を飛ばし、`--force` で置き換わる
-- 生成した `configure.cmd` と `rollback.cmd` が、末尾 `\` のパス引数を渡さない
-- 改変されたファイルは照合で止まる
-- 新版の導入で `site` と `data` が残る
-- `rollback` で前の版に戻る
-- client-setup 版に `runtime/` が入らない
-- standalone 版に runtime と `runtime-manifest.json` が入る
-- standalone の `launcher.cmd` が `%EDGEAI_HOME%` を使い、
-  `%SB_HOME%runtime\...` を使わない
-- standalone は既存の `%EDGEAI_HOME%\bin\python` を再利用する
-- 生成する `.cmd` に `set "PY=python"` のフォールバックがない
-- runtime の Python が欠けた standalone は、`stage=runtime` のログを残して止まる
-- `doctor` は standalone でも共有 `%EDGEAI_HOME%` の Python を確認する
-- `build_runtime.py` の zip 源とインストール済み源が、同じファイル一覧と SHA-256 になる
-- `scripts/build.ps1` が UTF-8 BOM 付きで、既定の standalone と供給元の順を案内する
-- `scripts/build.cmd` が ASCII、CRLF、BOM なしで、`build.ps1` を呼ぶ
-- client-setup が無いビルド機でも、ビルド機の Python から standalone を作れる
+- zip の必須ファイル、全ファイルの親フォルダの entry、manifest と runtime-manifest の SHA-256
+- 実行時データが入っていないこと。展開が不完全なときは不足をまとめて表示し、
+  `logs\install-failed-<日時>.json` を書くこと
+- `install.py` が `releases/<版数>/app` を作り、`data_dir` と `logging.dir` を導入先へ向けること
+- 同じ版の再実行は複写を飛ばし、`--force` で置き換わること。改変ファイルは照合で止まること
+- 新版の導入で `site` と `data` が残り、`rollback` で前の版に戻ること
+- client-setup 版に `runtime/` が入らず、standalone 版に runtime と `runtime-manifest.json` が入ること
+- standalone の `launcher.cmd` が `%EDGEAI_HOME%` を使い、既存 Python を再利用すること
+- 生成する `.cmd` が `set "PY=python"` を使わず、末尾 `\` のパス引数を渡さないこと
+- runtime の Python が欠けた standalone は `stage=runtime` のログを残して止まること
+- `doctor` が共有 `%EDGEAI_HOME%` の Python を確認すること
+- `build_runtime.py` の zip 源とインストール済み源が同じ一覧と SHA-256 になること
+- `build.ps1` が UTF-8 BOM 付きで供給元の順を案内し、`build.cmd` が ASCII、CRLF、BOM なしで呼ぶこと
+- client-setup が無いビルド機でも standalone を作れること
 
 ## 15. 出荷前の最短手順
 
-Windows のビルド機では `scripts\build.cmd` を1回実行する。既定は standalone である。
+Windows のビルド機では `scripts\build.cmd` を1回実行する。既定で client-setup と standalone の両方を作る。
+片方だけ要るときは `-Profile client-setup` または `-Profile standalone` を付ける。
 
 ```bat
 scripts\build.cmd
 ```
 
-client-setup も同じ版で出すときは `-Profile all` を付ける。
-Linux / macOS で client-setup の zip から作る場合は、次の順で実行する。
+Linux / macOS で client-setup の zip から作るときは、テストの後に runtime とパッケージを作る。
 
 ```bash
 PYTHONPATH=src python3 -m unittest discover -s tests
@@ -457,15 +371,10 @@ python3 scripts/build_runtime.py \
   --python-version 3.14.7 \
   --out build/runtime
 python3 scripts/package.py --version <版数>
-python3 -m json.tool dist/latest.json
-sha256sum dist/situation-board-<版数>-standalone.zip
 ```
 
-Windows では `scripts\build.cmd` が同じ作成を行う。
-`build.cmd` は `build.ps1` を呼び、`latest.json` と zip の SHA-256 を突き合わせる。
+`dist/latest.json` の `precheck.tests`、`tests_passed`、`ui_text` が真であること、
+既定では `profiles` に client-setup と standalone の2つの zip があることを確認する。
+片方だけ作ったときは、そのプロファイルの zip を確認する。
 ハッシュは `certutil -hashfile <zip> SHA256` でも確認できる。
-
-`dist/latest.json` の `precheck.tests` が真、`tests_passed` が真、
-既定では `profiles` に standalone の zip があることを確認する。
-`-Profile all` で作ったときは、2つの zip があることを確認する。
 その後、[airgap-deploy.md](airgap-deploy.md) の Phase 1 へ進む。

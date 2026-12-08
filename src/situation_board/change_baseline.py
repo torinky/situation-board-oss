@@ -83,3 +83,44 @@ def save(config: dict[str, Any], baseline: dict[str, Any]) -> Path:
         except OSError:
             pass
     return file
+
+
+def apply_aliases(baseline: dict[str, Any], aliases: dict[str, str]) -> dict[str, Any]:
+    """手動統合の別名を、比較基準のスレッド ID に反映する。"""
+    if not isinstance(baseline, dict) or not aliases:
+        return baseline
+    items = baseline.get("threads")
+    if not isinstance(items, list):
+        return baseline
+
+    def resolve(value: str) -> str:
+        seen: set[str] = set()
+        while value in aliases and value not in seen:
+            seen.add(value)
+            value = aliases[value]
+        return value
+
+    merged: dict[str, dict[str, Any]] = {}
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        thread_id = str(item.get("id") or "")
+        if not thread_id:
+            continue
+        new_id = resolve(thread_id)
+        copy = dict(item)
+        copy["id"] = new_id
+        current = merged.get(new_id)
+        if current is None:
+            merged[new_id] = copy
+            continue
+        # 同じスレッドに寄ったときは、最後の日時とメッセージ数の大きい方を残す。
+        current["last_at"] = max(str(current.get("last_at") or ""), str(copy.get("last_at") or "")) or None
+        try:
+            current["message_count"] = max(
+                int(current.get("message_count") or 0), int(copy.get("message_count") or 0)
+            )
+        except (TypeError, ValueError):
+            pass
+    baseline["threads"] = list(merged.values())
+    return baseline

@@ -14,8 +14,9 @@
 | 層 | 対象 | 実行環境 |
 |---|---|---|
 | 単体 | 件名の正規化、スレッド化、差分ルール、優先度、外部番号の解析 | どこでも |
-| 契約 | `view.json`（schema_version 16）のスキーマ | どこでも |
+| 契約 | `view.json`（schema_version 19）のスキーマ | どこでも |
 | 描画 | HTML のエスケープ、パネルの順序、`as of` の表示 | どこでも |
+| UI テキスト | 日本語のボタン、エラー、直訳風、表記 | どこでも |
 | AI | 分類、分割候補、1日/1週間要約の JSON 検証、再試行、フォールバック | モック |
 | 更新 | マニフェストの検証、ハッシュ、展開、ロールバック | どこでも（zip 操作） |
 | 実機 | COM、Outlook で開く、Object Model Guard | Windows |
@@ -55,6 +56,7 @@
 ```bash
 PYTHONPATH=src python3 -m unittest discover -s tests
 python3 scripts/check_mock.py
+python3 scripts/check_ui_text.py
 python3 scripts/docs_check.py
 ```
 

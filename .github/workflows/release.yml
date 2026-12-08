@@ -1,0 +1,121 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "公開 main 上のタグ（例: v0.1.50）"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build and draft release
+    # 公開リポジトリのタグだけで動かす。私有リポジトリのタグでは何もしない。
+    if: github.repository == 'torinky/situation-board-oss'
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: utf-8
+    steps:
+      - name: Resolve tag
+        id: release
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          tag="${INPUT_TAG:-$GITHUB_REF_NAME}"
+          case "$tag" in
+            v[0-9]*) ;;
+            *)
+              echo "タグは v<版数> の形にしてください: $tag" >&2
+              exit 2
+              ;;
+          esac
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.release.outputs.tag }}
+          fetch-depth: 0
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+
+      - name: Check tag and commit
+        shell: bash
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          python scripts/check_release_tag.py --tag "$TAG"
+          git rev-parse --verify origin/main >/dev/null
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "タグ $TAG が公開 main の外を指しています" >&2
+            exit 1
+          fi
+
+      # build.cmd は既定で standalone を作る。Release では両方そろえる。
+      - name: Build packages
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+        run: ./scripts/build.cmd -Profile all -Version $env:VERSION
+
+      - name: Verify packages
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $latest = Get-Content "dist/latest.json" -Raw -Encoding UTF8 | ConvertFrom-Json
+          if ([string]$latest.version -ne $env:VERSION) {
+            throw "latest.json の版数が一致しません: $($latest.version) != $env:VERSION"
+          }
+          if (-not $latest.precheck.tests -or -not $latest.precheck.tests_passed) {
+            throw "事前検査のテストが通っていません"
+          }
+          foreach ($name in @("client-setup", "standalone")) {
+            $record = $latest.profiles.PSObject.Properties[$name].Value
+            if ($null -eq $record) { throw "latest.json に $name がありません" }
+            $zip = Join-Path "dist" ([string]$record.archive)
+            if (-not (Test-Path $zip)) { throw "zip がありません: $zip" }
+            $actual = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+            if ($actual -ne ([string]$record.sha256).ToLower()) {
+              throw "SHA-256 が一致しません: $zip"
+            }
+            $shaFile = Join-Path "dist" ([string]$record.archive).Replace(".zip", ".sha256")
+            if (-not (Test-Path $shaFile)) { throw ".sha256 がありません: $shaFile" }
+          }
+          if ((Get-ChildItem "dist" -Filter "*.zip").Count -ne 2) {
+            throw "zip は2つだけにしてください"
+          }
+
+      - name: Create draft release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.release.outputs.tag }}
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          gh release create "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --draft \
+            --verify-tag \
+            --title "SituationBoard $VERSION" \
+            --generate-notes \
+            --notes "配布物は manifest の SHA-256 で照合します。署名は含みません。Windows 実機での導入確認は別に行います。" \
+            dist/*.zip dist/*.sha256 dist/latest.json
+          echo "下書きの Release を作りました。添付物を確認してから公開してください。"
