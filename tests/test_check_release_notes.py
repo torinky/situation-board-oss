@@ -75,7 +75,7 @@ class CheckReleaseNotesTest(unittest.TestCase):
             self.assertEqual(code, 0)
             data = out.read_bytes()
             self.assertFalse(data.startswith(b"\xef\xbb\xbf"))
-            self.assertEqual(data.decode("utf-8"), "# 0.1.54\n\n本文。\n")
+            self.assertEqual(data.decode("utf-8"), "本文。\n")
 
     def test_bom_is_reported(self) -> None:
         with tempfile.TemporaryDirectory() as name:

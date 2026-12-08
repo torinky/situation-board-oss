@@ -7,7 +7,8 @@
 - 決めた用語に反する語を使っていない
 - 先頭に BOM を付けていない
 
-`--body` を付けると、front matter を除いた本文だけを出す。
+`--body` を付けると、front matter と先頭の見出し（`# <版>`）を除いた本文を出す。
+見出しは Release のタイトルと重なるため、本文には入れない。
 `--output` を付けると、その本文を UTF-8（BOM なし）で書き出す。
 `gh release create --notes-file` に渡す本文は、この書き出しを使う。
 シェルのリダイレクトは使わない。Windows PowerShell 5.1 は UTF-16 で書き、本文が壊れる。
@@ -126,7 +127,12 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"NG: {error}", file=sys.stderr)
             return 1
         _, body = split_front_matter(path.read_text(encoding="utf-8"))
-        text = body.rstrip() + "\n"
+        lines = body.splitlines()
+        if lines and lines[0].startswith("# "):
+            lines = lines[1:]
+            while lines and not lines[0].strip():
+                lines = lines[1:]
+        text = "\n".join(lines).rstrip() + "\n"
         if args.output is not None:
             args.output.write_text(text, encoding="utf-8", newline="\n")
             print(f"OK: 本文を書き出した: {args.output}", file=sys.stderr)
