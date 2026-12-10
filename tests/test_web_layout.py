@@ -104,6 +104,24 @@ class LayoutTest(unittest.TestCase):
         self.assertIn("is-completion-chip", text)
         self.assertIn("sb-completion-mark", text)
 
+    def test_report_lines_use_kind_icons(self):
+        text = JS.read_text(encoding="utf-8")
+        self.assertIn("var kind = line.kind === 'done' ? 'done' : line.kind === 'risk' ? 'risk' : 'decision'", text)
+        self.assertIn("add(kindBox, icon(kind), el('span', null, label))", text)
+        self.assertNotIn(
+            "row.appendChild(el('span', 'sb-kind is-' + (line.kind === 'done' ? 'done' : line.kind === 'risk' ? 'risk' : 'decision')",
+            text,
+        )
+
+    def test_nested_details_use_their_own_summary_state(self):
+        css = CSS.read_text(encoding="utf-8")
+        mock = (ROOT / "mock" / "sb.css").read_text(encoding="utf-8")
+        for source in (css, mock):
+            self.assertIn("details[open] > summary .sb-when-open", source)
+            self.assertIn("details[open] > summary .sb-when-closed", source)
+            self.assertNotIn("details[open] .sb-when-open", source)
+            self.assertNotIn("details[open] .sb-when-closed", source)
+
     def test_folder_display_matches_mock(self):
         text = JS.read_text(encoding="utf-8")
         css = CSS.read_text(encoding="utf-8")
@@ -115,7 +133,8 @@ class LayoutTest(unittest.TestCase):
         self.assertIn("sb-completion-hint", text)
         self.assertIn("completion_source", text)
         self.assertIn("answered_by_reply", text)
-        self.assertIn("回答あり（完了候補）", text)
+        self.assertIn("'回答あり'", text)
+        self.assertNotIn("回答あり（完了候補）", text)
         self.assertIn("AI 推定の完了", text)
         self.assertIn("latest_message_total", text)
         self.assertIn("thread_message_count", text)
@@ -146,6 +165,25 @@ class LayoutTest(unittest.TestCase):
         self.assertIn("fromChip.title = '最新の送信者'", text)
         self.assertIn("caseLabels.join('、')", text)
         self.assertNotIn("strings(t.case_labels).slice(0, 2).forEach", text)
+
+    def test_returned_from_hidden_shows_new_inbound_chip(self):
+        text = JS.read_text(encoding="utf-8")
+        mock = (ROOT / "mock" / "sb.js").read_text(encoding="utf-8")
+        for source in (text, mock):
+            self.assertIn("t.returned_from_hidden === 'new_inbound'", source)
+            self.assertIn("'完了後に新着'", source)
+
+    def test_sent_detail_shows_recipients_without_self_addressed(self):
+        text = JS.read_text(encoding="utf-8")
+        mock = (ROOT / "mock" / "sb.js").read_text(encoding="utf-8")
+        for source in (text, mock):
+            # 送信メールでは「自分宛」を出さず、送信先だけを出す。
+            self.assertIn("// 送信メールの詳細は送信先だけを出す", source)
+            self.assertIn("if (!fromMe && t.addressed === 'cc')", source)
+            self.assertIn(
+                "kv(dl, '宛先', t.addressed === 'to' ? '自分宛（TO）'",
+                source,
+            )
 
     def test_wait_card_shows_recipients_and_latest_received(self):
         text = JS.read_text(encoding="utf-8")
@@ -246,6 +284,13 @@ class LayoutTest(unittest.TestCase):
         self.assertIn("自動整理中", app)
         self.assertIn("自動整理の進み具合", app)
         self.assertIn("ポートの変更は再起動後に反映されます", app)
+
+    def test_folder_settings_show_hierarchy(self):
+        text = JS.read_text(encoding="utf-8")
+        self.assertIn("function settingsFolderLabel", text)
+        self.assertIn("parts.join(' / ')", text)
+        self.assertIn("取得するフォルダ", text)
+        self.assertIn("sb-settings-folder-list", text)
 
     def test_settings_match_mode_and_compact_layout(self):
         text = JS.read_text(encoding="utf-8")

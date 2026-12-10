@@ -127,6 +127,8 @@ setup.cmd
 ```
 
 `setup.cmd` は `install.cmd` を経由して `install.py` を呼ぶ。
+配布種別は `profile.json` で決める。`runtime` フォルダの有無では決めない。
+standalone を展開したフォルダへ client-setup を重ねて展開しても、残った `runtime` は使わない。
 `install.py` は次を行う。
 
 1. `manifest.json` と `profile.json` を読む。
@@ -137,6 +139,9 @@ setup.cmd
 6. standalone は `runtime\bin\python` を `%LOCALAPPDATA%\EdgeAI\bin\python` へ複写する。
    既に `%LOCALAPPDATA%\EdgeAI\bin\python\python\python.exe` があれば複写せず再利用する。
    `%LOCALAPPDATA%\SituationBoard\runtime` には置かない。
+   再利用する Python は、win32com を読み込め、3.10 以上であることを確かめる。
+   確かめられないときは導入を止める。`--force` を付けると同梱の Python に置き換える。
+   `PATH` 上の `python` は使わない。使うのは同梱の Python か、`%EDGEAI_HOME%` 配下の Python だけである。
 7. `site\config.json` が無ければ `app\config\site.example.json` から作る。
    `app.data_dir` と `logging.dir` は導入先の `data` と `logs` に固定する。
    `environment.edgeai_home` と `environment.python` は、実際に使う共有 Python を指す。
@@ -151,14 +156,23 @@ setup.cmd
 `setup.cmd` は次の順に進捗を出す。
 
 ```text
-[1/5] 配布物を確認しています
-[2/5] アプリとランタイムを複写しています
+Package: standalone - Python bundled
+[1/5] 配布物を確認しています: standalone（Python 同梱）
+       場所: <展開したフォルダ>
+       <n> ファイルの SHA-256 を確認しました
+       runtime <m> ファイルの SHA-256 を確認しました
+[2/5] アプリとランタイムを複写しています: <導入先>\releases\<版数>
 [3/5] 設定とデータの場所を用意しています
+       Python: 同梱の 3.14.7 を複写しました（<k> ファイル複写、pywin32 311）
 [4/5] 自己点検をしています（実メールとAIは呼びません）
   自己点検: 環境確認（簡易）
   自己点検: ダミーデータで表示を作成
 [5/5] 起動用ファイルを書いています
 ```
+
+既存の Python を使うときは `Python: 既存の 3.14.7 を再利用します（複写なし、pywin32 311）` と出る。
+client-setup では `Python: 共有の 3.14.7 を再利用します（複写なし）` と出る。
+配布種別と Python の扱いは、この行で見分ける。
 
 環境確認が時間切れでも、ダミー表示の作成は続行する。
 インストールの成否は、ダミー表示の作成が成功したかで決める。
@@ -166,11 +180,14 @@ setup.cmd
 完了すると、次のように表示される。
 
 ```text
-Installed: C:\Users\<user>\AppData\Local\SituationBoard
-Run:       C:\Users\<user>\AppData\Local\SituationBoard\launcher.cmd
-Config:    C:\Users\<user>\AppData\Local\SituationBoard\site\config.json
-Logs:      C:\Users\<user>\AppData\Local\SituationBoard\logs
+SituationBoard 0.1.55 を導入しました。
+  起動: <導入先>\launcher.cmd
+  再設定: <導入先>\setup.cmd --configure
+  ログ: <導入先>\logs
 ```
+
+`setup.cmd` は、Explorer から実行したときに結果を読めるよう、終了前に一時停止する。
+自動化で止めたくないときは、環境変数 `SB_NO_PAUSE=1` を付けて実行する。
 
 設定案内では、Outlook を使うか、AI を使うか、接続先とモデルIDを聞く。
 わからない項目は Enter で既定値を使える。
@@ -183,7 +200,7 @@ Logs:      C:\Users\<user>\AppData\Local\SituationBoard\logs
 `data/reset-YYYYmmdd-HHMMSS/` へ移動する。削除はしない。
 
 同じ版をもう一度実行したときは、複写を飛ばし、設定案内を開かない。
-「設定はアプリの設定画面から変更できます」と表示して終わる。
+`SituationBoard 0.1.55 を確認しました（変更はありません）。` と表示して終わる。
 設定案内を開きたいときは `setup.cmd --configure` を使う。
 起動用ファイルは書き直すため、古い `configure.cmd` と `rollback.cmd` も更新される。
 複写の後で失敗した場合、残った `releases\<版>` の版数が同じなら、
@@ -191,13 +208,16 @@ Logs:      C:\Users\<user>\AppData\Local\SituationBoard\logs
 アプリを複写し直すときは `setup.cmd --force` を使う。
 別版はそのまま横に残る。
 
-導入先の `runtime.json` には、選んだ Python の出所、版、実際の絶対パスが入る。
+導入先の `runtime.json` には、選んだ Python の出所、扱い、版、実際の絶対パスが入る。
+`source` は配布物の種類、`python_mode` は Python の扱い（`copied`、`reused`、`shared`）である。
 次の例では、利用者名の部分を `%LOCALAPPDATA%` で表している。
 
 ```json
 {
   "profile": "standalone",
   "source": "bundled",
+  "python_mode": "copied",
+  "copied_files": 866,
   "runtime_id": "py314-win64-pywin32-311",
   "python": "%LOCALAPPDATA%\\EdgeAI\\bin\\python\\python\\python.exe",
   "edgeai_home": "%LOCALAPPDATA%\\EdgeAI",
@@ -291,6 +311,22 @@ client-setup を後から入れても、Python は同じ場所の1つだけに�
 `update.enabled=false` でも、手動で実行したときは確認する。
 自動更新はしない。
 
+`site\config.json` の `update` は次の形にする。
+`manifest` は `latest.json` を指す。フォルダを指したときは、その中の `latest.json` を読む。
+
+```json
+"update": {
+  "enabled": false,
+  "manifest": "\\\\fileserver.example.invalid\\share\\situation-board\\latest.json"
+}
+```
+
+`manifest` が空のときは、更新せずに「更新マニフェストの場所が設定されていません」と出る。
+ファイルが無いときは `manifest_missing`、権限や共有に届かないときは `manifest_unreachable` として、
+`logs\update-*.json` と `airgap-latest.json` に残す。
+どちらのときも `current.txt` は変えない。
+表示には共有パスを出さない。設定した場所は `site\config.json` で確認する。
+
 ### 9.2 更新の動き
 
 - `latest.json` の schema、package、version を確認する。
@@ -298,6 +334,7 @@ client-setup を後から入れても、Python は同じ場所の1つだけに�
 - zip の SHA-256 と大きさ、内側の `manifest.json` を確認する。
 - 共有フォルダの `latest.json` が途中で変わっていないか確認する。
 - 失敗したときは `current.txt` を変えない。
+- マニフェストを読めないときも、失敗を `logs\update-*.json` と `airgap.update` に残す。
 - 成功したときだけ `current.txt` を切り替える。
 - 起動中の版が新しい版と違うときは、切り替えの前に古い版を止める。
 - 古い版を止められないときは更新を中止し、`current.txt` を変えない。

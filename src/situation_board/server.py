@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
 
-from . import __version__, airgap_log, ai_tune, calendar_cache, change_baseline, config_defaults, doctor, maintenance, outlook_diag, schedule, search as search_store, settings, triage
+from . import __version__, airgap_log, ai_tune, calendar_cache, change_baseline, config_defaults, doctor, mail_archive, maintenance, outlook_diag, schedule, search as search_store, settings, triage
 from .browser import open_window
 from .build import build_view, load_view, write_view
 from .config import app_data_dir, is_windows, load_config
@@ -1806,6 +1806,26 @@ class Handler(BaseHTTPRequestHandler):
                 days = None
             self._json(HTTPStatus.OK, self.state.view_for(days))
             return
+        if path == "/api/outlook/folders":
+            try:
+                from . import sources as mail_sources
+
+                folders = mail_sources.list_folders(self.state.config)
+                self._json(HTTPStatus.OK, {"ok": True, "folders": folders})
+            except Exception as exc:  # noqa: BLE001 - 画面には理由だけを返す
+                self._json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"ok": False, "error": type(exc).__name__},
+                )
+            return
+        if path == "/api/archive/status":
+            try:
+                archive_status = mail_archive.status(self.state.config)
+                archive_status.update(mail_archive.runtime_status())
+            except Exception:  # noqa: BLE001 - 状態が読めなくても検索は止めない
+                archive_status = {"state": "error", "running": False}
+            self._json(HTTPStatus.OK, archive_status)
+            return
         if path == "/api/search":
             params = parse_qs(urlparse(self.path).query)
             text = (params.get("q") or [""])[0]
@@ -1857,6 +1877,45 @@ class Handler(BaseHTTPRequestHandler):
                     fields=fields,
                     sort=sort,
                 )
+                # 表示窓の外は、検索用の保管庫から足す。
+                if text.strip() and (scopes is None or "mail" in scopes):
+                    try:
+                        archive = mail_archive.search(
+                            self.state.config,
+                            text,
+                            limit=limit,
+                            offset=offset,
+                            sort=sort,
+                        )
+                    except Exception:  # noqa: BLE001 - 保管の失敗で検索を止めない
+                        archive = {}
+                    archive_hits = archive.get("hits") or []
+                    if archive_hits:
+                        merged = list(result.get("hits") or [])
+                        seen = {
+                            (str(hit.get("title") or ""), str(hit.get("at") or ""))
+                            for hit in merged
+                        }
+                        for hit in archive_hits:
+                            key = (
+                                str(hit.get("title") or ""),
+                                str(hit.get("at") or ""),
+                            )
+                            if key in seen:
+                                continue
+                            seen.add(key)
+                            if hit.get("entry_id"):
+                                hit["local_action"] = {
+                                    "kind": "open_mail",
+                                    "entry_id": str(hit.get("entry_id")),
+                                    "store_id": str(hit.get("store_id") or ""),
+                                }
+                            merged.append(hit)
+                        result["hits"] = merged[:limit]
+                        result["total"] = int(result.get("total") or 0) + int(
+                            archive.get("total") or 0
+                        )
+                        result["archive_total"] = int(archive.get("total") or 0)
             except Exception as exc:  # noqa: BLE001 - 画面には JSON だけを返す
                 self.state.events.event(
                     "search",
@@ -2386,6 +2445,60 @@ class Handler(BaseHTTPRequestHandler):
         get_logger().info("%s %s %s", self.command, path, status)
 
 
+def _doctor_airgap_details(result: dict[str, Any]) -> dict[str, Any]:
+    """環境確認の結果から、失敗した点検を落とさずに残す。実パスは入れない。"""
+    checks: dict[str, Any] = {
+        "com": None,
+        "mcp": None,
+        "ai": None,
+        "shared": None,
+        "permissions": None,
+    }
+    failed: list[dict[str, Any]] = []
+    for item in result.get("checks") or []:
+        if not isinstance(item, dict):
+            continue
+        check_id = str(item.get("id") or "")
+        if check_id == "admin":
+            check_id = "permissions"
+        status = str(item.get("status") or "")
+        reason = item.get("error_code") or None
+        if check_id in checks:
+            checks[check_id] = {"status": status or None, "reason": reason}
+        if status in {"nogo", "warn"}:
+            failed.append({"id": check_id, "status": status, "reason": reason})
+    return {"checks": checks, "failed": failed}
+
+
+def _handler_type(
+    base: type[Handler],
+    *,
+    state: Any,
+    web_dir: Path,
+    auth_token: str,
+    shutdown_event: threading.Event,
+    heartbeat_touch: Callable[[str], None],
+    heartbeat_leave: Callable[[str], None],
+) -> type[Handler]:
+    """リクエストを処理する Handler の派生クラスを作る。
+
+    heartbeat の関数を辞書にそのまま入れると、インスタンスから取り出したときに
+    self が付き、client_id と合わせて 2 引数で呼ばれてしまう。staticmethod で包む。
+    """
+    return type(
+        "BoundHandler",
+        (base,),
+        {
+            "state": state,
+            "web_dir": web_dir,
+            "auth_token": auth_token,
+            "shutdown_event": shutdown_event,
+            "heartbeat_touch": staticmethod(heartbeat_touch),
+            "heartbeat_leave": staticmethod(heartbeat_leave),
+        },
+    )
+
+
 def serve(
     config: dict[str, Any],
     *,
@@ -2483,24 +2596,7 @@ def serve(
     print("環境を確認しています（簡易）。", flush=True)
     doctor_result = doctor.run_checks(config, quick=True, progress=doctor_progress)
     save_doctor(config, doctor_result)
-    doctor_checks: dict[str, Any] = {
-        "com": None,
-        "mcp": None,
-        "ai": None,
-        "shared": None,
-        "permissions": None,
-    }
-    for item in doctor_result.get("checks") or []:
-        if not isinstance(item, dict):
-            continue
-        check_id = str(item.get("id") or "")
-        if check_id == "admin":
-            check_id = "permissions"
-        if check_id in doctor_checks:
-            doctor_checks[check_id] = {
-                "status": item.get("status"),
-                "reason": item.get("error_code") or None,
-            }
+    doctor_details = _doctor_airgap_details(doctor_result)
     doctor_summary = doctor_result.get("summary") if isinstance(doctor_result.get("summary"), dict) else {}
     doctor_result_name = (
         "fail"
@@ -2514,7 +2610,7 @@ def serve(
         "airgap.doctor",
         doctor_result_name,
         "doctor_nogo" if doctor_result_name == "fail" else "doctor_warn" if doctor_result_name == "warn" else None,
-        {"summary": doctor_summary, "checks": doctor_checks},
+        {"summary": doctor_summary, **doctor_details},
     )
     first_run = first_run_info(config)
     if not first_run:
@@ -2585,17 +2681,14 @@ def serve(
                 shutdown_event.set()
                 return
 
-    handler = type(
-        "BoundHandler",
-        (Handler,),
-        {
-            "state": state,
-            "web_dir": web_dir,
-            "auth_token": secrets.token_urlsafe(32),
-            "shutdown_event": shutdown_event,
-            "heartbeat_touch": heartbeat_touch,
-            "heartbeat_leave": heartbeat_leave,
-        },
+    handler = _handler_type(
+        Handler,
+        state=state,
+        web_dir=web_dir,
+        auth_token=secrets.token_urlsafe(32),
+        shutdown_event=shutdown_event,
+        heartbeat_touch=heartbeat_touch,
+        heartbeat_leave=heartbeat_leave,
     )
     httpd = None
     try:
@@ -2625,6 +2718,12 @@ def serve(
     threading.Thread(target=wait_for_shutdown, daemon=True).start()
     if managed_window:
         threading.Thread(target=watch_heartbeat, daemon=True).start()
+    if is_windows() and not state.force_dummy:
+        threading.Thread(
+            target=mail_archive.backfill_loop,
+            args=(config, shutdown_event),
+            daemon=True,
+        ).start()
     startup_view = state.view if isinstance(state.view, dict) else {}
     startup_meta = startup_view.get("meta") if isinstance(startup_view.get("meta"), dict) else {}
     startup_counts = startup_view.get("counts") if isinstance(startup_view.get("counts"), dict) else {}

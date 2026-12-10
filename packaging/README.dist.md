@@ -208,6 +208,22 @@ client-setup の `REDMINE_URL`、`REDMINE_API_KEY`、`GITLAB_API_URL`、
 署名はまだありません。配布元の共有フォルダが正しいことを確認してから実行してください。
 `update.enabled=false` でも、手動で実行したときは確認します。自動更新はしません。
 
+`site\config.json` の `update` は次の形にします。`manifest` は `latest.json` を指します。
+フォルダを指したときは、その中の `latest.json` を読みます。
+
+```json
+"update": {
+  "enabled": false,
+  "manifest": "\\\\fileserver.example.invalid\\share\\situation-board\\latest.json"
+}
+```
+
+`manifest` が空のときは、更新せずに「更新マニフェストの場所が設定されていません」と出ます。
+ファイルが無いときは `manifest_missing`、権限や共有に届かないときは `manifest_unreachable` として、
+`logs\update-*.json` と `airgap-latest.json` に残ります。
+どちらのときも `current.txt` は変わりません。
+表示には共有パスを出しません。設定した場所は `site\config.json` で確認してください。
+
 更新では、`latest.json` の schema、package、version、zip の SHA-256 と大きさ、
 内側の `manifest.json` を確認します。
 途中で共有フォルダの `latest.json` が変わったときは中止します。

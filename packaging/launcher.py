@@ -230,7 +230,49 @@ def show_error(reason: str, *, dialog: bool = True) -> None:
     print(text, file=sys.stderr)
 
 
-def record_window(home: Path, result: str, reason: str, version: str) -> None:
+def record_airgap_window(config: dict[str, Any] | None, mode: str) -> None:
+    """airgap-latest.json に画面の開き方を残す。実パスと URL は入れない。"""
+    if config is None:
+        return
+    try:
+        from situation_board import airgap_log, browser
+
+        if mode == "app":
+            browser_name = browser.app_browser_name()
+        elif mode == "browser":
+            browser_name = "default"
+        else:
+            browser_name = "none"
+        airgap_log.record(
+            config,
+            "airgap.window",
+            "ok" if mode in {"app", "browser"} else "fail",
+            None
+            if mode == "app"
+            else "browser_fallback"
+            if mode == "browser"
+            else "app_window_failed",
+            {
+                "mode": mode,
+                "browser": browser_name,
+                "browser_version": None,
+                "webview2_version": None,
+                "reused_process": None,
+            },
+        )
+    except Exception:  # noqa: BLE001 - 記録に失敗しても起動を止めない
+        pass
+
+
+def record_window(
+    home: Path,
+    result: str,
+    reason: str,
+    version: str,
+    *,
+    config: dict[str, Any] | None = None,
+    mode: str = "",
+) -> None:
     app_control.record(
         home,
         "window",
@@ -244,6 +286,8 @@ def record_window(home: Path, result: str, reason: str, version: str) -> None:
             "waited_ms": 0,
         },
     )
+    if result == "opened":
+        record_airgap_window(config, mode)
 
 
 def record_failure(home: Path, reason: str, *, waited_ms: int = 0) -> None:
@@ -430,6 +474,13 @@ def run(
     if src.is_dir() and str(src) not in sys.path:
         sys.path.insert(0, str(src))
 
+    try:
+        from situation_board.config import load_config
+
+        config = load_config(home / "site" / "config.json")
+    except Exception:  # noqa: BLE001 - 記録できなくても起動は続ける
+        config = None
+
     from situation_board.instance import InstanceLock
 
     data = app_control.data_dir(home)
@@ -514,9 +565,10 @@ def run(
         if mode == "none":
             stop_server(home, server)
             record_failure(home, "window_failed")
+            record_airgap_window(config, "none")
             show_error("window_failed", dialog=dialog)
             return 1
-        record_window(home, "opened", mode, current)
+        record_window(home, "opened", mode, current, config=config, mode=mode)
         reason = wait_for_window(home, server, window)
         if reason == "server_stopped":
             if app_control.shutdown_requested(home):

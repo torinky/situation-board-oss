@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>取得するフォルダ プレビュー</title>
+<link rel="stylesheet" href="archive-preview.css">
+<style>
+  body { margin: 0; padding: 24px; background: #05080c; color: var(--sb-text); }
+  .preview { max-width: 760px; margin: 0 auto; display: grid; gap: 16px; }
+  .preview h1 { font: 600 1rem/1.4 var(--sb-mono); letter-spacing: .08em; color: var(--sb-cyan); }
+  .preview .sb-settings-section { padding: 16px; border: 1px solid var(--sb-line); background: var(--sb-panel); }
+</style>
+</head>
+<body>
+<main class="preview">
+  <h1>取得するフォルダ</h1>
+  <p>初回起動時に設定画面を開き、フォルダ単位でクロール範囲を選べる。</p>
+  <div class="sb-settings-section">
+    <h3>Outlook と画面</h3>
+    <p class="sb-settings-note">メールと予定は読み取るだけです。送信、削除、移動、予定の作成や変更はしません。</p>
+    <div class="sb-settings-folders">
+      <h3>取得するフォルダ</h3>
+      <p class="sb-settings-note">メールを読む範囲をフォルダ単位で選べます。迷ったら、すべてのフォルダを取得してください。</p>
+      <select class="sb-settings-select" aria-label="取得するフォルダの範囲">
+        <option>すべてのフォルダを取得する</option>
+        <option selected>選んだフォルダだけ取得する</option>
+      </select>
+      <div class="sb-settings-actions">
+        <button class="sb-live-btn" type="button"><span class="sb-ico">↻</span><span>フォルダ一覧を読み込む</span></button>
+      </div>
+      <div class="sb-settings-folder-list">
+        <label class="sb-settings-folder"><input type="checkbox" checked><span>受信トレイ</span></label>
+        <label class="sb-settings-folder"><input type="checkbox" checked><span>受信トレイ / 顧客A</span></label>
+        <label class="sb-settings-folder"><input type="checkbox"><span>受信トレイ / 社内</span></label>
+        <label class="sb-settings-folder"><input type="checkbox"><span>送信メール</span></label>
+        <label class="sb-settings-folder"><input type="checkbox"><span>プロジェクト / 進行中</span></label>
+      </div>
+    </div>
+  </div>
+</main>
+</body>
+</html>

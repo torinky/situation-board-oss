@@ -1,0 +1,33 @@
+{
+  "as_of": "2026-12-09T12:00:00+09:00",
+  "period": {"start": "2026-12-09T00:00:00+09:00", "end": "2026-12-09T12:00:00+09:00"},
+  "messages": [
+    {
+      "id": "same-day-confirm-1-sent",
+      "subject": "匿名の依頼 10003",
+      "sender_name": "自分",
+      "sender_email": "me@example.invalid",
+      "to": ["顧客A <customer@example.invalid>"],
+      "sent_at": "2026-12-09T09:00:00+09:00",
+      "folder": "sent",
+      "is_from_me": true,
+      "conversation_id": "conv-same-day-confirm-1",
+      "internet_message_id_hash": "hash-same-day-confirm-1-sent",
+      "body": "見積の件、ご対応をお願いします。"
+    },
+    {
+      "id": "same-day-confirm-1-reply",
+      "subject": "Re: 匿名の依頼 10003",
+      "sender_name": "顧客A",
+      "sender_email": "customer@example.invalid",
+      "to": ["me@example.invalid"],
+      "received_at": "2026-12-09T10:00:00+09:00",
+      "folder": "inbox",
+      "is_from_me": false,
+      "conversation_id": "conv-same-day-confirm-1",
+      "in_reply_to_hash": "hash-same-day-confirm-1-sent",
+      "references_hashes": ["hash-same-day-confirm-1-sent"],
+      "body": "対応しました。ご確認ください。"
+    }
+  ]
+}

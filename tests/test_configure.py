@@ -68,6 +68,22 @@ class ConfigureTest(unittest.TestCase):
             self.assertEqual(data["app"]["bind"], "127.0.0.1")
             self.assertTrue(data["unknown"]["keep"])
 
+    def test_configure_does_not_persist_example_manifest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / "site").mkdir()
+            (home / "config-defaults.json").write_text(
+                (ROOT / "config" / "config.example.json").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            path = home / "site" / "config.json"
+            path.write_text(json.dumps({"update": {"enabled": False}}), encoding="utf-8")
+            data = configure.load_config(path, home=home)
+            configure.write_config(path, configure.merge(data, {}), backup=False)
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(saved.get("update", {}).get("manifest") or "", "")
+            self.assertNotIn("fileserver.example.invalid", json.dumps(saved, ensure_ascii=False))
+
     def test_write_config_makes_backup(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "site" / "config.json"

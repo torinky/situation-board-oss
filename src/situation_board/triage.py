@@ -763,9 +763,18 @@ def _mark_threads(
         thread["hidden_by_rule"] = bool(rule_spam)
         thread["thread_done"] = bool(thread_done)
         record = (state or {}).get("threads", {}).get(thread_id) if state else None
-        thread["thread_hidden_at"] = (
-            record.get("updated_at") if isinstance(record, dict) else None
-        )
+        hidden_at = record.get("updated_at") if isinstance(record, dict) else None
+        thread["thread_hidden_at"] = hidden_at
+        latest_inbound = thread.get("latest_received_at")
+        hidden_dt = parse_dt(hidden_at) if hidden_at else None
+        inbound_dt = parse_dt(latest_inbound) if latest_inbound else None
+        new_inbound = bool(hidden_dt and inbound_dt and inbound_dt > hidden_dt)
+        thread["new_inbound_after_hidden"] = new_inbound
+        # 完了にしたスレッドに新しい受信が来たら、ACT に戻して人に見せる。
+        # スパムは自動で戻さず、HIDDEN の中で新着が分かるだけにする。
+        if new_inbound and not spam:
+            thread["hidden"] = False
+            thread["returned_from_hidden"] = "new_inbound"
         thread["spam_candidate"] = _spam_candidate(thread)
 
 

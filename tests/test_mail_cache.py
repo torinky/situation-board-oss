@@ -57,6 +57,24 @@ class MailCacheTest(unittest.TestCase):
         self.assertEqual([m.id for m in merged], ["same", "new"])
         self.assertEqual(mail_cache.cache_saved_at(self.config), as_of)
 
+    def test_selected_folder_paths_filter_cache(self):
+        as_of = "2026-11-14T09:00:00+09:00"
+        selected = message("selected", "2026-11-13T09:00:00+09:00")
+        selected.folder_path = "Inbox/CustomerA"
+        other = message("other", "2026-11-13T10:00:00+09:00")
+        other.folder_path = "Inbox/Other"
+        self.config["sources"]["outlook"]["folder_paths"] = ["Inbox/CustomerA"]
+        merged = mail_cache.update(
+            self.config, [selected, other], as_of=as_of, days=7
+        )
+        self.assertEqual([item.id for item in merged], ["selected"])
+        self.assertEqual(
+            [item.id for item in mail_cache.load_messages(
+                self.config, as_of=as_of, days=7
+            )],
+            ["selected"],
+        )
+
     def test_load_ignores_corrupt_cache(self):
         mail_cache.cache_path(self.config).parent.mkdir(parents=True, exist_ok=True)
         mail_cache.cache_path(self.config).write_text("{", encoding="utf-8")

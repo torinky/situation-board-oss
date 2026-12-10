@@ -265,5 +265,149 @@ class SenderAddressTest(unittest.TestCase):
         )
 
 
+class _FolderCollection:
+    def __init__(self, folders: list["_Folder"]):
+        self.folders = folders
+
+    @property
+    def Count(self):
+        return len(self.folders)
+
+    def Item(self, index: int):
+        return self.folders[index - 1]
+
+
+class _Store:
+    def __init__(self, root: "_Folder"):
+        self.root = root
+
+    def GetRootFolder(self):
+        return self.root
+
+
+class _Folder:
+    def __init__(self, name: str, entry_id: str, children: list["_Folder"] | None = None):
+        self.Name = name
+        self.EntryID = entry_id
+        self.Folders = _FolderCollection(children or [])
+        self.Store = _Store(self)
+
+
+class _Namespace:
+    def __init__(
+        self,
+        root: _Folder,
+        inbox: _Folder,
+        sent: _Folder,
+        extras: dict[int, _Folder] | None = None,
+    ):
+        self.inbox = inbox
+        self.sent = sent
+        self.Folders = _FolderCollection([root])
+        self.extras = extras or {}
+
+    def GetDefaultFolder(self, folder_id: int):
+        folders = {6: self.inbox, 5: self.sent, **self.extras}
+        return folders[folder_id]
+
+
+class FolderSpecTest(unittest.TestCase):
+    def setUp(self):
+        child = _Folder("顧客A", "child")
+        junk = _Folder("迷惑メール", "junk")
+        self.inbox = _Folder("受信トレイ", "inbox", [child])
+        self.sent = _Folder("送信済み", "sent")
+        root = _Folder("Root", "root", [self.inbox, self.sent, junk])
+        store = _Store(root)
+        for folder in (root, self.inbox, self.sent, child, junk):
+            folder.Store = store
+        self.namespace = _Namespace(root, self.inbox, self.sent, {23: junk})
+        self.windows = {"inbox": 7, "sent": 30, "other": 7}
+        self.max_items = {"inbox": 500, "sent": 500, "other": 500}
+
+    def test_all_includes_subfolders_and_keeps_default_roles(self):
+        specs = outlook_worker._folder_specs(
+            self.namespace, ["all"], self.windows, self.max_items
+        )
+        roles = [(spec[0].Name, spec[1]) for spec in specs]
+        self.assertIn(("受信トレイ", "inbox"), roles)
+        self.assertIn(("送信済み", "sent"), roles)
+        self.assertIn(("顧客A", "other"), roles)
+        self.assertEqual(len(roles), len(set(roles)))
+
+    def test_all_skips_system_folders(self):
+        specs = outlook_worker._folder_specs(
+            self.namespace, ["all"], self.windows, self.max_items
+        )
+        names = [spec[0].Name for spec in specs]
+        self.assertNotIn("迷惑メール", names)
+
+    def test_selected_paths_keep_only_chosen_folders(self):
+        specs = outlook_worker._folder_specs(
+            self.namespace,
+            ["all"],
+            self.windows,
+            self.max_items,
+            selected_paths=["顧客A"],
+        )
+        self.assertEqual([spec[0].Name for spec in specs], ["顧客A"])
+
+    def test_all_can_include_system_folders_when_requested(self):
+        specs = outlook_worker._folder_specs(
+            self.namespace,
+            ["all"],
+            self.windows,
+            self.max_items,
+            skip_system_folders=False,
+        )
+        self.assertIn("迷惑メール", [spec[0].Name for spec in specs])
+
+    def test_all_reads_inbox_and_sent_before_other_folders(self):
+        specs = outlook_worker._folder_specs(
+            self.namespace, ["all"], self.windows, self.max_items
+        )
+        self.assertEqual([spec[1] for spec in specs[:2]], ["inbox", "sent"])
+
+    def test_all_with_inbox_does_not_duplicate(self):
+        specs = outlook_worker._folder_specs(
+            self.namespace, ["all", "inbox"], self.windows, self.max_items
+        )
+        names = [spec[0].Name for spec in specs]
+        self.assertEqual(names.count("受信トレイ"), 1)
+
+    def test_inbox_only_does_not_include_subfolders(self):
+        specs = outlook_worker._folder_specs(
+            self.namespace, ["inbox"], self.windows, self.max_items
+        )
+        self.assertEqual([spec[0].Name for spec in specs], ["受信トレイ"])
+
+    def test_all_role_is_audited_as_other_window(self):
+        self.assertEqual(
+            outlook_worker._window_days_by_role(
+                ["all"], self.windows
+            ),
+            {"other": 7},
+        )
+
+    def test_message_direction_uses_sender_for_moved_mail(self):
+        me = {"me@example.invalid"}
+        self.assertTrue(
+            outlook_worker._message_is_from_me(
+                "other", "ME@example.invalid", me
+            )
+        )
+        self.assertFalse(
+            outlook_worker._message_is_from_me(
+                "other", "customer@example.invalid", me
+            )
+        )
+        self.assertTrue(outlook_worker._message_is_from_me("sent", "", me))
+        self.assertTrue(
+            outlook_worker._message_is_from_me(
+                "other", "", me, "自分", {"自分"}
+            )
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

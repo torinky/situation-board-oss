@@ -77,6 +77,12 @@ def settings_view(config: dict[str, Any]) -> dict[str, Any]:
             "port": int(app.get("port") or 8765),
             "calendar": bool(calendar.get("enabled", False)),
             "count_tentative": bool(calendar.get("count_tentative", False)),
+            "folder_paths": [
+                str(value)
+                for value in outlook.get("folder_paths") or []
+                if isinstance(value, str) and value.strip()
+            ],
+            "folder_setup_done": bool(outlook.get("folder_setup_done", False)),
         },
         "ai": {
             "enabled": bool(ai.get("enabled", False)),
@@ -515,10 +521,29 @@ def validate_connection(value: Any) -> dict[str, Any]:
     port = value.get("port")
     if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
         raise ValueError("connection_port")
+    raw_paths = value.get("folder_paths", [])
+    if not isinstance(raw_paths, list) or len(raw_paths) > 500:
+        raise ValueError("connection_folder_paths")
+    folder_paths: list[str] = []
+    for item in raw_paths:
+        path = str(item or "").strip()
+        if not path:
+            continue
+        if len(path) > 1024 or any(ord(ch) < 32 for ch in path):
+            raise ValueError("connection_folder_paths")
+        if path not in folder_paths:
+            folder_paths.append(path)
+    folder_setup_done = value.get("folder_setup_done", True)
+    if not isinstance(folder_setup_done, bool):
+        raise ValueError("connection_folder_setup")
     return {
         "app": {"port": port},
         "sources": {
-            "outlook": {"enabled": outlook},
+            "outlook": {
+                "enabled": outlook,
+                "folder_paths": folder_paths,
+                "folder_setup_done": folder_setup_done,
+            },
             "outlook_calendar": {"enabled": calendar, "count_tentative": tentative},
         },
     }

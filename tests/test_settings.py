@@ -1038,5 +1038,34 @@ class CategoryModelTest(unittest.TestCase):
         self.assertEqual([item["id"] for item in items], ["act", "wait", "read", "unknown", "custom-1", "custom-2"])
 
 
+class FolderSelectionSettingsTest(unittest.TestCase):
+    def test_selected_folder_paths_are_saved(self):
+        result = settings.validate_connection(
+            {
+                "outlook": True,
+                "calendar": False,
+                "count_tentative": False,
+                "port": 8765,
+                "folder_paths": ["Inbox/CustomerA", "Sent"],
+                "folder_setup_done": True,
+            }
+        )
+        outlook = result["sources"]["outlook"]
+        self.assertEqual(outlook["folder_paths"], ["Inbox/CustomerA", "Sent"])
+        self.assertTrue(outlook["folder_setup_done"])
+
+    def test_folder_paths_reject_control_characters(self):
+        with self.assertRaises(ValueError):
+            settings.validate_connection(
+                {
+                    "outlook": True,
+                    "calendar": False,
+                    "count_tentative": False,
+                    "port": 8765,
+                    "folder_paths": ["bad\npath"],
+                }
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

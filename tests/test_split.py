@@ -71,6 +71,30 @@ class SplitTest(unittest.TestCase):
         self.assertEqual(splits[0]["action_count"], 2)
         self.assertIn("要処置 2", splits[0]["summary"])
 
+    def test_latest_quote_only_message_is_kept_in_first_three(self):
+        thread = Thread(
+            id="t-quote-latest",
+            subject="テスト",
+            message_count=5,
+            messages=[
+                message("q1", "依頼1です。", received_at="2026-11-13T08:00:00+09:00"),
+                message("q2", "依頼2です。", received_at="2026-11-13T08:10:00+09:00"),
+                message("q3", "依頼3です。", received_at="2026-11-13T08:20:00+09:00"),
+                message("q4", "依頼4です。", received_at="2026-11-13T08:30:00+09:00"),
+                message(
+                    "q5",
+                    "-----Original Message-----\n"
+                    "From: 相手\n"
+                    "Sent: 2026-11-12\n"
+                    "依頼1です。\n",
+                    received_at="2026-11-13T08:40:00+09:00",
+                ),
+            ],
+        )
+        topics = build_splits([thread], AS_OF)[0]["topics"]
+        self.assertEqual(topics[0]["message_id"], "q5")
+        self.assertTrue(topics[0]["is_latest"])
+
     def test_empty_latest_body_gets_position_without_a_fake_topic(self):
         thread = Thread(
             id="t-empty",

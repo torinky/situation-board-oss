@@ -41,6 +41,7 @@ superseded_by: null
   "app_version": "0.1.50",
   "profile": "standalone",
   "runtime": "embedded",
+  "python_mode": "copied",
   "os": {"name": "Windows", "build": "22631", "arch": "64"},
   "duration_ms": 1200,
   "details": {}
@@ -52,6 +53,7 @@ superseded_by: null
 - `reason` は自由文にせず、下の理由コードから選ぶ。例外のメッセージは入れない。
 - `profile` は `standalone`、`client-setup`、`unknown` のどれか。
 - `runtime` は `embedded`、`edgeai`、`system`、`unknown` のどれか。
+- `python_mode` は `copied`、`reused`、`shared`、`unknown` のどれか。同梱の Python を複写したか、既存を再利用したか、共有の Python を使ったかを表す。古い記録では `null` になる。
 - `os.build` は Windows のビルド番号だけ。ホスト名とユーザー名は入れない。
 - `duration_ms` はミリ秒の整数。測れないときは `null` にする。
 - `details` はイベントごとの項目だけを持つ。
@@ -60,7 +62,7 @@ superseded_by: null
 
 | イベント | 主な `details` | 分かること |
 |---|---|---|
-| `airgap.setup` | `mode`（`first_install`、`same_version`、`update`）、`from_version`、`to_version`、`configure_required`、`configure_opened`、`selftest`、`current_written`、`launcher_written` | 初回か同版か更新か、CUI の設定対話が開いたか、自己テストが通ったか |
+| `airgap.setup` | `mode`（`first_install`、`same_version`、`update`）、`from_version`、`to_version`、`profile`、`runtime_source`（`copied`、`reused`、`shared`）、`python_version`、`pywin32_version`、`runtime_copied_files`、`configure_required`、`configure_opened`、`selftest`、`current_written`、`launcher_written` | 初回か同版か更新か、どちらの配布物か、Python を複写したか再利用したか、CUI の設定対話が開いたか、自己テストが通ったか |
 | `airgap.update` | `from_version`、`to_version`、`manifest_schema`、`manifest_sha256_prefix`、`zip_sha256_prefix`、`signature`、`profile_selected`、`backup_created`、`rollback_available`、`current_before`、`current_after` | どの版からどの版へ、どの profile で、署名の有無、設定の退避、切り替えの前後 |
 | `airgap.startup` | `port`、`port_available`、`bind`、`second_instance`、`startup_ms`、`view_source`、`item_count` | 空きポートで起動したか、既存の画面に繋いだか、表示データの出所と件数 |
 | `airgap.window` | `mode`（`app`、`browser`、`none`）、`browser`（`edge`、`chrome`、`default`、`none`）、`browser_version`、`webview2_version`、`reused_process` | アプリウィンドウで開いたか、既存プロセスに委譲したか、WebView2 があるか |
@@ -89,7 +91,11 @@ P6.5 の個別操作（`open_mail`、`open_event`、`settings_apply`、`classify
 - 起動: `port_in_use`、`bind_failed`、`second_instance`、`startup_timeout`
 - メール: `outlook_not_running`、`com_timeout`、`com_guard`、`com_permission`、`outlook_profile_missing`、`folder_missing`、`cache_used`
 - AI: `ai_disabled`、`endpoint_unreachable`、`timeout`、`invalid_json`、`fallback_rule`
-- 更新: `manifest_missing`、`manifest_unreachable`、`manifest_schema_mismatch`、`version_same`、`downgrade_refused`、`profile_mismatch`、`hash_mismatch`、`signature_missing`、`signature_invalid`、`install_failed`、`current_unchanged`、`shared_manifest_changed`
+- 更新: `manifest_missing`、`manifest_unreachable`、`manifest_invalid`、`manifest_schema`、`manifest_package`、`manifest_version`、`profile_missing`、`profile_invalid`、`archive_missing`、`archive_size`、`archive_hash`、`manifest_changed`、`version_invalid`、`downgrade`、`unsafe_path`、`unsafe_zip`、`zip_too_large`、`archive_invalid`、`inner_manifest_missing`、`inner_manifest_hash`、`inner_manifest_invalid`、`inner_manifest_version`、`inner_manifest_profile`、`install_failed`、`current_not_switched`、`same_version`、`cancelled`、`installed`
+
+`manifest_missing` は `update.manifest` が未設定か、指したファイルが無い場合に使う。
+`manifest_unreachable` は権限や共有に届かず読めない場合に使う。
+更新は、マニフェストを読む段階で止まったときも `airgap.update` と `checks.update_ok` に残す。
 - 設定: `defaults_missing`、`unknown_keys_present`、`missing_keys_present`、`backup_failed`
 - 環境: `doctor_nogo`、`doctor_warn`
 
@@ -104,6 +110,7 @@ P6.5 の個別操作（`open_mail`、`open_event`、`settings_apply`、`classify
   "app_version": "0.1.50",
   "profile": "standalone",
   "runtime": "embedded",
+  "python_mode": "copied",
   "os": {"name": "Windows", "build": "22631", "arch": "64"},
   "features": {
     "edge": {"present": true, "version": "..."},
@@ -148,26 +155,29 @@ P6.5 の個別操作（`open_mail`、`open_event`、`settings_apply`、`classify
 
 エアギャップ先から持ち帰ったら、次の順で見る。
 
-1. `airgap-setup.json` の `mode`、`profile`、`selftest`、`current_written` を見る。
+1. `airgap-setup.json` の `details.mode`、`details.profile`、`details.runtime_source`、`details.selftest`、`details.current_written` を見る。`runtime_source` が `copied` なら同梱の Python を複写し、`reused` なら既存を使い、`shared` なら client-setup の共有 Python を使っている。
 2. `airgap-latest.json` の `checks` で、未実施と失敗を分ける。
-3. `last_window.mode` が `app` か、`browser` に落ちた理由は何かを見る。
+3. `last_window.details.mode` が `app` か、`browser` に落ちた理由は何かを見る。`browser`、`browser_version`、`webview2_version` も見る。
 4. `last_mail.source` と `com_error` を見る。`cache` なら `as_of` の古さを見る。
 5. `last_ai.status` を見る。`disabled` と `fallback` を分ける。
 6. `last_config.missing_keys_count` と `unknown_keys_count` を見る。
 7. `last_update` の `signature`、`hash`、`current_before`、`current_after` を見る。
-8. 失敗があれば `airgap-history.jsonl` の時系列で、最初に止まった場所を確認する。
+   `setup.cmd` 経由の更新では `last_update` は null になる。そのときは `last_setup.details` の `mode`、`from_version`、`to_version`、`current_written`、`launcher_written` を見る。
+8. 失敗があれば `airgap-history.jsonl` の時系列で、最初に止まった場所を確認する。`airgap.doctor` の `details.failed` に、落ちた点検の ID と状態が入る。
 
 ## 9. 実装
 
 - `src/situation_board/airgap_log.py`
   - `record_home(home, event, result, reason, details, duration_ms)` で `airgap-history.jsonl` と `airgap-latest.json` を更新する。
   - `record(config, ...)` は設定からホームを決めて `record_home` を呼ぶ。
-  - `environment_for_home(home)` と `environment(config)` で OS、profile、runtime、features を集める。
+  - `environment_for_home(home)` と `environment(config)` で OS、profile、runtime、`python_mode`、features を集める。`python_mode` は `runtime.json` の記録から読む。
   - `write_setup(home, payload)` と `read_setup(home)` で `airgap-setup.json` を扱う。
 - `packaging/install.py` と `packaging/update.py`
   - `write_airgap_setup` と `write_airgap_update` で `airgap-setup.json` と `airgap.update` を書く。実パスを入れない。
 - `src/situation_board/server.py`
-  - 起動、画面を開く、メール取得、AI、設定保存、環境確認、終了の各点で `record` を呼ぶ。
+  - 起動、メール取得、AI、設定保存、環境確認、終了の各点で `record` を呼ぶ。
+- `packaging/launcher.py`
+  - 画面を開いたときに `airgap.window` を書く。`mode`、`browser`、`browser_version`、`webview2_version`、`reused_process` を残す。
 - `src/situation_board/logging_util.py`
   - `bundle_logs` に3ファイルを入れる。`README.txt` に説明を足す。
 - テストは `tests/test_airgap_log.py`、`tests/test_package.py`、`tests/test_update.py`、`tests/test_server.py` に置く。
@@ -178,4 +188,5 @@ P6.5 の個別操作（`open_mail`、`open_event`、`settings_apply`、`classify
 
 この設計は ADR-0116 に記録する。
 この実装で行った。
-エアギャップ実機での確認は未実施である。
+0.1.55 のログで、client-setup の起動、メール取得、AI、設定、画面、停止を確認した。
+standalone の初回導入と、Edge が無い環境は未確認である。

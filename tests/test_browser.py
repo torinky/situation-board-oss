@@ -9,7 +9,7 @@ from __future__ import annotations
 import sys
 import tempfile
 import unittest
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -160,6 +160,17 @@ class BrowserTest(unittest.TestCase):
             result = browser.find_app_browser()
 
         self.assertEqual(result, Path(r"C:\Chrome\chrome.exe"))
+
+    def test_app_browser_name_returns_role_only(self):
+        self.assertEqual(
+            browser.app_browser_name(PureWindowsPath(r"C:\Edge\msedge.exe")), "edge"
+        )
+        self.assertEqual(
+            browser.app_browser_name(PureWindowsPath(r"C:\Chrome\chrome.exe")), "chrome"
+        )
+        self.assertIsNone(
+            browser.app_browser_name(PureWindowsPath(r"C:\Other\browser.exe"))
+        )
 
     def test_known_paths_puts_edge_before_chrome(self):
         with mock.patch.dict(

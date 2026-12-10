@@ -3,7 +3,7 @@ status: active
 type: reference
 owner: torinky
 updated: 2026-12-08
-applies_to: v0.1.54
+applies_to: v0.1.72
 supersedes: []
 superseded_by: null
 ---
@@ -101,6 +101,7 @@ superseded_by: null
 | [guides/features.md](guides/features.md) | できることの簡単な紹介 |
 | [guides/getting-started.md](guides/getting-started.md) | 起動、設定、画面の見方 |
 | [guides/airgap-deploy.md](guides/airgap-deploy.md) | エアギャップ先への持ち込み、導入、受入、更新、戻す |
+| [guides/airgap-defect-check.md](guides/airgap-defect-check.md) | 0.1.57 のスプラッシュ、アイコン、回答候補、非表示の確認と持ち帰り |
 | [guides/release.md](guides/release.md) | 配布 zip の構成、manifest、作成、検査 |
 | [guides/release-publish.md](guides/release-publish.md) | バージョンタグ、公開同期、下書き Release |
 | [guides/ai-setup.md](guides/ai-setup.md) | AI の設定と有効化 |
@@ -113,6 +114,7 @@ superseded_by: null
 
 | 文書 | 内容 |
 |---|---|
+| [releases/v0.1.72.md](releases/v0.1.72.md) | 0.1.72 の変更、添付、導入手順 |
 | [releases/v0.1.54.md](releases/v0.1.54.md) | 0.1.54 の変更、添付、導入手順 |
 
 ## 6. AI ハーネス

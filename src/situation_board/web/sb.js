@@ -117,6 +117,11 @@
   var settingsErrorWithCode = '';
   var settingsTab = 'prompt';
   var settingsLoading = false;
+  var settingsFolderChoices = [];
+  var settingsFolderLoading = false;
+  var settingsFolderError = '';
+  var settingsFolderLoaded = false;
+  var settingsFolderFilter = '';
   // 検索の状態は、画面の状態（UI_STATE）とは別に持つ。
   // 保存しないので、検索語や結果が端末に残らない。
   var SEARCH_QUERY = '';
@@ -570,7 +575,14 @@
         outlook: isObj(saved.connection) ? saved.connection.outlook !== false : true,
         port: isObj(saved.connection) && num(saved.connection.port) !== null ? saved.connection.port : 8765,
         calendar: isObj(saved.connection) ? saved.connection.calendar === true : false,
-        count_tentative: isObj(saved.connection) ? saved.connection.count_tentative === true : false
+        count_tentative: isObj(saved.connection) ? saved.connection.count_tentative === true : false,
+        folder_paths: isObj(saved.connection) && Array.isArray(saved.connection.folder_paths)
+          ? saved.connection.folder_paths.map(function (path) { return str(path); }).filter(Boolean)
+          : [],
+        folder_setup_done: isObj(saved.connection) ? saved.connection.folder_setup_done !== false : true,
+        folder_mode: isObj(saved.connection) && Array.isArray(saved.connection.folder_paths) && saved.connection.folder_paths.length
+          ? 'selected'
+          : 'all'
       },
       ai: {
         enabled: isObj(saved.ai) ? saved.ai.enabled === true : false,
@@ -813,6 +825,7 @@
   };
   var SEARCH_TYPE = {
     mail: { label: 'メール', icon: 'mail' },
+    mail_archive: { label: '保管メール', icon: 'archive' },
     brief: { label: 'BRIEF', icon: 'report' },
     weekly: { label: 'WEEK', icon: 'calendar' },
     split: { label: '分割候補', icon: 'layers' },
@@ -1044,19 +1057,22 @@
 
     var titleRow = el('div', 'sb-search-hit-title-row');
     titleRow.appendChild(el('h3', 'sb-search-hit-title', show(hit.title || hit.subject)));
-    if (hit.kind === 'mail') {
+    if (hit.kind === 'mail' || hit.kind === 'mail_archive') {
+      var isArchive = hit.kind === 'mail_archive';
       var threadId = searchThreadId(hit);
-      var thread = searchThreadById(threadId);
+      var thread = isArchive ? null : searchThreadById(threadId);
       var hidden = hit.hidden === true || !!(thread && thread.hidden === true);
       var actions = el('div', 'sb-search-hit-actions');
       var detail = el('button', 'sb-btn is-compact');
       detail.type = 'button';
       add(detail, icon('file'), el('span', 'sb-search-hit-action-label', '詳細を開く'));
       detail.setAttribute('aria-label', '詳細を開く');
-      detail.title = hidden
-        ? '非表示のメールです。HIDDEN で戻すとカードを開けます。'
-        : 'このメールのカードを開く';
-      if (hidden) {
+      detail.title = isArchive
+        ? '保管メールは Outlook で開きます。'
+        : hidden
+          ? '非表示のメールです。HIDDEN で戻すとカードを開けます。'
+          : 'このメールのカードを開く';
+      if (isArchive || hidden) {
         detail.disabled = true;
       } else {
         detail.addEventListener('click', function () {
@@ -1065,8 +1081,14 @@
           }
         });
       }
-      var action = thread && isObj(thread.local_action) ? thread.local_action : null;
-      var canOpen = !!(action && action.kind === 'open_mail' && typeof window.SB_OPEN_MAIL === 'function');
+      var action = isArchive
+        ? (isObj(hit.local_action) ? hit.local_action : null)
+        : (thread && isObj(thread.local_action) ? thread.local_action : null);
+      var canOpen = !!(
+        action &&
+        action.kind === 'open_mail' &&
+        typeof window.SB_OPEN_MAIL === 'function'
+      );
       var open = el('button', 'sb-btn is-compact');
       open.type = 'button';
       add(open, icon('external'), el('span', 'sb-search-hit-action-label', 'Outlook で開く'));
@@ -1936,6 +1958,8 @@
     'connection': '接続設定の形式が正しくありません。画面を更新して、もう一度お試しください。',
     'connection_bool': '接続のオン・オフを読み取れませんでした。切り替え直してください。',
     'connection_port': 'ポート番号は1〜65535で入れてください。',
+    'connection_folder_paths': '取得するフォルダの指定を読み取れませんでした。フォルダを選び直してください。',
+    'connection_folder_setup': 'フォルダ設定の状態を読み取れませんでした。画面を更新して、もう一度お試しください。',
     // AI
     'ai': 'AI 設定の形式が正しくありません。画面を更新して、もう一度お試しください。',
     'ai_enabled': 'AI のオン・オフを読み取れませんでした。切り替え直してください。',
@@ -2851,6 +2875,157 @@
     return section;
   }
 
+  function loadSettingsFolders() {
+    if (settingsFolderLoading) { return; }
+    settingsFolderLoading = true;
+    settingsFolderError = '';
+    render(LAST_DATA);
+    window.fetch('/api/outlook/folders')
+      .then(function (r) { return r.json(); })
+      .then(function (data) {
+        if (!data || data.ok !== true) { throw new Error('folders'); }
+        settingsFolderChoices = objects(data.folders).map(function (folder) {
+          return {
+            path: str(folder.path),
+            name: str(folder.name),
+            role: str(folder.role) || 'other'
+          };
+        }).filter(function (folder) { return folder.path; });
+        settingsFolderLoaded = true;
+      })
+      .catch(function () {
+        settingsFolderError = 'フォルダ一覧を読み込めませんでした。Outlook を起動して、もう一度お試しください。';
+      })
+      .then(function () {
+        settingsFolderLoading = false;
+        render(LAST_DATA);
+      });
+  }
+
+  function settingsFolderLabel(folder) {
+    if (folder.role === 'inbox') { return '受信トレイ'; }
+    if (folder.role === 'sent') { return '送信メール'; }
+    var path = str(folder.path);
+    var parts = path.split(/[\\/]+/).filter(function (part) { return !!part; });
+    if (parts.length) {
+      if (parts[0].toLowerCase() === 'inbox') { parts[0] = '受信トレイ'; }
+      else if (parts[0].toLowerCase() === 'sent') { parts[0] = '送信メール'; }
+      return parts.join(' / ');
+    }
+    return folder.name || path;
+  }
+
+  function settingsFolderSection(draft) {
+    var section = el('div', 'sb-settings-folders');
+    section.appendChild(settingsHeading('folder', '取得するフォルダ'));
+    section.appendChild(el('p', 'sb-settings-note',
+      'メールを読む範囲をフォルダ単位で選べます。迷ったら、すべてのフォルダを取得してください。'));
+    var mode = el('select', 'sb-settings-select');
+    [['all', 'すべてのフォルダを取得する'], ['selected', '選んだフォルダだけ取得する']].forEach(function (pair) {
+      var option = el('option', null, pair[1]);
+      option.value = pair[0];
+      if (draft.connection.folder_mode === pair[0]) { option.selected = true; }
+      mode.appendChild(option);
+    });
+    mode.setAttribute('aria-label', '取得するフォルダの範囲');
+    mode.addEventListener('change', function () {
+      draft.connection.folder_mode = mode.value;
+      if (mode.value === 'selected' && !settingsFolderLoaded) { loadSettingsFolders(); }
+      else { render(LAST_DATA); }
+    });
+    section.appendChild(mode);
+    if (draft.connection.folder_mode !== 'selected') { return section; }
+
+    if (!settingsFolderLoaded && !settingsFolderLoading && !settingsFolderError) {
+      window.setTimeout(loadSettingsFolders, 0);
+    }
+    if (settingsFolderLoading) {
+      section.appendChild(el('p', 'sb-settings-note', 'フォルダ一覧を読み込み中…'));
+    }
+    if (settingsFolderError) {
+      var error = el('p', 'sb-settings-error', settingsFolderError);
+      error.setAttribute('role', 'alert');
+      section.appendChild(error);
+    }
+    var actions = el('div', 'sb-settings-actions');
+    var reload = el('button', 'sb-live-btn');
+    reload.type = 'button';
+    add(reload, icon('rotate'), el('span', null, 'フォルダ一覧を読み込む'));
+    reload.addEventListener('click', function () {
+      settingsFolderLoaded = false;
+      settingsFolderChoices = [];
+      loadSettingsFolders();
+    });
+    actions.appendChild(reload);
+    section.appendChild(actions);
+    if (!settingsFolderChoices.length) {
+      section.appendChild(el('p', 'sb-settings-note', 'フォルダ一覧を読み込むと、選べるフォルダが出ます。'));
+      return section;
+    }
+    var filter = el('input', 'sb-settings-input sb-settings-folder-filter');
+    filter.type = 'search';
+    filter.value = settingsFolderFilter;
+    filter.placeholder = 'フォルダ名で絞り込む';
+    filter.setAttribute('aria-label', 'フォルダ名で絞り込む');
+    filter.addEventListener('input', function () {
+      settingsFolderFilter = filter.value;
+      render(LAST_DATA);
+      var next = document.querySelector('.sb-settings-folder-filter');
+      if (next) { next.focus(); }
+    });
+    section.appendChild(filter);
+    var needle = settingsFolderFilter.trim().toLowerCase();
+    var filtered = settingsFolderChoices.filter(function (folder) {
+      if (!needle) { return true; }
+      return (settingsFolderLabel(folder) + ' ' + folder.path).toLowerCase().indexOf(needle) >= 0;
+    });
+    var tools = el('div', 'sb-settings-actions sb-settings-folder-tools');
+    var count = el('span', 'sb-settings-folder-count',
+      '表示 ' + filtered.length + '件 ・ 選択 ' + draft.connection.folder_paths.length + '件');
+    var selectAll = el('button', 'sb-live-btn is-compact');
+    selectAll.type = 'button';
+    selectAll.appendChild(el('span', null, '表示中をすべて選ぶ'));
+    selectAll.addEventListener('click', function () {
+      filtered.forEach(function (folder) {
+        if (draft.connection.folder_paths.indexOf(folder.path) < 0) {
+          draft.connection.folder_paths.push(folder.path);
+        }
+      });
+      render(LAST_DATA);
+    });
+    var clearAll = el('button', 'sb-live-btn is-compact');
+    clearAll.type = 'button';
+    clearAll.appendChild(el('span', null, '選択を解除'));
+    clearAll.addEventListener('click', function () {
+      draft.connection.folder_paths = [];
+      render(LAST_DATA);
+    });
+    add(tools, count, selectAll, clearAll);
+    section.appendChild(tools);
+    var list = el('div', 'sb-settings-folder-list');
+    filtered.forEach(function (folder) {
+      var label = el('label', 'sb-settings-folder');
+      var check = el('input');
+      check.type = 'checkbox';
+      check.checked = draft.connection.folder_paths.indexOf(folder.path) >= 0;
+      check.setAttribute('aria-label', settingsFolderLabel(folder));
+      check.addEventListener('change', function () {
+        var selected = draft.connection.folder_paths.filter(function (path) {
+          return path !== folder.path;
+        });
+        if (check.checked) { selected.push(folder.path); }
+        draft.connection.folder_paths = selected;
+      });
+      add(label, check, el('span', null, settingsFolderLabel(folder)));
+      list.appendChild(label);
+    });
+    if (!filtered.length) {
+      list.appendChild(el('p', 'sb-settings-note', '一致するフォルダがありません。'));
+    }
+    section.appendChild(list);
+    return section;
+  }
+
   function settingsConnectionSection(draft) {
     var section = el('div', 'sb-settings-section');
     section.id = 'sb-connection-section';
@@ -2860,6 +3035,7 @@
     section.appendChild(settingsToggle('Outlook Classic のメールを読む', draft.connection.outlook, function (value) {
       draft.connection.outlook = value;
     }, 'オフにすると、デモデータで動きます。'));
+    section.appendChild(settingsFolderSection(draft));
     section.appendChild(settingsNumberField('画面のポート番号', draft.connection.port, 1, 65535, 1, '', function (value) {
       draft.connection.port = value;
     }, 'sb-connection-port'));
@@ -3414,11 +3590,20 @@
       return;
     }
     payload.identity = identityPayload(draft);
+    if (draft.connection.folder_mode === 'selected' && !draft.connection.folder_paths.length) {
+      settingsTab = 'connection';
+      settingsFail('取得するフォルダを1つ以上選んでください。');
+      return;
+    }
     payload.connection = {
       outlook: draft.connection.outlook === true,
       port: Number(draft.connection.port),
       calendar: draft.connection.calendar === true,
-      count_tentative: draft.connection.count_tentative === true
+      count_tentative: draft.connection.count_tentative === true,
+      folder_paths: draft.connection.folder_mode === 'selected'
+        ? draft.connection.folder_paths.slice()
+        : [],
+      folder_setup_done: true
     };
     payload.ai = {
       enabled: draft.ai.enabled === true,
@@ -5392,8 +5577,11 @@
     var list = el('div', 'sb-report-list');
     lines.forEach(function (line) {
       var row = el('div', 'sb-report-line is-' + show(line.kind));
-      row.appendChild(el('span', 'sb-kind is-' + (line.kind === 'done' ? 'done' : line.kind === 'risk' ? 'risk' : 'decision'),
-        line.kind === 'done' ? '成果' : line.kind === 'risk' ? 'リスク' : '判断'));
+      var kind = line.kind === 'done' ? 'done' : line.kind === 'risk' ? 'risk' : 'decision';
+      var label = kind === 'done' ? '成果' : kind === 'risk' ? 'リスク' : '判断';
+      var kindBox = el('span', 'sb-kind is-' + kind);
+      add(kindBox, icon(kind), el('span', null, label));
+      row.appendChild(kindBox);
       row.appendChild(el('span', 'sb-report-text', show(line.text)));
       list.appendChild(row);
     });
@@ -5723,7 +5911,7 @@
         : completionCandidate
           ? '完了・感謝の返信。必要なら完了にしてください。'
           : '回答あり。内容を確認して完了にしてください。';
-      completionMark.setAttribute('aria-label', completionCandidate ? '完了候補' : '回答あり（完了候補）');
+      completionMark.setAttribute('aria-label', completionCandidate ? '完了候補' : '回答あり');
       completionMark.appendChild(icon(completionCandidate ? 'spark' : 'mail'));
       top.appendChild(completionMark);
     }
@@ -5745,10 +5933,15 @@
       fromName.title = '最新の送信者';
       meta.appendChild(fromName);
     }
-    if (t.addressed === 'cc') {
+    if (!fromMe && t.addressed === 'cc') {
       var ccChip = el('span', 'sb-chip is-cc', 'CC');
       ccChip.title = 'このメールは自分宛（CC）';
       meta.appendChild(ccChip);
+    }
+    if (t.returned_from_hidden === 'new_inbound') {
+      var returnChip = el('span', 'sb-chip is-warn', '完了後に新着');
+      returnChip.title = '完了にした後に新しい受信メールが届いた';
+      meta.appendChild(returnChip);
     }
     var folder = folderChip(t);
     if (folder) { meta.appendChild(folder); }
@@ -5784,7 +5977,7 @@
         : completionCandidate
           ? '完了・感謝の返信。必要なら完了にしてください。'
           : '回答あり。内容を確認して完了にしてください。';
-      add(completionChip, icon(completionCandidate ? 'spark' : 'mail'), el('span', null, completionCandidate ? (completionAi ? 'AI 推定の完了' : '完了候補') : '回答あり（完了候補）'));
+      add(completionChip, icon(completionCandidate ? 'spark' : 'mail'), el('span', null, completionCandidate ? (completionAi ? 'AI 推定の完了' : '完了候補') : '回答あり'));
       meta.appendChild(completionChip);
     }
     if (t.counterpart_rule === 'partner') {
@@ -5816,8 +6009,13 @@
     if (latest) { body.appendChild(latest); }
     var dl = el('dl', 'sb-kv');
     kv(dl, '決め方', (DECIDED[t.decided_by] || '判定方法は不明') + (CONF[t.confidence] ? '（AI の確信度: ' + CONF[t.confidence] + '）' : ''));
-    kv(dl, '宛先', t.addressed === 'to' ? '自分宛（TO）' : t.addressed === 'cc' ? '自分宛（CC）' : DASH);
-    if (fromMe) { recipientDetail(dl, t); }
+    if (fromMe) {
+      // 送信メールの詳細は送信先だけを出す。カードのヘッダーと同じ
+      // 「自分宛（TO/CC）」は、送信メールでは意味がなく重複する。
+      recipientDetail(dl, t);
+    } else {
+      kv(dl, '宛先', t.addressed === 'to' ? '自分宛（TO）' : t.addressed === 'cc' ? '自分宛（CC）' : DASH);
+    }
     kv(dl, 'フォルダ', folderPath(t) || DASH);
     var caseLabels = strings(t.case_labels).slice(0, 3);
     if (caseLabels.length) { kv(dl, '案件', caseLabels.join('、')); }
@@ -5847,19 +6045,23 @@
       ex.appendChild(toggle);
       body.appendChild(ex);
     }
-    if (completionCandidate) {
+    if (completionCandidate || answeredCandidate) {
+      // 完了の候補と通常の完了は別物である。どちらの候補も、開いたときに
+      // 同じ強調（ヒント、発光するボタン）で見せる。
       var completionHint = el('div', 'sb-completion-hint');
       add(completionHint, icon('check'), el('span', null,
         completionAi
           ? 'AI 推定の完了です。根拠: ' + (t.completion_basis || '本文')
-          : '完了の返信です。必要なら完了にしてください。'));
+          : completionCandidate
+            ? '完了の返信です。必要なら完了にしてください。'
+            : '回答が届いています。内容を確認して完了にしてください。'));
       body.appendChild(completionHint);
     }
     var classify = el('div', 'sb-classify');
     if (str(t.sender_email)) {
       classify.appendChild(el('span', 'sb-sender-name', show(t.sender_email)));
     }
-    var done = iconButton('done', completionCandidate ? '完了にする' : '完了', function () {
+    var done = iconButton('done', completionCandidate || answeredCandidate ? '完了にする' : '完了', function () {
       confirmThen({
         title: 'このメールを完了にしますか',
         message: 'このメールだけを非表示にします。同じ案件の他のメールは残ります。非表示から戻せます。',
@@ -5867,7 +6069,7 @@
       }, function () {
         if (typeof window.SB_THREAD_TRIAGE === 'function') { window.SB_THREAD_TRIAGE(t.id, 'done'); }
       });
-    }, 'is-done' + (completionCandidate ? ' sb-completion-btn' : ''), 'このメールを完了として非表示にする');
+    }, 'is-done' + (completionCandidate || answeredCandidate ? ' sb-completion-btn' : ''), 'このメールを完了として非表示にする');
     classify.appendChild(done);
     var sender = str(t.sender_email);
     var isSpam = t.rule_status === 'spam';
@@ -6581,6 +6783,7 @@
   window.SB = { render: render };
   window.SB_ICON = icon;
   window.SB_SETTINGS_BUTTON = settingsButton;
+  window.SB_OPEN_SETTINGS = openSettings;
 
   var heartbeatId = 'w' + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
   function sendHeartbeat() {

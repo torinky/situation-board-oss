@@ -16,11 +16,12 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any
 
 from . import calendar_links, outlook_diag
-from .config import is_windows, repo_root, source_config
+from .config import app_data_dir, is_windows, repo_root, source_config
 from .models import (
     CalendarEvent,
     CalendarLoadResult,
@@ -30,6 +31,11 @@ from .models import (
     now_local,
     to_iso,
 )
+
+
+# Outlook COM の取得と検索用の保管を同時に走らせない。
+# 同じ Outlook に2つのワーカーが触ると、待ち時間とタイムアウトが増える。
+_WORKER_LOCK = threading.Lock()
 
 
 class SourceError(RuntimeError):
@@ -73,8 +79,78 @@ def _sender_email(counterpart: str, from_me: bool) -> str:
     }.get(counterpart, "unknown@example.invalid")
 
 
+def _dummy_message(raw: dict[str, Any]) -> MailMessage:
+    """1通分の匿名 fixture。返信ヘッダや送受信を含む E2E 用。
+    本文と宛先は fixture の匿名値だけを使い、実データを読まない。
+    """
+    def _list(value: Any) -> list[str]:
+        if isinstance(value, list):
+            return [str(item) for item in value if str(item)]
+        if value:
+            return [str(value)]
+        return []
+
+    return MailMessage(
+        id=str(raw.get("id") or ""),
+        subject=str(raw.get("subject") or ""),
+        sender_name=str(raw.get("sender_name") or ""),
+        sender_email=str(raw.get("sender_email") or ""),
+        to=_list(raw.get("to")),
+        cc=_list(raw.get("cc")),
+        received_at=raw.get("received_at") if isinstance(raw.get("received_at"), str) else None,
+        sent_at=raw.get("sent_at") if isinstance(raw.get("sent_at"), str) else None,
+        unread=bool(raw.get("unread")),
+        importance=int(raw.get("importance") or 1),
+        conversation_id=raw.get("conversation_id")
+        if isinstance(raw.get("conversation_id"), str)
+        else None,
+        conversation_topic=raw.get("conversation_topic")
+        if isinstance(raw.get("conversation_topic"), str)
+        else None,
+        body=str(raw.get("body") or ""),
+        entry_id=raw.get("entry_id") if isinstance(raw.get("entry_id"), str) else None,
+        store_id=raw.get("store_id") if isinstance(raw.get("store_id"), str) else None,
+        folder=str(raw.get("folder") or ("sent" if raw.get("is_from_me") else "inbox")),
+        folder_path=raw.get("folder_path")
+        if isinstance(raw.get("folder_path"), str)
+        else None,
+        folder_name=raw.get("folder_name")
+        if isinstance(raw.get("folder_name"), str)
+        else None,
+        is_from_me=bool(raw.get("is_from_me")),
+        due_hint=raw.get("due_hint") if isinstance(raw.get("due_hint"), str) else None,
+        internet_message_id_hash=raw.get("internet_message_id_hash")
+        if isinstance(raw.get("internet_message_id_hash"), str)
+        else None,
+        in_reply_to_hash=raw.get("in_reply_to_hash")
+        if isinstance(raw.get("in_reply_to_hash"), str)
+        else None,
+        references_hashes=_list(raw.get("references_hashes")),
+        conversation_index_hash=raw.get("conversation_index_hash")
+        if isinstance(raw.get("conversation_index_hash"), str)
+        else None,
+        list_id_hash=raw.get("list_id_hash")
+        if isinstance(raw.get("list_id_hash"), str)
+        else None,
+        auto_submitted=bool(raw.get("auto_submitted")),
+        precedence_bulk=bool(raw.get("precedence_bulk")),
+        forwarded=bool(raw.get("forwarded")),
+        last_modified_at=raw.get("last_modified_at")
+        if isinstance(raw.get("last_modified_at"), str)
+        else None,
+        ticket_refs=_list(raw.get("ticket_refs")),
+        tags=_list(raw.get("tags")),
+        counterpart_hint=raw.get("counterpart_hint")
+        if isinstance(raw.get("counterpart_hint"), str)
+        else None,
+    )
+
+
 def _dummy_messages(data: dict[str, Any]) -> list[MailMessage]:
     as_of = str(data.get("as_of") or to_iso(now_local()))
+    raw_messages = data.get("messages")
+    if isinstance(raw_messages, list):
+        return [_dummy_message(raw) for raw in raw_messages if isinstance(raw, dict)]
     messages: list[MailMessage] = []
     for thread in data.get("threads", []):
         if not isinstance(thread, dict):
@@ -142,7 +218,8 @@ def load_dummy(config: dict[str, Any]) -> MailLoadResult:
     )
 
 
-_SUPPORTED_FOLDER_ROLES = ("inbox", "sent")
+_DEFAULT_FOLDER_ROLES = ("inbox", "sent")
+_SUPPORTED_FOLDER_ROLES = (*_DEFAULT_FOLDER_ROLES, "all")
 
 
 def _int_setting(value: Any, default: int, low: int, high: int) -> int:
@@ -151,6 +228,20 @@ def _int_setting(value: Any, default: int, low: int, high: int) -> int:
     except (TypeError, ValueError):
         number = default
     return max(low, min(high, number))
+
+
+def _bool_setting(value: Any, default: bool) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in {"false", "0", "no", "off"}:
+            return False
+        if text in {"true", "1", "yes", "on"}:
+            return True
+    if isinstance(value, (int, float)):
+        return bool(value)
+    return default
 
 
 def _sent_window_days(config: dict[str, Any], inbox_days: int) -> int:
@@ -182,7 +273,7 @@ def _folder_roles(config: dict[str, Any]) -> list[str]:
     cfg = source_config(config, "outlook")
     raw = cfg.get("folders")
     if raw is None:
-        return list(_SUPPORTED_FOLDER_ROLES)
+        return list(_DEFAULT_FOLDER_ROLES)
     values = raw if isinstance(raw, (list, tuple)) else [raw]
     roles: list[str] = []
     for value in values:
@@ -200,21 +291,50 @@ def _worker_payload(config: dict[str, Any], *, overlap_days: int | None = None) 
     max_items = _int_setting(cfg.get("max_items_per_folder", 500), 500, 1, 500)
     inbox_max = _int_setting(cfg.get("inbox_max_items", max_items), max_items, 1, 500)
     sent_max = _int_setting(cfg.get("sent_max_items", max_items), max_items, 1, 500)
+    other_max = _int_setting(cfg.get("other_max_items", 200), 200, 1, 500)
     max_scanned = _int_setting(cfg.get("max_scanned_per_folder", 0), 0, 0, 10000)
+    folder_budget = _int_setting(cfg.get("folder_time_budget_seconds", 20), 20, 5, 60)
+    collect_budget = _int_setting(cfg.get("collect_budget_seconds", 80), 80, 30, 600)
     return {
         "mode": "collect",
         # 旧ワーカーとの互換。受信の上限として読む。
         "max_items_per_folder": max_items,
         "inbox_max_items": inbox_max,
         "sent_max_items": sent_max,
+        # 全フォルダのうち、受信・送信以外の1フォルダあたりの上限。
+        "other_max_items": other_max,
         # 0 は自動（フォルダの取得上限の2倍）。
         "max_scanned_per_folder": max_scanned,
+        # 1フォルダと1回の取得の時間上限。時間切れは次回へ送る。
+        "folder_time_budget_seconds": folder_budget,
+        "collect_budget_seconds": collect_budget,
+        "skip_system_folders": _bool_setting(
+            cfg.get("skip_system_folders", True), True
+        ),
         "body_excerpt_chars": int(cfg.get("body_excerpt_chars", 2000)),
         # 旧ワーカーとの互換。受信の日数として読む。
         "overlap_days": inbox_days,
         "inbox_overlap_days": inbox_days,
         "sent_overlap_days": sent_days,
         "folders": _folder_roles(config),
+        # 選んだフォルダだけを読む。空なら folders の役割どおりに読む。
+        "folder_paths": [
+            str(value).strip()
+            for value in cfg.get("folder_paths") or []
+            if str(value).strip()
+        ],
+        # サブフォルダへ移動した送信メールも、送信者で向きを判定できるようにする。
+        # アドレスはワーカーの標準出力にだけ渡し、ログには残さない。
+        "me_emails": [
+            str(value).strip().lower()
+            for value in (config.get("identity") or {}).get("me_emails") or []
+            if str(value).strip()
+        ],
+        "me_names": [
+            str(value).strip()
+            for value in (config.get("identity") or {}).get("me_names") or []
+            if str(value).strip()
+        ],
         "exclude_sensitivity": [
             int(value)
             for value in cfg.get("exclude_sensitivity", [2, 3])
@@ -244,6 +364,50 @@ def _worker_timeout(config: dict[str, Any]) -> int:
     except (TypeError, ValueError):
         value = 120
     return max(15, min(600, value))
+
+
+def _collect_cursor_path(config: dict[str, Any]) -> Path:
+    return app_data_dir(config) / "outlook-collect-cursor.json"
+
+
+def _load_collect_cursor(config: dict[str, Any]) -> dict[str, int]:
+    """前回のフォルダ位置を読む。件数と位置だけを保存する。"""
+    try:
+        data = json.loads(_collect_cursor_path(config).read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return {"offset": 0, "total": 0}
+    if not isinstance(data, dict):
+        return {"offset": 0, "total": 0}
+    try:
+        offset = max(0, int(data.get("offset") or 0))
+        total = max(0, int(data.get("total") or 0))
+    except (TypeError, ValueError):
+        return {"offset": 0, "total": 0}
+    return {"offset": offset, "total": total}
+
+
+def _save_collect_cursor(
+    config: dict[str, Any], *, offset: int, total: int, partial: bool
+) -> None:
+    """次回の開始位置を保存する。内容は件数と位置だけ。"""
+    path = _collect_cursor_path(config)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(
+            json.dumps(
+                {
+                    "offset": max(0, int(offset)),
+                    "total": max(0, int(total)),
+                    "partial": bool(partial),
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        os.replace(tmp, path)
+    except OSError:
+        return
 
 
 _PROGRESS_KEYS = {
@@ -278,6 +442,8 @@ _AUDIT_LOG_KEYS = (
     "max_items",
     "max_scanned",
     "cap_reason",
+    "time_capped",
+    "elapsed_ms",
     *_AUDIT_TOTAL_LOG_KEYS,
 )
 
@@ -294,6 +460,19 @@ def _audit_for_log(audit: dict[str, Any]) -> dict[str, Any]:
     totals_raw = audit.get("totals") if isinstance(audit.get("totals"), dict) else {}
     totals = {key: totals_raw.get(key) for key in _AUDIT_TOTAL_LOG_KEYS}
     logged: dict[str, Any] = {"folders": folders, "totals": totals}
+    collect_raw = audit.get("collect") if isinstance(audit.get("collect"), dict) else None
+    if collect_raw is not None:
+        logged["collect"] = {
+            key: collect_raw.get(key)
+            for key in (
+                "offset",
+                "next_offset",
+                "total_folders",
+                "processed",
+                "deferred",
+                "partial",
+            )
+        }
     scope_raw = audit.get("scope") if isinstance(audit.get("scope"), dict) else None
     if scope_raw is not None:
         logged["scope"] = {
@@ -350,16 +529,17 @@ def _run_worker(
         progress_path = Path(tmp) / "progress.jsonl"
         payload = {**payload, "progress_path": str(progress_path)}
         try:
-            with out_path.open("wb") as out_file, err_path.open("wb") as err_file:
-                proc = subprocess.run(
-                    cmd,
-                    input=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-                    stdout=out_file,
-                    stderr=err_file,
-                    timeout=timeout,
-                    check=False,
-                    env=_worker_env(),
-                )
+            with _WORKER_LOCK:
+                with out_path.open("wb") as out_file, err_path.open("wb") as err_file:
+                    proc = subprocess.run(
+                        cmd,
+                        input=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                        stdout=out_file,
+                        stderr=err_file,
+                        timeout=timeout,
+                        check=False,
+                        env=_worker_env(),
+                    )
         except subprocess.TimeoutExpired as exc:
             raise SourceError(
                 "com_timeout",
@@ -373,10 +553,49 @@ def _run_worker(
     return proc.returncode, stdout, stderr
 
 
+def list_folders(config: dict[str, Any]) -> list[dict[str, str]]:
+    """設定画面に出すフォルダ一覧を読む。本文と件名は読まない。"""
+    if not is_windows():
+        raise SourceError("unsupported_platform", "Outlook COM は Windows だけで動く")
+    payload = _worker_payload(config)
+    payload.update({"mode": "folders", "folders": ["all"], "skip_system_folders": True})
+    returncode, stdout, stderr = _run_worker(payload, timeout=30)
+    if returncode != 0 or not stdout.strip():
+        detail = (stderr or "").strip()[-200:] or "worker wrote no stdout"
+        raise SourceError("bad_response", detail)
+    try:
+        result = json.loads(stdout)
+    except json.JSONDecodeError as exc:
+        raise SourceError("bad_response", "folder list was not JSON") from exc
+    if not isinstance(result, dict) or not result.get("ok"):
+        raise SourceError(str((result or {}).get("error") or "bad_response"), "")
+    folders = result.get("folders")
+    if not isinstance(folders, list):
+        return []
+    out: list[dict[str, str]] = []
+    for item in folders:
+        if not isinstance(item, dict):
+            continue
+        path = str(item.get("path") or "").strip()
+        if not path:
+            continue
+        out.append(
+            {
+                "path": path,
+                "name": str(item.get("name") or ""),
+                "role": str(item.get("role") or "other"),
+            }
+        )
+    return out
+
+
 def load_live(config: dict[str, Any], *, overlap_days: int | None = None) -> MailLoadResult:
     if not is_windows():
         raise SourceError("unsupported_platform", "Outlook COM は Windows だけで動く")
     payload = _worker_payload(config, overlap_days=overlap_days)
+    if "all" in payload.get("folders", []):
+        cursor = _load_collect_cursor(config)
+        payload["folder_offset"] = cursor.get("offset", 0)
     returncode, stdout, stderr = _run_worker(payload, timeout=_worker_timeout(config))
 
     if returncode != 0:
@@ -396,6 +615,18 @@ def load_live(config: dict[str, Any], *, overlap_days: int | None = None) -> Mai
         if not detail:
             detail = (stderr or "").strip()[-400:]
         raise SourceError(code, detail)
+
+    cursor_result = result.get("collect_cursor")
+    if isinstance(cursor_result, dict):
+        try:
+            _save_collect_cursor(
+                config,
+                offset=int(cursor_result.get("offset") or 0),
+                total=int(cursor_result.get("total") or 0),
+                partial=bool(cursor_result.get("partial")),
+            )
+        except (TypeError, ValueError):
+            pass
 
     diagnostics = result.get("diagnostics")
     audit = result.get("audit")

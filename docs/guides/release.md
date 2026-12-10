@@ -3,7 +3,7 @@ status: active
 type: guide
 owner: torinky
 updated: 2026-12-09
-applies_to: v0.1.54
+applies_to: v0.1.72
 supersedes: []
 superseded_by: null
 ---
@@ -363,6 +363,13 @@ CHANGELOG は、前回の公開版との差分だけを書く。最初の公開�
 python3 scripts/check_release_notes.py <版数>
 ```
 
+パッケージの前に、最新の振り返りが現在のコード変更を説明しているか確認する。
+作業ツリーが clean で、`covers_commit` が最後のコード変更の commit と一致している必要がある。
+
+```bash
+python3 scripts/check_retrospective.py --latest --require-covers
+```
+
 Windows のビルド機では `scripts\build.cmd` を1回実行する。既定で client-setup と standalone の両方を作る。
 片方だけ要るときは `-Profile client-setup` または `-Profile standalone` を付ける。
 
@@ -385,4 +392,38 @@ python3 scripts/package.py --version <版数>
 既定では `profiles` に client-setup と standalone の2つの zip があることを確認する。
 片方だけ作ったときは、そのプロファイルの zip を確認する。
 ハッシュは `certutil -hashfile <zip> SHA256` でも確認できる。
+
+作った zip が実際に展開して導入できることを、一時領域で確かめる。
+`install.cmd` と `setup.cmd` を cmd.exe から実行する。実データ、実メール、実 AI は使わない。
+
+```bat
+python scripts\e2e_setup.py --profile all
+```
+
+この検査は `dist` の最新 zip を展開し、次を確かめる。
+
+- `Package:` の行に配布種別が出る。
+- 日本語の完了要約と Python の扱いが出る。
+- `current.txt` が zip の版と一致する。
+- `runtime.json` の `python_mode` が `copied` か `shared` で、複写数が記録される。
+- `airgap.setup` の `runtime_source` と `python_version` が入る。
+- 同じ版の `setup.cmd` が止まらずに終わる。
+- standalone は、導入した版の自己点検が通る。
+- client-setup を、standalone の `runtime` が残るフォルダへ重ねて展開しても、配布種別を `profile.json` で決める。
+
+`NG` が1つでもあれば配布しない。
+client-setup だけを先に確かめるときは、共有 Python が要るため `--profile all` を使う。
+この検査が通っても、Outlook の実メール取得、エアギャップ機での起動、設定対話の内容は未確認のままである。
+
+更新は、実 zip を2版作って `scripts\e2e_update.py` で確かめる。
+
+```bat
+python scripts\e2e_update.py
+```
+
+既定では client-setup の 0.1.900 と 0.1.901 を一時フォルダに作り、1版目を導入してから
+`update.cmd` で2版目へ上げる。成功、同版、マニフェスト未設定・不在・壊れた JSON・ハッシュ不一致、
+`rollback.cmd` を確かめる。版を変えるときは `--base-version` と `--target-version` を使う。
+この検査も Windows の手動確認で、CI には入れない。
+
 その後、[airgap-deploy.md](airgap-deploy.md) の Phase 1 へ進む。

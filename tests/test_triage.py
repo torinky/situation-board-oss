@@ -417,5 +417,52 @@ class ThreadEffortTest(unittest.TestCase):
         self.assertEqual(view["threads"][0]["effort_source"], "manual")
 
 
+class HiddenThreadNewInboundTest(unittest.TestCase):
+    """非表示にした後に新着が来たスレッドの扱いを固定する。"""
+
+    def _state(self, status: str) -> dict:
+        return {
+            "threads": {
+                "mail:thread:hidden": {
+                    "status": status,
+                    "updated_at": "2026-12-07T08:18:22+09:00",
+                }
+            }
+        }
+
+    def test_done_thread_with_new_inbound_returns_to_the_board(self):
+        item = thread(
+            "mail:thread:hidden",
+            "匿名の依頼",
+            latest_received_at="2026-12-09T15:50:28+09:00",
+        )
+        triage._mark_threads([item], {}, self._state("done"))
+        self.assertFalse(item["hidden"])
+        self.assertTrue(item["new_inbound_after_hidden"])
+        self.assertEqual(item["returned_from_hidden"], "new_inbound")
+
+    def test_done_thread_without_new_inbound_stays_hidden(self):
+        item = thread(
+            "mail:thread:hidden",
+            "匿名の依頼",
+            latest_received_at="2026-12-07T08:00:00+09:00",
+        )
+        triage._mark_threads([item], {}, self._state("done"))
+        self.assertTrue(item["hidden"])
+        self.assertFalse(item["new_inbound_after_hidden"])
+        self.assertNotIn("returned_from_hidden", item)
+
+    def test_spam_thread_with_new_inbound_stays_hidden_but_marks_new(self):
+        item = thread(
+            "mail:thread:hidden",
+            "匿名の依頼",
+            latest_received_at="2026-12-09T15:50:28+09:00",
+        )
+        triage._mark_threads([item], {}, self._state("spam"))
+        self.assertTrue(item["hidden"])
+        self.assertTrue(item["new_inbound_after_hidden"])
+        self.assertNotIn("returned_from_hidden", item)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -20,6 +20,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import traceback
 from datetime import datetime
@@ -551,7 +552,11 @@ def write_update(home: Path, runtime: dict[str, Any]) -> None:
             'if "%SB_HOME:~-1%"=="\\" set "SB_HOME=%SB_HOME:~0,-1%"',
             *python_setup_lines(runtime),
             '"%PY%" "%SB_HOME%\\tools\\update.py" --home "%SB_HOME%" %*',
+            'set "SB_RC=%ERRORLEVEL%"',
+            "rem Return the updater result. pause would overwrite it with 0.",
+            "if defined SB_NO_PAUSE exit /b %SB_RC%",
             "pause",
+            "exit /b %SB_RC%",
         ],
     )
 
@@ -722,15 +727,22 @@ def write_airgap_setup(
     chosen: str,
     configure_reason: str,
     test_result: dict[str, Any] | None,
+    runtime: dict[str, Any] | None = None,
 ) -> None:
     """導入の結果を airgap-setup.json と latest に残す。失敗しても止めない。"""
     module = _airgap_module(app)
     if module is None:
         return
+    runtime = runtime or {}
     details = {
         "mode": mode,
         "from_version": previous,
         "to_version": chosen,
+        "profile": runtime.get("profile"),
+        "runtime_source": runtime.get("python_mode"),
+        "python_version": runtime.get("python_version"),
+        "pywin32_version": runtime.get("pywin32_version"),
+        "runtime_copied_files": runtime.get("copied_files"),
         "configure_required": bool(configure_reason),
         "configure_opened": None,
         "selftest": None if test_result is None else bool(test_result.get("ok")),
@@ -760,7 +772,7 @@ def write_airgap_update(
     archive_sha256: str | None = None,
     profile: str | None = None,
     backup_created: bool = False,
-    rollback_available: bool = False,
+    rollback_available: bool | None = None,
     current_before: str | None = None,
     current_after: str | None = None,
 ) -> None:
@@ -871,7 +883,10 @@ def selftest(home: Path, version: str, *, python_exe: str | None = None) -> dict
 
     # 自己点検では実メールも AI も呼ばない。設定のコピーを作り、
     # ネットワーク待ちで setup が止まらないようにする。
+    # 表示データと実行ログは一時フォルダへ分ける。実データを上書きしない。
+    selftest_data = Path(tempfile.mkdtemp(prefix="situation-board-selftest-"))
     safe_site = home / "logs" / "selftest-config.json"
+    config_ready = True
     try:
         data = json.loads(site.read_text(encoding="utf-8")) if site.is_file() else {}
         if not isinstance(data, dict):
@@ -884,9 +899,27 @@ def selftest(home: Path, version: str, *, python_exe: str | None = None) -> dict
             outlook = sources.setdefault("outlook", {})
             if isinstance(outlook, dict):
                 outlook["mode"] = "dummy"
+        app_cfg = data.setdefault("app", {})
+        if not isinstance(app_cfg, dict):
+            app_cfg = {}
+            data["app"] = app_cfg
+        app_cfg["data_dir"] = str(selftest_data)
+        logging_cfg = data.setdefault("logging", {})
+        if not isinstance(logging_cfg, dict):
+            logging_cfg = {}
+            data["logging"] = logging_cfg
+        logging_cfg["dir"] = str(selftest_data / "logs")
         safe_site.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     except (OSError, json.JSONDecodeError):
-        safe_site = site
+        config_ready = False
+
+    if not config_ready:
+        # 実データを守るため、設定を作れないときは自己点検を続けない。
+        result["build_error"] = "selftest_config_failed"
+        result["warnings"] = ["selftest_config_failed"]
+        shutil.rmtree(selftest_data, ignore_errors=True)
+        print("  自己点検: 一時設定を作れないため中止", flush=True)
+        return result
 
     try:
         print("  自己点検: 環境確認（簡易）", flush=True)
@@ -965,6 +998,7 @@ def selftest(home: Path, version: str, *, python_exe: str | None = None) -> dict
     finally:
         if safe_site != site:
             safe_site.unlink(missing_ok=True)
+        shutil.rmtree(selftest_data, ignore_errors=True)
     result["doctor_ok"] = (
         result.get("doctor_exit") == 0
         and isinstance(result.get("doctor"), dict)
@@ -1035,8 +1069,28 @@ def copy_app(
     return True
 
 
+def set_all_mail_folders(data: dict[str, Any]) -> bool:
+    """Outlook の取得対象を全フォルダにする。既存の他の設定は残す。"""
+    sources = data.get("sources")
+    if not isinstance(sources, dict):
+        sources = {}
+        data["sources"] = sources
+    outlook = sources.get("outlook")
+    if not isinstance(outlook, dict):
+        outlook = {}
+        sources["outlook"] = outlook
+    changed = outlook.get("folders") != ["all"]
+    outlook["folders"] = ["all"]
+    return changed
+
+
 def ensure_runtime(home: Path, app: Path) -> bool:
-    """site と data を作る。site が無ければ example をコピーする。"""
+    """site と data を作る。site が無ければ example をコピーする。
+
+    セットアップと更新のたびに、Outlook の取得対象を全フォルダへそろえる。
+    仕分けルールでサブフォルダへ移した返信も読むためである。
+    既存の設定は残し、変更前に site/config.json を退避する。
+    """
     (home / "data").mkdir(parents=True, exist_ok=True)
     (home / "logs").mkdir(parents=True, exist_ok=True)
     (home / "site").mkdir(parents=True, exist_ok=True)
@@ -1058,8 +1112,23 @@ def ensure_runtime(home: Path, app: Path) -> bool:
         logging_cfg = data.setdefault("logging", {})
         if isinstance(logging_cfg, dict):
             logging_cfg["dir"] = str(home / "logs")
+        set_all_mail_folders(data)
         site.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         created = True
+    else:
+        try:
+            data = json.loads(site.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise InstallError(
+                "site/config.json を読めません。取得対象を全フォルダにできません。"
+            ) from exc
+        if not isinstance(data, dict):
+            raise InstallError(
+                "site/config.json の形式が違います。取得対象を全フォルダにできません。"
+            )
+        if set_all_mail_folders(data):
+            backup_site_config(home)
+            site.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return created
 
 
@@ -1149,6 +1218,36 @@ def probe_python(exe: Path) -> dict[str, str]:
     return {str(k): str(v) for k, v in value.items() if isinstance(v, (str, int, float))}
 
 
+MIN_PYTHON = (3, 10)
+
+
+def python_version_supported(probe: dict[str, str]) -> bool:
+    """Return True when the probed Python meets the minimum version."""
+    raw = str(probe.get("python") or "")
+    match = re.match(r"(\d+)\.(\d+)", raw)
+    if not match:
+        return True
+    return (int(match.group(1)), int(match.group(2))) >= MIN_PYTHON
+
+
+def require_supported_python(probe: dict[str, str], exe: Path) -> None:
+    """Stop before a foreign Python is reused for the app.
+
+    The probe is skipped in tests and on non-Windows, so an empty result
+    does not block.  The distribution passes a real interpreter.
+    """
+    if not probe:
+        return
+    if python_version_supported(probe):
+        return
+    found = str(probe.get("python") or "不明")
+    need = ".".join(str(part) for part in MIN_PYTHON)
+    raise InstallError(
+        f"既存の Python {found} は対応していません（{need} 以上が必要です）: {exe}。"
+        "standalone を --force で入れ直すと、同梱の Python に置き換わります。"
+    )
+
+
 def pin_site_environment(home: Path, runtime: dict[str, Any]) -> None:
     """Point environment.* at the Python that setup actually pinned."""
     site = home / "site" / "config.json"
@@ -1196,14 +1295,22 @@ def prepare_runtime(
         if not exe.is_file():
             raise InstallError(f"client-setup の Python が見つかりません: {exe}")
         probe = probe_python(exe)
+        require_supported_python(probe, exe)
+        version = probe.get("python") or sys.version.split()[0]
+        print(
+            f"       Python: 共有の Python {version} を再利用します（複写なし）",
+            flush=True,
+        )
         return {
             "profile": kind,
             "source": "client-setup",
+            "python_mode": "shared",
+            "copied_files": 0,
             "runtime_id": None,
             "python_abs": str(exe),
             "python_rel": None,
             "edgeai_home": str(shared_home),
-            "python_version": probe.get("python") or sys.version.split()[0],
+            "python_version": version,
             "pywin32_version": probe.get("pywin32") or "",
         }
 
@@ -1222,12 +1329,14 @@ def prepare_runtime(
 
     target = shared_home / "bin" / "python"
     exe = shared_python(shared_home)
+    copied_files = 0
     if exe.is_file() and not force:
-        print(f"       既存の EdgeAI Python を使います: {exe}", flush=True)
+        python_mode = "reused"
     else:
         src_python = src / "bin" / "python"
         if not src_python.is_dir():
             raise InstallError(f"runtime の Python ディレクトリがありません: {src_python}")
+        copied_files = sum(1 for path in src_python.rglob("*") if path.is_file())
         target.parent.mkdir(parents=True, exist_ok=True)
         tmp = target.with_name("python.tmp")
         if tmp.exists():
@@ -1236,7 +1345,7 @@ def prepare_runtime(
         if target.exists():
             shutil.rmtree(target)
         tmp.rename(target)
-        print(f"       runtime を {target} へ複写しました: {rid}", flush=True)
+        python_mode = "copied"
         exe = shared_python(shared_home)
 
     if not exe.is_file():
@@ -1249,24 +1358,38 @@ def prepare_runtime(
         except (OSError, json.JSONDecodeError):
             meta = {}
     probe = probe_python(exe)
+    require_supported_python(probe, exe)
+    version = probe.get("python") or str(meta.get("python_version") or "")
+    pywin32 = probe.get("pywin32") or str(meta.get("pywin32_version") or "")
+    detail = f"{copied_files} ファイル複写" if python_mode == "copied" else "複写なし"
+    pywin = f"、pywin32 {pywin32}" if pywin32 else ""
+    if python_mode == "copied":
+        line = f"Python: 同梱の {version} を複写しました（{detail}{pywin}）"
+    else:
+        line = f"Python: 既存の {version} を再利用します（{detail}{pywin}）"
+    print(f"       {line}", flush=True)
     return {
         "profile": kind,
         "source": "bundled",
+        "python_mode": python_mode,
+        "copied_files": copied_files,
         "runtime_id": rid,
         "python_abs": str(exe),
         "python_rel": "bin/python/python/python.exe",
         "edgeai_home": str(shared_home),
-        "python_version": probe.get("python") or str(meta.get("python_version") or ""),
-        "pywin32_version": probe.get("pywin32") or str(meta.get("pywin32_version") or ""),
+        "python_version": version,
+        "pywin32_version": pywin32,
     }
 
 
 def write_runtime_record(home: Path, runtime: dict[str, Any]) -> Path:
     """Write the local runtime record. It contains paths, not mail content."""
     record = {
-        "schema_version": 2,
+        "schema_version": 3,
         "profile": runtime.get("profile"),
         "source": runtime.get("source"),
+        "python_mode": runtime.get("python_mode"),
+        "copied_files": runtime.get("copied_files"),
         "runtime_id": runtime.get("runtime_id"),
         "python": str(runtime.get("python_abs") or ""),
         "edgeai_home": str(runtime.get("edgeai_home") or ""),
@@ -1314,9 +1437,16 @@ def install(
 ) -> dict[str, Any]:
     source = source.resolve()
     home = home.resolve()
-    print(f"[1/5] 配布物を確認しています: {source}", flush=True)
     manifest = load_manifest(source)
     profile = load_profile(source)
+    kind = str(profile.get("profile") or "client-setup")
+    kind_label = (
+        "standalone（Python 同梱）"
+        if kind == "standalone"
+        else "client-setup（共有 Python を使う）"
+    )
+    print(f"[1/5] 配布物を確認しています: {kind_label}", flush=True)
+    print(f"       場所: {source}", flush=True)
     chosen = version or str(manifest.get("version"))
     if not VERSION_RE.match(chosen):
         raise InstallError(f"版数の形式が不正です: {chosen}")
@@ -1449,6 +1579,7 @@ def install(
         chosen=chosen,
         configure_reason=configure_reason,
         test_result=test_result,
+        runtime=runtime,
     )
 
     lifecycle_restart: dict[str, Any] | None = None
@@ -1483,6 +1614,8 @@ def install(
         "profile": profile.get("profile"),
         "runtime": {
             "source": runtime.get("source"),
+            "python_mode": runtime.get("python_mode"),
+            "copied_files": runtime.get("copied_files"),
             "runtime_id": runtime.get("runtime_id"),
             "python_version": runtime.get("python_version"),
             "pywin32_version": runtime.get("pywin32_version"),
@@ -1506,6 +1639,16 @@ def install(
     history = home / "logs" / "install-history.jsonl"
     with history.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
+    print(flush=True)
+    if previous is None:
+        print(f"SituationBoard {chosen} を導入しました。", flush=True)
+    elif previous == chosen:
+        print(f"SituationBoard {chosen} を確認しました（変更はありません）。", flush=True)
+    else:
+        print(f"SituationBoard を {previous} から {chosen} へ更新しました。", flush=True)
+    print(f"  起動: {home / 'launcher.cmd'}", flush=True)
+    print(f"  再設定: {home / 'setup.cmd'} --configure", flush=True)
+    print(f"  ログ: {log_path.parent}", flush=True)
     return record
 
 

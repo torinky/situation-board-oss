@@ -1230,10 +1230,10 @@ def classify_thread(thread: Thread, config: dict[str, Any], as_of: str) -> Threa
         thread.latest_received_at = None
         thread.latest_received_from = None
         thread.latest_received_excerpt = None
+    # addressed は「最新の受信メールが自分宛か」を表す。送信のみのスレッドは
+    # 自分宛ではないので null のままにする。送信先は last_to / last_cc を使う。
     addressed_message = thread.latest_received or last
     thread.addressed = _addressed(addressed_message, config)
-    if thread.addressed is None and last.is_from_me and last.to:
-        thread.addressed = "to"
     reply = reply_text(last, thread)
     thread.excerpt = _excerpt_text(reply)
     thread.reply_empty = not bool(reply.strip())
@@ -1441,6 +1441,34 @@ def classify_thread(thread: Thread, config: dict[str, Any], as_of: str) -> Threa
         and not thread.request_body
         and not pending
     )
+    # 回答候補にしなかった理由を残す。件名・本文・宛先は残さない。
+    # 同じ判定条件の順に書き、最初に当たった理由だけを採る。
+    if thread.answered_by_reply:
+        thread.answer_block_reason = None
+    elif last.is_from_me:
+        thread.answer_block_reason = "outbound_last"
+    elif not has_outbound:
+        thread.answer_block_reason = "no_outbound"
+    elif thread.addressed == "cc":
+        thread.answer_block_reason = "cc"
+    elif thread.addressed != "to":
+        thread.answer_block_reason = "not_to_me"
+    elif noise:
+        thread.answer_block_reason = "noise"
+    elif auto_reply:
+        thread.answer_block_reason = "auto_reply"
+    elif not reply.strip():
+        thread.answer_block_reason = "empty"
+    elif closing:
+        thread.answer_block_reason = "closing"
+    elif completion["blockers"]:
+        thread.answer_block_reason = "blocker"
+    elif thread.request_body:
+        thread.answer_block_reason = "request_body"
+    elif pending:
+        thread.answer_block_reason = "pending"
+    else:
+        thread.answer_block_reason = "unknown"
     thread.answer_source = "rule" if thread.answered_by_reply else None
     thread.answer_basis = first_sentence(reply) if thread.answered_by_reply else None
     thread.rule_answered = thread.answered_by_reply
@@ -1850,6 +1878,25 @@ def _thread_group_can_merge_groups(
     return True
 
 
+def _thread_group_is_simple_reply_pair(
+    left: list[MailMessage], right: list[MailMessage], config: dict[str, Any]
+) -> bool:
+    """1通の送信と1通の受信が、同じ話題でこの順に並ぶ組か。"""
+    if len(left) != 1 or len(right) != 1:
+        return False
+    left_out, left_in = _thread_group_directions(left, config)
+    right_out, right_in = _thread_group_directions(right, config)
+    if left_out and right_in and not left_in and not right_out:
+        outbound, inbound = left, right
+    elif right_out and left_in and not right_in and not left_out:
+        outbound, inbound = right, left
+    else:
+        return False
+    out_range = _thread_group_dt_range(outbound)
+    in_range = _thread_group_dt_range(inbound)
+    return bool(out_range and in_range and out_range[1] <= in_range[0])
+
+
 def _thread_group_can_merge_distinct_ids(
     left: list[MailMessage], right: list[MailMessage], config: dict[str, Any]
 ) -> bool:
@@ -1865,6 +1912,7 @@ def _thread_group_can_merge_distinct_ids(
         or _thread_group_has_reply_marker(right)
         or len(left) >= 2
         or len(right) >= 2
+        or _thread_group_is_simple_reply_pair(left, right, config)
     ):
         return False
     if not _thread_group_tickets_compatible(left, right):

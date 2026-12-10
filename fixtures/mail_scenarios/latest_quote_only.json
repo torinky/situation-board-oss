@@ -1,0 +1,66 @@
+{
+  "as_of": "2026-12-09T12:00:00+09:00",
+  "period": {"start": "2026-12-09T00:00:00+09:00", "end": "2026-12-09T12:00:00+09:00"},
+  "messages": [
+    {
+      "id": "quote-only-1",
+      "subject": "匿名の依頼 10008",
+      "sender_name": "顧客A",
+      "sender_email": "customer@example.invalid",
+      "to": ["me@example.invalid"],
+      "received_at": "2026-12-09T08:00:00+09:00",
+      "folder": "inbox",
+      "is_from_me": false,
+      "conversation_id": "conv-quote-only-1",
+      "body": "依頼1です。ご確認ください。"
+    },
+    {
+      "id": "quote-only-2",
+      "subject": "Re: 匿名の依頼 10008",
+      "sender_name": "顧客A",
+      "sender_email": "customer@example.invalid",
+      "to": ["me@example.invalid"],
+      "received_at": "2026-12-09T08:10:00+09:00",
+      "folder": "inbox",
+      "is_from_me": false,
+      "conversation_id": "conv-quote-only-1",
+      "body": "依頼2です。ご確認ください。"
+    },
+    {
+      "id": "quote-only-3",
+      "subject": "Re: 匿名の依頼 10008",
+      "sender_name": "顧客A",
+      "sender_email": "customer@example.invalid",
+      "to": ["me@example.invalid"],
+      "received_at": "2026-12-09T08:20:00+09:00",
+      "folder": "inbox",
+      "is_from_me": false,
+      "conversation_id": "conv-quote-only-1",
+      "body": "依頼3です。ご確認ください。"
+    },
+    {
+      "id": "quote-only-4",
+      "subject": "Re: 匿名の依頼 10008",
+      "sender_name": "顧客A",
+      "sender_email": "customer@example.invalid",
+      "to": ["me@example.invalid"],
+      "received_at": "2026-12-09T08:30:00+09:00",
+      "folder": "inbox",
+      "is_from_me": false,
+      "conversation_id": "conv-quote-only-1",
+      "body": "依頼4です。ご確認ください。"
+    },
+    {
+      "id": "quote-only-5",
+      "subject": "Re: 匿名の依頼 10008",
+      "sender_name": "顧客A",
+      "sender_email": "customer@example.invalid",
+      "to": ["me@example.invalid"],
+      "received_at": "2026-12-09T08:40:00+09:00",
+      "folder": "inbox",
+      "is_from_me": false,
+      "conversation_id": "conv-quote-only-1",
+      "body": "-----Original Message-----\nFrom: 顧客A\nSent: 2026-12-09 08:30\nTo: 自分\nSubject: 匿名の依頼 10008\n\n依頼4です。ご確認ください。"
+    }
+  ]
+}

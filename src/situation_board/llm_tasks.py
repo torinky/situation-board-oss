@@ -58,6 +58,44 @@ def _normalize_kind(raw: str, kinds: set[str]) -> str:
     return ""
 
 
+_REASON_FALLBACKS = {
+    "act": "自分の対応が必要。",
+    "wait": "相手の返信を待っている。",
+    "read": "読むだけでよい。",
+    "unknown": "判断できない。",
+}
+
+
+def _has_japanese(text: str) -> bool:
+    return bool(re.search(r"[\u3040-\u30ff\u3400-\u9fff\uff66-\uff9f]", text))
+
+
+def _display_reason(value: Any, fallback: str) -> str:
+    """画面に出す判断理由を日本語に保つ。
+
+    AI や分類キャッシュは `act`、`wait`、`read` などの分類 ID を
+    そのまま reason に入れることがある。日本語を含まない理由は採用せず、
+    ルールが作った日本語の理由へ戻す。
+    """
+    text = str(value or "").strip()[:120]
+    text = re.sub(
+        r"^(act|wait|read|unknown)\s*[:：\-–—]?\s*",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    ).strip()
+    if not text or not _has_japanese(text):
+        return fallback
+    return text
+
+
+def _reason_fallback(thread: Thread) -> str:
+    current = str(getattr(thread, "reason", "") or "").strip()
+    if _has_japanese(current):
+        return current
+    return _REASON_FALLBACKS.get(thread.category, "判断の理由を表示できない。")
+
+
 def _cfg(config: dict[str, Any]) -> dict[str, Any]:
     value = config.get("ai", {})
     return value if isinstance(value, dict) else {}
@@ -363,7 +401,7 @@ def _apply_classification(
                 else "完了・感謝の返信。返信は不要。"
             )
             if thread.closed_by_reply
-            else str(item.get("reason") or "")[:120] or thread.reason
+            else _display_reason(item.get("reason"), _reason_fallback(thread))
         )
         thread.evidence = evidence if evidence is not None else thread.evidence
         thread.effort_model = valid_effort_model(config, item.get("effort_model"))
@@ -873,7 +911,7 @@ def apply_classification_cache(
                 else "完了・感謝の返信。返信は不要。"
             )
             if thread.closed_by_reply
-            else str(entry.get("reason") or "")[:120] or thread.reason
+            else _display_reason(entry.get("reason"), _reason_fallback(thread))
         )
         evidence = entry.get("evidence")
         if isinstance(evidence, str) and evidence and evidence in thread.excerpt:

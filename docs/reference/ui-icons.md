@@ -118,3 +118,4 @@ superseded_by: null
 
 同じ意味に同じアイコンを使う。
 BRIEF と WEEK で別のアイコンを使わない。
+WEEK の「報告するなら3行」（`report_lines`）も同じ対応を使い、文字だけの `.sb-kind` を作らない。

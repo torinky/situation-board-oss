@@ -604,8 +604,8 @@ summary:focus-visible, button:focus-visible, select:focus-visible { outline: 2px
 details[open] > summary .sb-chevron,
 [aria-expanded="true"] > .sb-chevron { transform: rotate(180deg); }
 .sb-when-open { display: none; }
-details[open] .sb-when-open { display: inline; }
-details[open] .sb-when-closed { display: none; }
+details[open] > summary .sb-when-open { display: inline; }
+details[open] > summary .sb-when-closed { display: none; }
 
 .sb-caret {
   flex: none;
@@ -1784,6 +1784,27 @@ details[open] > .sb-fold-summary .sb-fold-caret { transform: rotate(180deg); }
 .sb-settings-section { margin: 0; padding: 0; border-top: 0; }
 .sb-settings-section h3 { margin: 0 0 0.3rem; font-size: 0.92rem; color: var(--sb-text); }
 .sb-settings-note { margin: 0 0 0.55rem; color: var(--sb-dim); font-size: 0.82rem; }
+.sb-settings-folders { margin: 0.5rem 0 0.8rem; padding: 0.6rem; border: 1px solid var(--sb-line); background: rgba(11, 18, 27, 0.35); }
+.sb-settings-folder-filter { width: 100%; margin-top: 0.5rem; }
+.sb-settings-folder-tools { align-items: center; }
+.sb-settings-folder-count { margin-right: auto; color: var(--sb-dim); font-size: 0.76rem; }
+.sb-settings-folder-list {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.25rem 0.6rem;
+  max-height: min(240px, 32vh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  margin-top: 0.5rem;
+  padding-right: 0.2rem;
+  scrollbar-width: thin;
+}
+@media (max-width: 720px) {
+  .sb-settings-folder-list { grid-template-columns: minmax(0, 1fr); }
+}
+.sb-settings-folder { display: flex; align-items: center; gap: 0.45rem; padding: 0.28rem 0.35rem; border: 1px solid transparent; font-size: 0.82rem; }
+.sb-settings-folder:hover { border-color: var(--sb-line); background: rgba(95, 212, 255, 0.04); }
+.sb-settings-folder input { flex: none; }
 .sb-settings-cats-preview { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 0.4rem; margin: 0.55rem 0 0.65rem; }
 .sb-settings-cat-preview { min-width: 0; padding: 0.5rem 0.55rem; border: 1px solid var(--sb-line); border-top: 2px solid var(--sb-cyan); background: rgba(11, 18, 27, 0.42); }
 .sb-settings-cat-preview h4 { margin: 0 0 0.15rem; font-size: 0.82rem; }

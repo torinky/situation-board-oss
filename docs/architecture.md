@@ -3,7 +3,7 @@ status: active
 type: architecture
 owner: torinky
 updated: 2026-12-09
-applies_to: v0.1.54
+applies_to: v0.1.72
 supersedes: []
 superseded_by: null
 ---
@@ -149,7 +149,7 @@ AI だけの完了は「AI 推定の完了」として `read` にし、`completi
 受信メールの並びは `ReceivedTime`、送信メールは `SentOn` を基準にする。
 最新の受信メールが自分宛で、そのスレッドに自分の送信があれば ACT に戻す。
 完了候補は自動で閉じず、カードのアニメーション付きの `完了候補` と操作ボタンで示す。
-回答だけが返ってきたスレッドは ACT に残し、`回答あり（完了候補）` を別の印で示す。
+回答だけが返ってきたスレッドは ACT に残し、`回答あり` を別の印で示す。
 どちらも自動で完了にしない。
 SPLIT は最新メールの位置を `n/N` で出し、空本文の話題を作らない。
 

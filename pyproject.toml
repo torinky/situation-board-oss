@@ -1,6 +1,6 @@
 [project]
 name = "situation-board"
-version = "0.1.54"
+version = "0.1.72"
 description = "Local situation dashboard for airgapped Windows clients"
 license = "Apache-2.0 OR MIT"
 requires-python = ">=3.10"
@@ -11,8 +11,8 @@ outlook = [
   "pywin32>=306; sys_platform == 'win32'",
   "outlook-mcp-server==0.1.1; sys_platform == 'win32'",
 ]
-# 開発機だけで使うブラウザ確認。配布物には含めない。
-# 版を固定し、更新時は `python -m playwright install chromium` をやり直す。
+# 髢狗匱讖溘□縺代〒菴ｿ縺・ヶ繝ｩ繧ｦ繧ｶ遒ｺ隱阪る・蟶・黄縺ｫ縺ｯ蜷ｫ繧√↑縺・・
+# 迚医ｒ蝗ｺ螳壹＠縲∵峩譁ｰ譎ゅ・ `python -m playwright install chromium` 繧偵ｄ繧顔峩縺吶・
 e2e = [
   "playwright==1.65.3",
 ]
@@ -26,5 +26,6 @@ line-length = 100
 target-version = "py310"
 
 [tool.ruff.lint]
-# 公開前に落とす穴だけを blocking にする。整形は別の段で行う。
+# 蜈ｬ髢句燕縺ｫ關ｽ縺ｨ縺咏ｩｴ縺縺代ｒ blocking 縺ｫ縺吶ｋ縲よ紛蠖｢縺ｯ蛻･縺ｮ谿ｵ縺ｧ陦後≧縲・
 select = ["E9", "F63", "F7", "F82"]
+

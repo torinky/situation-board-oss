@@ -35,6 +35,48 @@ class LauncherTest(unittest.TestCase):
         self.assertNotIn("token", text.lower())
         self.assertNotIn(str(Path.home()), text)
 
+    def test_record_window_writes_airgap_without_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            config = {"app": {"data_dir": str(home / "data")}}
+            with (
+                mock.patch.object(launcher.app_control, "record") as lifecycle,
+                mock.patch("situation_board.airgap_log.record") as airgap,
+                mock.patch("situation_board.browser.app_browser_name", return_value="edge"),
+            ):
+                launcher.record_window(
+                    home, "opened", "app", "0.1.55", config=config, mode="app"
+                )
+
+        lifecycle.assert_called_once()
+        args = airgap.call_args.args
+        self.assertEqual(args[0], config)
+        self.assertEqual(args[1], "airgap.window")
+        self.assertEqual(args[2], "ok")
+        self.assertEqual(args[4]["mode"], "app")
+        self.assertEqual(args[4]["browser"], "edge")
+        self.assertNotIn(str(home), json.dumps(args[4], ensure_ascii=False))
+
+    def test_record_window_closed_does_not_overwrite_airgap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            with (
+                mock.patch.object(launcher.app_control, "record"),
+                mock.patch("situation_board.airgap_log.record") as airgap,
+            ):
+                launcher.record_window(
+                    home, "closed", "window_closed", "0.1.55", config={}
+                )
+        airgap.assert_not_called()
+
+    def test_record_airgap_window_failure_uses_reason(self):
+        with mock.patch("situation_board.airgap_log.record") as airgap:
+            launcher.record_airgap_window({}, "none")
+        args = airgap.call_args.args
+        self.assertEqual(args[2], "fail")
+        self.assertEqual(args[3], "app_window_failed")
+        self.assertEqual(args[4]["browser"], "none")
+
     def test_browser_defaults_to_enabled(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)

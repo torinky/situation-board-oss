@@ -24,7 +24,7 @@ class AirgapLogTest(unittest.TestCase):
         self.config = _config(self.root)
         (self.root / "site").mkdir(parents=True)
         (self.root / "runtime.json").write_text(
-            json.dumps({"profile": "standalone", "source": "bundled"}),
+            json.dumps({"profile": "standalone", "source": "bundled", "python_mode": "copied"}),
             encoding="utf-8",
         )
 
@@ -100,6 +100,7 @@ class AirgapLogTest(unittest.TestCase):
         env = airgap_log.environment(self.config)
         self.assertEqual(env["profile"], "standalone")
         self.assertEqual(env["runtime"], "embedded")
+        self.assertEqual(env["python_mode"], "copied")
         self.assertIn(env["os"]["arch"], {"32", "64"})
         self.assertNotIn("path", env)
 

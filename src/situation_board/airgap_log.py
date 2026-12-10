@@ -193,12 +193,21 @@ def _features() -> dict[str, Any]:
     }
 
 
+def _python_mode(home: Path | None) -> str | None:
+    """同梱 Python を複写したか、既存を再利用したか。古い記録では None。"""
+    if home is None:
+        return None
+    mode = str(_read_json_file(home / "runtime.json").get("python_mode") or "").strip()
+    return mode if mode in {"copied", "reused", "shared"} else None
+
+
 def environment_for_home(home: Path | None) -> dict[str, Any]:
     profile, runtime = _profile_runtime(home)
     return {
         "app_version": __version__,
         "profile": profile,
         "runtime": runtime,
+        "python_mode": _python_mode(home),
         "os": _os_info(),
         "features": _features(),
     }

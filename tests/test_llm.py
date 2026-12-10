@@ -1776,6 +1776,25 @@ class DirectionGuardAndClassificationContextTest(unittest.TestCase):
         self.assertIn("共有", thread.tags)
         self.assertNotIn("要返信", thread.tags)
 
+    def test_english_ai_reason_is_replaced_with_japanese_rule_reason(self):
+        thread = self._outbound_thread("read", body="明日の会議は10時からです。")
+        item = {"id": "t1", "category": "read", "reason": "read"}
+        _apply_classification(LLMClient({}), [item], [thread], {})
+        self.assertEqual(thread.category, "read")
+        self.assertNotEqual(thread.reason, "read")
+        self.assertIn("読む", thread.reason)
+
+    def test_english_cached_reason_is_replaced_with_japanese_rule_reason(self):
+        thread = self._outbound_thread("read", body="明日の会議は10時からです。")
+        thread.reason = "共有のみ。"
+        config = {"identity": {"me_emails": ["me@example.invalid"]}}
+        version = LLMClient(config).prompt_version("classify")
+        entry = classification_entry(thread, version, config)
+        entry["reason"] = "waiting for reply"
+        applied = apply_classification_cache([thread], {"t1": entry}, config)
+        self.assertEqual(applied, ["t1"])
+        self.assertEqual(thread.reason, "共有のみ。")
+
     def test_ai_wait_on_my_sent_promise_is_forced_to_act(self):
         thread = self._outbound_thread("wait", body="明日送ります。")
         item = {"id": "t1", "category": "wait", "tags": ["返信待ち"]}

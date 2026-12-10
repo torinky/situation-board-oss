@@ -363,7 +363,8 @@ class FixtureConsistencyTest(unittest.TestCase):
 class MockCompletionCandidateTest(unittest.TestCase):
     def test_mock_js_shows_answer_and_completion_candidates(self):
         text = (ROOT / "mock" / "sb.js").read_text(encoding="utf-8")
-        self.assertIn("回答あり（完了候補）", text)
+        self.assertIn("'回答あり'", text)
+        self.assertNotIn("回答あり（完了候補）", text)
         self.assertIn("完了候補", text)
         self.assertIn("aria-label", text)
         self.assertIn("is-answer-chip", text)

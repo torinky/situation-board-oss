@@ -18,6 +18,10 @@
 | `docs_check.py` | 文書のリンク、frontmatter、長さを検査する | 開発環境 |
 | `check_windows_constraints.py` | Windows でだけ壊れる書き方を検査する | 開発環境 |
 | `retro_evidence.py` | 振り返りの証拠を集める | 開発環境 |
+| `issue_audit.py` | GitHub の issue と git log を突き合わせ、チェックボックスと進捗の反映漏れを一覧にする | 開発環境 |
+| `e2e_setup.py` | 実配布 zip を一時領域へ展開し、`install.cmd` と `setup.cmd` を cmd.exe から実行して導入結果を確かめる | 配布前の Windows |
+| `e2e_update.py` | 実配布 zip を2版作り、1版目を導入して `update.cmd` の成功、同版、失敗、戻すところを cmd.exe から確かめる | 配布前の Windows |
+| `e2e_mail_scenarios.py` | 匿名のメール列で、取得、スレッド、分類、回答候補、非表示の診断ログまでを通す | 分類の変更時 |
 | `probe_endpoints.py` | AI と埋め込みの到達性を確認する | 開発環境 |
 
 配布 zip の中の `install.cmd`、`setup.cmd`、`install.py` は `packaging/` にある。

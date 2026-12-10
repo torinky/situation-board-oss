@@ -44,6 +44,19 @@ def find_app_browser() -> Path | None:
     return None
 
 
+def app_browser_name(browser: Path | None = None) -> str | None:
+    """アプリウィンドウに使うブラウザ名を返す。ログ用で、パスは返さない。"""
+    found = browser or find_app_browser()
+    if found is None:
+        return None
+    name = found.name.lower()
+    if name.startswith("msedge"):
+        return "edge"
+    if name.startswith("chrome"):
+        return "chrome"
+    return None
+
+
 def app_window_args(browser: Path, url: str, user_data_dir: Path) -> list[str]:
     """アプリウィンドウ用の引数を返す。URL は引数にだけ置く。"""
     return [

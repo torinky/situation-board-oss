@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import shutil
 import tempfile
 import unittest
 import zipfile
@@ -63,7 +64,14 @@ def make_package(
     return latest, archive, data
 
 
-def make_home(base: Path, version: str, profile: str = "client-setup", manifest: Path | None = None) -> Path:
+def make_home(
+    base: Path,
+    version: str,
+    profile: str = "client-setup",
+    manifest: Path | None = None,
+    *,
+    unset_manifest: bool = False,
+) -> Path:
     home = base / "home"
     (home / "releases" / version).mkdir(parents=True)
     (home / "site").mkdir(parents=True)
@@ -73,9 +81,33 @@ def make_home(base: Path, version: str, profile: str = "client-setup", manifest:
         json.dumps({"profile": profile, "source": "bundled" if profile == "standalone" else "client-setup"}),
         encoding="utf-8",
     )
-    config = {"update": {"manifest": str(manifest or (base / "latest.json"))}}
+    update: dict[str, str] = {}
+    if not unset_manifest:
+        update["manifest"] = str(manifest or (base / "latest.json"))
+    config = {"update": update}
     (home / "site" / "config.json").write_text(json.dumps(config), encoding="utf-8")
     return home
+
+
+def attach_app(home: Path, version: str) -> None:
+    """airgap ログを書けるよう、導入済み app のパッケージを置く。"""
+    source = home / "releases" / version / "app" / "src"
+    source.mkdir(parents=True)
+    shutil.copytree(
+        ROOT / "src" / "situation_board",
+        source / "situation_board",
+        ignore=shutil.ignore_patterns("__pycache__"),
+    )
+
+
+def only_update_log(test: unittest.TestCase, home: Path) -> dict:
+    logs = list((home / "logs").glob("update-*.json"))
+    test.assertEqual(len(logs), 1)
+    return json.loads(logs[0].read_text(encoding="utf-8"))
+
+
+def airgap_latest(home: Path) -> dict:
+    return json.loads((home / "logs" / "airgap-latest.json").read_text(encoding="utf-8"))
 
 
 def fake_installer(written: list[dict] | None = None, error: Exception | None = None):
@@ -170,6 +202,72 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(record["reason"], "same_version")
         self.assertEqual(called, [])
         self.assertEqual((home / "current.txt").read_text(encoding="utf-8").strip(), "1.0.0")
+
+    def assert_manifest_failure(self, home: Path, *, reason: str, message_part: str) -> dict:
+        with self.assertRaises(update.UpdateError) as ctx:
+            update.run(home, yes=True, install_runner=fake_installer())
+        self.assertEqual(ctx.exception.reason, reason)
+        self.assertIn(message_part, ctx.exception.message)
+        self.assertNotIn(str(self.base), ctx.exception.message)
+        self.assertEqual((home / "current.txt").read_text(encoding="utf-8").strip(), "1.0.0")
+        log = only_update_log(self, home)
+        self.assertEqual(log["result"], "fail")
+        self.assertEqual(log["reason"], reason)
+        self.assertTrue(log["current_unchanged"])
+        self.assertNotIn(str(self.base), json.dumps(log, ensure_ascii=False))
+        latest = airgap_latest(home)
+        self.assertEqual(latest["last_update"]["reason"], reason)
+        self.assertIs(latest["checks"]["update_ok"], False)
+        self.assertIsNone(latest["checks"]["rollback_ok"])
+        self.assertNotIn(str(self.base), json.dumps(latest, ensure_ascii=False))
+        return log
+
+    def test_manifest_unset_is_logged(self):
+        home = make_home(self.base, "1.0.0", unset_manifest=True)
+        attach_app(home, "1.0.0")
+        self.assert_manifest_failure(
+            home,
+            reason="manifest_missing",
+            message_part="update.manifest",
+        )
+
+    def test_manifest_file_missing_is_logged(self):
+        home = make_home(self.base, "1.0.0", manifest=self.base / "share" / "latest.json")
+        attach_app(home, "1.0.0")
+        self.assert_manifest_failure(
+            home,
+            reason="manifest_missing",
+            message_part="見つかりません: latest.json",
+        )
+
+    def test_manifest_unreadable_is_logged(self):
+        latest, _, _ = make_package(self.base, "1.0.1")
+        home = make_home(self.base, "1.0.0", manifest=latest)
+        attach_app(home, "1.0.0")
+        real_read = Path.read_bytes
+
+        def read_bytes(path: Path) -> bytes:
+            if path == latest:
+                raise PermissionError(13, "denied")
+            return real_read(path)
+
+        with mock.patch.object(Path, "read_bytes", read_bytes):
+            self.assert_manifest_failure(
+                home,
+                reason="manifest_unreachable",
+                message_part="読み取り権限",
+            )
+
+    def test_manifest_invalid_json_is_logged(self):
+        latest = self.base / "latest.json"
+        latest.write_text("{", encoding="utf-8")
+        home = make_home(self.base, "1.0.0", manifest=latest)
+        attach_app(home, "1.0.0")
+        self.assert_manifest_failure(
+            home,
+            reason="manifest_invalid",
+            message_part="JSON",
+        )
 
     def test_archive_hash_mismatch(self):
         latest, _, data = make_package(self.base, "1.0.1")

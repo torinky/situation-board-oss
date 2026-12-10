@@ -193,8 +193,17 @@ def ensure_logs(config: dict[str, Any]) -> Path:
     path = logs_dir(config)
     path.mkdir(parents=True, exist_ok=True)
     readme = path / "README.txt"
-    if not readme.is_file():
-        readme.write_text(readme_text(config, first_run=False), encoding="utf-8")
+    text = readme_text(config, first_run=False)
+    try:
+        current = readme.read_text(encoding="utf-8") if readme.is_file() else ""
+    except OSError:
+        current = ""
+    # 版が上がったら README も更新する。古い版の説明を残さない。
+    if current != text:
+        try:
+            readme.write_text(text, encoding="utf-8")
+        except OSError:
+            pass
     logger = logging.getLogger(LOGGER_NAME)
     logger.setLevel(logging.INFO)
     target = path / "app.log"

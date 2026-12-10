@@ -127,6 +127,8 @@ class Thread:
     answered_by_reply: bool = False
     answer_source: str | None = None
     answer_basis: str | None = None
+    # 回答候補にしなかった理由コード。診断ログだけに出す。
+    answer_block_reason: str | None = None
     ticket_refs: list[str] = field(default_factory=list)
     decided_by: str = "rule"
     confidence: str | None = None

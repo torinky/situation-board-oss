@@ -56,22 +56,47 @@ def _read_current(home: Path) -> str | None:
 def _read_latest(path: Path) -> tuple[dict[str, Any], str]:
     try:
         raw = path.read_bytes()
+    except FileNotFoundError as exc:
+        raise UpdateError(
+            "manifest_missing",
+            f"更新マニフェストが見つかりません: {path.name}。"
+            "共有フォルダに接続できるか、`update.manifest` の場所を確認してください。",
+        ) from exc
     except OSError as exc:
-        raise UpdateError("manifest_missing", f"更新マニフェストを読めません: {path.name}") from exc
+        raise UpdateError(
+            "manifest_unreachable",
+            f"更新マニフェストを読めません: {path.name}。"
+            "共有フォルダに接続できるか、読み取り権限を確認してください。",
+        ) from exc
     digest = _sha256_bytes(raw)
     try:
         data = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise UpdateError("manifest_invalid", "更新マニフェストが JSON ではありません。") from exc
+        raise UpdateError(
+            "manifest_invalid",
+            f"更新マニフェストが JSON ではありません: {path.name}。配布担当に連絡してください。",
+        ) from exc
     if not isinstance(data, dict):
-        raise UpdateError("manifest_invalid", "更新マニフェストの形式が不正です。")
+        raise UpdateError(
+            "manifest_invalid",
+            f"更新マニフェストの形式が不正です: {path.name}。配布担当に連絡してください。",
+        )
     if data.get("schema_version") != SCHEMA_VERSION:
-        raise UpdateError("manifest_schema", "更新マニフェストの版が対応していません。")
+        raise UpdateError(
+            "manifest_schema",
+            f"更新マニフェストの版が対応していません: {path.name}。アプリの版を確認してください。",
+        )
     if str(data.get("package") or "") != PACKAGE_NAME:
-        raise UpdateError("manifest_package", "更新マニフェストの package が違います。")
+        raise UpdateError(
+            "manifest_package",
+            f"更新マニフェストの package が違います: {path.name}。配布担当に連絡してください。",
+        )
     version = str(data.get("version") or "")
     if not install.VERSION_RE.match(version):
-        raise UpdateError("manifest_version", "更新マニフェストの版数が不正です。")
+        raise UpdateError(
+            "manifest_version",
+            f"更新マニフェストの版数が不正です: {path.name}。配布担当に連絡してください。",
+        )
     return data, digest
 
 
@@ -117,12 +142,20 @@ def _manifest_path(home: Path, explicit: str | None) -> Path:
         try:
             config = json.loads(config_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
-            raise UpdateError("manifest_missing", "更新マニフェストの場所が設定されていません。") from exc
+            raise UpdateError(
+                "manifest_missing",
+                "更新マニフェストの場所が設定されていません。"
+                "`site\\config.json` の `update.manifest` に `latest.json` の場所を設定してください。",
+            ) from exc
         update = config.get("update") if isinstance(config, dict) else None
         if isinstance(update, dict):
             raw = str(update.get("manifest") or "").strip()
     if not raw:
-        raise UpdateError("manifest_missing", "更新マニフェストの場所が設定されていません。")
+        raise UpdateError(
+            "manifest_missing",
+            "更新マニフェストの場所が設定されていません。"
+            "`site\\config.json` の `update.manifest` に `latest.json` の場所を設定してください。",
+        )
     expanded = os.path.expandvars(os.path.expanduser(raw))
     path = Path(expanded)
     if not path.is_absolute():
@@ -291,6 +324,11 @@ def run(
     try:
         latest_path = _manifest_path(home, manifest)
         data, manifest_digest = _read_latest(latest_path)
+    except UpdateError as exc:
+        # マニフェストを読む段階の失敗も、更新の1回として残す。
+        _fail(home, record, exc.reason, exc.message)
+
+    try:
         version = str(data.get("version") or "")
         profile = _installed_profile(home, current)
         record.update(

@@ -43,8 +43,9 @@ COM の呼び出しを切り出し、出典とライセンスを明記する。�
 | 送信済みアイテム | 有効 | `GetDefaultFolder(5)` |
 | 下書き | 無効 | 送信前の内容は機密。必要なら後で |
 | 削除済み | 無効 | 対象外 |
-| アーカイブ | 無効 | 必要なら設定で追加 |
-| 共有メールボックス | 未確認 | 権限がある場合だけ |
+| 仕分け先のサブフォルダ | `all` のとき有効 | 既定メールボックスのルートから再帰的に読む |
+| アーカイブ | `all` のとき有効 | 既定メールボックス配下だけ |
+| 共有メールボックス | 未確認 | 権限がある場合だけ。`all` でも自動では広げない |
 | パブリックフォルダ | 無効 | 対象外 |
 
 フォルダ名は日本語表示で変わる。
@@ -54,9 +55,36 @@ COM の呼び出しを切り出し、出典とライセンスを明記する。�
 `folder_name`、`folder_path` として保持する。`folder` の役割（`inbox` / `sent`）は
 取得の互換のために残す。フォルダ名とパスは表示用のメタデータであり、ログには残さない。
 
-読むフォルダは `sources.outlook.folders` の役割で指定する。受け付けるのは `inbox` と `sent` だけである。
-未対応の役割は読まず、監査の `scope.unsupported` に数える。設定が無いときは両方を読む。
-サブフォルダは自動で広げない。共有メールボックスも自動で広げない。
+読むフォルダは `sources.outlook.folders` の役割で指定する。
+受け付けるのは `inbox`、`sent`、`all` である。
+セットアップと更新は `sources.outlook.folders` に `["all"]` を書く。
+設定が無いときのフォールバックは `inbox` と `sent` を読む。
+`all` は既定メールボックスのルートから、サブフォルダを再帰的に読む。
+仕分けルールで返信をサブフォルダへ移している場合も、`all` で読む。
+`all` と `inbox` を同時に指定しても、同じフォルダは一度だけ読む。
+未対応の役割は読まず、監査の `scope.unsupported` に数える。
+共有メールボックスとパブリックフォルダは、`all` でも自動では広げない。
+`all` 以外では、これまでどおりサブフォルダを自動で広げない。
+
+設定画面の「取得するフォルダ」で、フォルダを単位に選べる。
+選んだパスは `sources.outlook.folder_paths` に保存し、空なら `folders` の役割どおりに読む。
+初回は `sources.outlook.folder_setup_done` が `false` のため、起動後に設定画面を開く。
+設定を保存すると `true` になる。
+
+`all` は全フォルダを一度に読まない。
+受信トレイと送信済みを先に読み、残りは次の回へ送る。
+1回の取得は `collect_budget_seconds`（既定80秒）で区切り、1フォルダは
+`folder_time_budget_seconds`（既定20秒）で区切る。
+時間切れのフォルダは `cap_reason=time` として監査に残し、次の位置から再開する。
+再開位置は `data/outlook-collect-cursor.json` に件数と位置だけを保存する。
+削除済み、迷惑メール、同期の問題、RSS、下書きなどの既定フォルダは
+`skip_system_folders`（既定 `true`）で飛ばす。
+仕分け先のサブフォルダは飛ばさない。
+
+送信済みから仕分けで移したメールは、フォルダの役割が `sent` でなくなる。
+そのため、送信者アドレスが `identity.me_emails` と一致するとき、
+または送信者名が `identity.me_names` と一致するときは、自分の送信として扱う。
+どちらも一致しないときは、フォルダの役割が `sent` なら自分の送信として扱う。
 
 ### 4.1 抽出の監査
 
@@ -64,8 +92,8 @@ COM の呼び出しを切り出し、出典とライセンスを明記する。�
 
 | 項目 | 意味 |
 |---|---|
-| `window_days` | このフォルダを読んだ日数。受信と送信で別に決める |
-| `max_items` | このフォルダで採用する件数の上限。受信と送信で別に決める |
+| `window_days` | このフォルダを読んだ日数。受信、送信、その他で決める |
+| `max_items` | このフォルダで採用する件数の上限。受信、送信、その他で決める |
 | `max_scanned` | このフォルダで走査する件数の上限。メール以外と除外も数える |
 | `total` | `Restrict` の前の `folder.Items.Count`。取れなければ `null` |
 | `restricted` | `Restrict` の後の件数。取れなければ `null` |
@@ -73,7 +101,7 @@ COM の呼び出しを切り出し、出典とライセンスを明記する。�
 | `scanned` | 走査した件数。メール以外と除外を含む。`max_scanned` で止まる |
 | `kept` | このフォルダで採用した件数。メール以外と除外は数えない |
 | `cap_hit` | 上限で止まり、まだ次の項目が残っているか。ちょうど上限の件数で終わったときは `false` |
-| `cap_reason` | 止まった理由。`kept`、`scan`、`none` のどれか |
+| `cap_reason` | 止まった理由。`kept`、`scan`、`time`、`none` のどれか |
 | `non_mail` | `Class` が 43 以外だった件数 |
 | `sensitivity` | `exclude_sensitivity` で外した件数 |
 | `item_error` | 1件の読み取りで例外になった件数 |
@@ -81,7 +109,9 @@ COM の呼び出しを切り出し、出典とライセンスを明記する。�
 | `missing_conversation_id` | 採用したが `ConversationID` が空だった件数 |
 | `missing_body` | 採用したが本文の抜粋が空だった件数。本文の抽出が無効（`body_excerpt_chars` が 0）のときは `null` |
 | `duplicates` | 同じメッセージ ID をこのフォルダで二度見た件数。2件目は足さない |
-| `sort_skipped` | `Sort` に失敗したか |
+| `sort_skipped` | `Sort` を省いたか。件数が多い、または `Sort` に失敗したとき |
+| `time_capped` | 1フォルダの時間上限で止めたか |
+| `elapsed_ms` | このフォルダの処理時間（ミリ秒） |
 
 本文が空なのは、機密区分で本文を読まないときもある。
 その場合も `missing_body` に数え、0 と偽らない。
@@ -92,32 +122,34 @@ COM の呼び出しを切り出し、出典とライセンスを明記する。�
 
 監査の `scope` は、宣言した役割 `declared`、実際に読んだ役割 `read`、読まなかった役割
 `unsupported` を持つ。`window_days_by_role` は、読んだ役割ごとの日数を持つ。
-監査は `view.json` の `sources` の `mail` に載せ、診断ログには `path_hash` と件数だけを残す。設計は ADR-0119 と ADR-0123 にある。
+`collect` は、今回の開始位置 `offset`、次回の開始位置 `next_offset`、
+全体のフォルダ数 `total_folders`、処理した数 `processed`、次回へ送った数 `deferred`、
+途中で終わったか `partial` を持つ。
+監査は `view.json` の `sources` の `mail` に載せ、診断ログには `path_hash` と件数だけを残す。設計は ADR-0119、ADR-0123、ADR-0148 にある。
 
 ## 5. 取得の流れ
 
 1. `Outlook.Application` を Dispatch する。
 2. `GetNamespace("MAPI")` を取る。
-3. `sources.outlook.folders` の役割のうち、`inbox` と `sent` だけを取る。
+3. `sources.outlook.folders` の役割のうち、`inbox`、`sent`、`all` を取る。
+   `all` のときは既定メールボックスのルートからサブフォルダを再帰的に取る。
+   同じ EntryID のフォルダは一度だけ読む。受信トレイと送信済みを先に並べる。
 4. 受信と送信で別々の日数を使い、それぞれの cutoff を決める。
-5. `Items.Sort("[ReceivedTime]", True)` で新しい順に並べる。
-6. `GetFirst` / `GetNext` で cutoff まで読む。上限で止める。
-7. メール以外（会議招待、配信レポート）は `Class` で分ける。
-8. メタデータを読む。本文はまだ読まない。
-9. 変更があったスレッドだけ、後で本文の抜粋を読む。
-10. フォルダごとの監査（件数、除外、重複、取得できなかった項目）をまとめる。
-11. SQLite に upsert する。
+5. 前回の再開位置から読み、1回の時間上限で区切る。
+6. `Items.Restrict` で cutoff まで絞り、`Items.Sort("[ReceivedTime]", True)` で
+   新しい順に並べる。件数が多いフォルダは `Sort` を省く。
+7. `GetFirst` / `GetNext` で cutoff まで読む。フォルダの時間上限で止める。
+8. メール以外（会議招待、配信レポート）は `Class` で分ける。
+9. メタデータを読む。本文はまだ読まない。
+10. 変更があったスレッドだけ、後で本文の抜粋を読む。
+11. フォルダごとの監査（件数、除外、重複、取得できなかった項目）をまとめる。
+12. SQLite に upsert する。
 
 **日付フィルタの注意。**
 `Restrict` の日付書式はロケールに依存する。
-最初は `Sort` と cutoff の比較で実装し、`Restrict` は使わない。
-件数が多い場合は、日付でページを切り、同じ方法で読む。
-
-**更新の取得。**
-受信は受信の cutoff、送信は送信の cutoff 以降のものに加えて、
-`LastModificationTime` が cutoff 以降のものも取得する。
-後から付けたフラグの期限を反映するためである。
-`LastModificationTime` の絞り込みが失敗したときは、従来どおり受信時刻と送信時刻だけで取得する。
+まず受信日時または送信日時だけで絞る。これで失敗したときだけ
+`LastModificationTime` も含める。大きいフォルダで OR を使うと索引が効かず、
+時間切れになるためである。
 
 **取得の日数。**
 受信は `sources.outlook.overlap_days`（既定7日）を使う。
@@ -175,6 +207,10 @@ SMTP は `0x39FE001F`、`GetExchangeUser().PrimarySmtpAddress`、`Address`、`Na
 本文は、変更があったスレッドの上位N件だけ読む。
 
 - `item.Body`（プレーンテキスト）を使う。`HTMLBody` は使わない。
+- `item.Body` はメッセージ本文である。返信の引用に現れる `From:` などの見出しも、
+  Outlook が本文へ入れた文字列として `Body` に含まれる。
+  転送ヘッダ `PR_TRANSPORT_MESSAGE_HEADERS` とは別に扱う。
+- `Subject` は本文ではない。回答本文の切り出しに使わない。
 - 引用、署名、区切り線を簡易に除去する。
 - 1件あたり2,000文字まで。スレッドあたり最新3件まで。
 - 保存するのは抜粋だけ。全文は保存しない。
@@ -221,7 +257,7 @@ SMTP は `0x39FE001F`、`GetExchangeUser().PrimarySmtpAddress`、`Address`、`Na
 
 ### 7.3 返信ヘッダ
 
-`In-Reply-To`、`References`、`ConversationIndex` は `PropertyAccessor`、`List-Id`、`Auto-Submitted`、`Precedence` は転送ヘッダ `0x007D001F` から読む。取れない項目があっても取得は止めない。4つのタグの読み取りは Windows 実機で未確認である。
+`In-Reply-To`、`References`、`ConversationIndex` は `PropertyAccessor`、`List-Id`、`Auto-Submitted`、`Precedence` は転送ヘッダ `0x007D001F` から読む。取れない項目があっても取得は止めない。タグの仕様は Microsoft Learn で確認済みである。Windows 実機での読み取り結果は未確認である。
 `In-Reply-To` と `References` は山括弧を外し、`InternetMessageID` と同じ SHA-1 の先頭16文字にする。山括弧の有無はハッシュの前にならす。`References` は RFC の古い順を反転し、新しい順に最大20件を保存する。
 `ConversationIndex` と `List-Id` もハッシュだけを保存する。`Auto-Submitted` は `no` 以外を真、`Precedence` は `bulk`、`list`、`junk` を一括配信とする。転送ヘッダの名前とコロンは ASCII だけを区切りにする。
 `Fwd:`、`FW:`、`転送:` で始まる件名は転送として記録する。転送の判定は件名だけの推定である。生のヘッダは保存もログも画面も出さない。
@@ -370,8 +406,30 @@ fixture を出すのは `mode=dummy` か `--dummy` のときだけである。
 `com_timeout` の制限時間は `sources.outlook.timeout_seconds`（既定120秒）で決める。
 ワーカーは `progress.jsonl` に段階、フォルダ、走査件数、経過ミリ秒を残す。
 時間切れのときは、その最後の記録を `collect_error` に残す。
+全フォルダ取得は `collect_budget_seconds` と `folder_time_budget_seconds` で先に区切る。
 Outlook のコレクションは、全件を `Sort` してから `Restrict` しない。
 期間で絞ってから並べる。全件の並べ替えは、大きいメールボックスで時間切れの原因になる。
+期間で絞った後も件数が多いフォルダは `Sort` を省く。
+
+## 12.1 検索用の保管
+
+表示窓の外のメールは、`data/mail-archive.sqlite3` に別に保管する。
+保管は表示用の取得とは別のスレッドで、少しずつ進める。
+
+| 項目 | 意味 |
+|---|---|
+| `archive_message` | メッセージ ID を主キーにした本文とヘッダ |
+| `archive_fts` | 件名、本文、送信者、宛先、フォルダの FTS5 |
+| `archive_cursor` | フォルダ位置とフォルダ内の位置 |
+
+- 件数の上限は置かない。
+- 1回の処理は `sources.outlook.archive_budget_seconds`（既定80秒）で区切る。
+- フォルダ位置とフォルダ内の位置を保存し、次回はその位置から読む。
+- 50件ごとに DB へ書く。同じ ID は上書きする。
+- アーカイブ、削除済み、迷惑メール、同期の問題、RSS、下書きは除く。
+- 本文は最大50,000文字。ログには件数と時間だけを残す。
+- 検索結果の種類は `mail_archive`。表示用の枠には混ぜない。
+- 保管メールは Outlook を読み取り専用で開く。アプリ内の全文表示は未実装。
 
 ## 13. テスト
 

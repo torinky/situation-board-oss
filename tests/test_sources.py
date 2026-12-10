@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -126,6 +127,173 @@ class WorkerPayloadTest(unittest.TestCase):
     def test_folder_roles_default_to_both(self):
         payload = sources._worker_payload({"sources": {"outlook": {}}})
         self.assertEqual(payload["folders"], ["inbox", "sent"])
+
+    def test_incremental_collect_settings_are_passed(self):
+        payload = sources._worker_payload(
+            {
+                "sources": {
+                    "outlook": {
+                        "other_max_items": 120,
+                        "folder_time_budget_seconds": 15,
+                        "collect_budget_seconds": 60,
+                        "skip_system_folders": False,
+                    }
+                }
+            }
+        )
+        self.assertEqual(payload["other_max_items"], 120)
+        self.assertEqual(payload["folder_time_budget_seconds"], 15)
+        self.assertEqual(payload["collect_budget_seconds"], 60)
+        self.assertFalse(payload["skip_system_folders"])
+
+    def test_incremental_collect_settings_have_safe_defaults(self):
+        payload = sources._worker_payload({"sources": {"outlook": {"folders": ["all"]}}})
+        self.assertEqual(payload["other_max_items"], 200)
+        self.assertEqual(payload["folder_time_budget_seconds"], 20)
+        self.assertEqual(payload["collect_budget_seconds"], 80)
+        self.assertTrue(payload["skip_system_folders"])
+
+    def test_selected_folder_paths_are_passed_to_worker(self):
+        payload = sources._worker_payload(
+            {
+                "sources": {
+                    "outlook": {
+                        "folders": ["all"],
+                        "folder_paths": ["受信トレイ/顧客A", "送信済み"],
+                    }
+                }
+            }
+        )
+        self.assertEqual(
+            payload["folder_paths"], ["受信トレイ/顧客A", "送信済み"]
+        )
+
+    def test_all_folders_and_identity_are_passed_to_worker(self):
+        payload = sources._worker_payload(
+            {
+                "identity": {
+                    "me_emails": ["Me@Example.Invalid"],
+                    "me_names": ["自分"],
+                },
+                "sources": {"outlook": {"folders": ["all"]}},
+            }
+        )
+        self.assertEqual(payload["folders"], ["all"])
+        self.assertEqual(payload["me_emails"], ["me@example.invalid"])
+        self.assertEqual(payload["me_names"], ["自分"])
+
+
+class FolderListTest(unittest.TestCase):
+    def test_folder_list_parses_names_and_paths(self):
+        response = json.dumps(
+            {
+                "ok": True,
+                "folders": [
+                    {"path": "Inbox/CustomerA", "name": "CustomerA", "role": "other"},
+                    {"path": "Inbox", "name": "Inbox", "role": "inbox"},
+                ],
+            }
+        )
+        with mock.patch.object(sources, "is_windows", return_value=True), mock.patch.object(
+            sources, "_run_worker", return_value=(0, response, "")
+        ):
+            folders = sources.list_folders({"sources": {"outlook": {}}})
+        self.assertEqual(
+            folders,
+            [
+                {"path": "Inbox/CustomerA", "name": "CustomerA", "role": "other"},
+                {"path": "Inbox", "name": "Inbox", "role": "inbox"},
+            ],
+        )
+
+
+class CollectCursorTest(unittest.TestCase):
+    def test_cursor_round_trip_stores_only_position(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = {"app": {"data_dir": tmp}}
+            sources._save_collect_cursor(config, offset=7, total=20, partial=True)
+            self.assertEqual(
+                sources._load_collect_cursor(config),
+                {"offset": 7, "total": 20},
+            )
+            text = sources._collect_cursor_path(config).read_text(encoding="utf-8")
+            self.assertNotIn("subject", text)
+            self.assertNotIn("body", text)
+
+    def test_broken_cursor_starts_from_zero(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = {"app": {"data_dir": tmp}}
+            path = sources._collect_cursor_path(config)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("not json", encoding="utf-8")
+            self.assertEqual(
+                sources._load_collect_cursor(config),
+                {"offset": 0, "total": 0},
+            )
+
+
+class DummyMessageFixtureTest(unittest.TestCase):
+    def test_messages_keep_reply_headers_and_direction(self):
+        data = {
+            "as_of": "2026-12-09T12:00:00+09:00",
+            "messages": [
+                {
+                    "id": "m1",
+                    "subject": "匿名の依頼 10001",
+                    "sender_name": "自分",
+                    "sender_email": "me@example.invalid",
+                    "to": ["顧客A <customer@example.invalid>"],
+                    "sent_at": "2026-12-09T09:00:00+09:00",
+                    "folder": "sent",
+                    "is_from_me": True,
+                    "conversation_id": "conv-1",
+                    "internet_message_id_hash": "hash-1",
+                    "body": "ご対応をお願いします。",
+                },
+                {
+                    "id": "m2",
+                    "subject": "Re: 匿名の依頼 10001",
+                    "sender_name": "顧客A",
+                    "sender_email": "customer@example.invalid",
+                    "to": ["me@example.invalid"],
+                    "received_at": "2026-12-09T10:00:00+09:00",
+                    "folder": "inbox",
+                    "is_from_me": False,
+                    "conversation_id": "conv-1",
+                    "in_reply_to_hash": "hash-1",
+                    "references_hashes": ["hash-1"],
+                    "body": "対応しました。",
+                },
+            ],
+        }
+        messages = sources._dummy_messages(data)
+        self.assertEqual(len(messages), 2)
+        self.assertTrue(messages[0].is_from_me)
+        self.assertEqual(messages[0].sent_at, "2026-12-09T09:00:00+09:00")
+        self.assertEqual(messages[1].in_reply_to_hash, "hash-1")
+        self.assertEqual(messages[1].references_hashes, ["hash-1"])
+        self.assertEqual(messages[1].received_at, "2026-12-09T10:00:00+09:00")
+
+    def test_threads_fixture_still_works(self):
+        data = {
+            "as_of": "2026-12-09T12:00:00+09:00",
+            "threads": [
+                {
+                    "id": "mail:thread:001",
+                    "category": "act",
+                    "counterpart": "customer",
+                    "addressed": "to",
+                    "last_from": "顧客A",
+                    "subject": "匿名の依頼 10001",
+                    "excerpt": "ご対応をお願いします。",
+                    "elapsed_days": 0,
+                }
+            ],
+        }
+        messages = sources._dummy_messages(data)
+        self.assertEqual(len(messages), 1)
+        self.assertEqual(messages[0].id, "mail:thread:001:last")
+        self.assertFalse(messages[0].is_from_me)
 
 
 class WorkerTimeoutTest(unittest.TestCase):

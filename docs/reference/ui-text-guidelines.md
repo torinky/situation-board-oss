@@ -2,7 +2,7 @@
 status: active
 type: reference
 owner: torinky
-updated: 2026-12-07
+updated: 2026-12-10
 applies_to: v0.1.51
 supersedes: []
 superseded_by: null
@@ -71,6 +71,10 @@ NN/g と GOV.UK から、エラーを発生源の近くに出し、具体的な�
 
 パネル見出しの英語名は、既存の `SCHEDULE`、`BRIEF`、`WEEK` などの表記を維持する。
 日本語の副題は名詞か短い問いにする。
+
+ラベルにカッコ書きの補足を入れない。
+ラベルだけで状態や操作を言い切れないときは、ラベルを短くし、補足は本文かツールチップに分ける。
+カッコ書きは、ラベルが失敗している印として扱う。
 
 ### 3.3 説明、空状態、エラー
 

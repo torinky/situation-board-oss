@@ -113,6 +113,13 @@ def message_diag(raw: dict[str, Any], salt: str) -> dict[str, Any]:
         "has_store_id": bool(raw.get("store_id")),
         "has_conversation_id": bool(raw.get("conversation_id")),
         "has_internet_message_id": bool(raw.get("internet_message_id")),
+        "internet_message_id_hash": raw.get("internet_message_id_hash") or None,
+        "in_reply_to_hash": raw.get("in_reply_to_hash") or None,
+        "references_hashes": list(raw.get("references_hashes") or [])[:20],
+        "conversation_id_hash": diag_hash(salt, raw.get("conversation_id"))
+        if raw.get("conversation_id")
+        else None,
+        "store_id_hash": diag_hash(salt, raw.get("store_id")) if raw.get("store_id") else None,
         "folder": raw.get("folder"),
         "from_me": bool(raw.get("is_from_me")),
         "received_at": raw.get("received_at"),
@@ -319,6 +326,7 @@ def thread_decision_diag(
 
     diag: dict[str, Any] = {
         "thread_id": diag_hash(salt, getattr(thread, "id", "")),
+        "topic_hash": diag_hash(salt, _thread_topic(thread)) if _thread_topic(thread) else None,
         "first_at": first_at,
         "last_at": last_at,
         "first_age_days": days_between(first_at, as_of) if first_at else None,
@@ -384,6 +392,7 @@ def thread_decision_diag(
         "unresolved_owner": getattr(thread, "unresolved_owner", "none") or "none",
         "direction_guard_applied": bool(getattr(thread, "direction_guard_applied", False)),
         "completion_direction": completion_direction,
+        "answer_block_reason": getattr(thread, "answer_block_reason", None),
         "latest_inbound_closed": bool(getattr(thread, "latest_inbound_closed", False)),
         "latest_outbound_closed": bool(getattr(thread, "latest_outbound_closed", False)),
         "excerpt_source": "last" if str(getattr(thread, "excerpt", "") or "").strip() else "none",
@@ -405,6 +414,381 @@ def thread_decision_diag(
     return diag
 
 
+def hidden_thread_diag(
+    thread: Any,
+    preview: dict[str, Any],
+    salt: str,
+    *,
+    as_of: str | None = None,
+) -> dict[str, Any]:
+    """非表示スレッドに新着が来ているかを、内容を残さずに記録する。"""
+    messages = sorted(
+        getattr(thread, "messages", []) or [],
+        key=lambda m: parse_dt(getattr(m, "when", None)) or datetime.min,
+    )
+    latest_in, _, latest_out, _ = _latest_by_direction(messages)
+    hidden_at = preview.get("thread_hidden_at")
+    latest_in_at = getattr(latest_in, "when", None) if latest_in is not None else None
+    latest_out_at = getattr(latest_out, "when", None) if latest_out is not None else None
+    new_after_hidden = False
+    if latest_in_at and hidden_at:
+        inbound_dt = parse_dt(latest_in_at)
+        hidden_dt = parse_dt(hidden_at)
+        new_after_hidden = bool(
+            inbound_dt is not None and hidden_dt is not None and inbound_dt > hidden_dt
+        )
+    return {
+        "thread_id": diag_hash(salt, getattr(thread, "id", "")),
+        "topic_hash": diag_hash(salt, _thread_topic(thread)) if _thread_topic(thread) else None,
+        "message_count": len(messages),
+        "inbound_count": sum(1 for m in messages if not bool(getattr(m, "is_from_me", False))),
+        "outbound_count": sum(1 for m in messages if bool(getattr(m, "is_from_me", False))),
+        "latest_inbound_present": latest_in is not None,
+        "latest_inbound_age_days": days_between(latest_in_at, as_of)
+        if latest_in_at
+        else None,
+        "latest_outbound_present": latest_out is not None,
+        "latest_outbound_age_days": days_between(latest_out_at, as_of)
+        if latest_out_at
+        else None,
+        "hidden_reason_code": preview.get("hidden_reason_code"),
+        "hidden_at": hidden_at,
+        "new_inbound_after_hidden": new_after_hidden,
+        "category": getattr(thread, "category", "unknown"),
+        "addressed": getattr(thread, "addressed", None),
+        "answer_block_reason": getattr(thread, "answer_block_reason", None),
+        "ui_completion_candidate": bool(
+            (getattr(thread, "closed_by_reply", False) or getattr(thread, "answered_by_reply", False))
+            and latest_in is not None
+            and not bool(getattr(latest_in, "is_from_me", False))
+        ),
+    }
+
+
+def _thread_topic(thread: Any) -> str:
+    value = str(getattr(thread, "conversation_topic", "") or "").strip().lower()
+    return re.sub(r"\s+", " ", value)
+
+
+def _thread_direction(thread: Any) -> str:
+    messages = list(getattr(thread, "messages", []) or [])
+    outbound = any(bool(getattr(m, "is_from_me", False)) for m in messages)
+    inbound = any(not bool(getattr(m, "is_from_me", False)) for m in messages)
+    if outbound and inbound:
+        return "mixed"
+    if outbound:
+        return "out"
+    if inbound:
+        return "in"
+    return "none"
+
+
+def _thread_latest_age(thread: Any, *, inbound: bool, as_of: str | None) -> int | None:
+    messages = list(getattr(thread, "messages", []) or [])
+    values = [
+        getattr(m, "when", None)
+        for m in messages
+        if bool(getattr(m, "is_from_me", False)) != inbound
+    ]
+    values = [value for value in values if value]
+    if not values:
+        return None
+    latest = max(values, key=lambda value: parse_dt(value) or datetime.min)
+    return days_between(latest, as_of) if as_of else None
+
+
+def thread_link_diags(
+    threads: list[Any],
+    hidden_ids: set[str],
+    salt: str,
+    *,
+    as_of: str | None = None,
+) -> list[dict[str, Any]]:
+    """同じ話題なのに別スレッドのままの組を、内容なしで記録する。"""
+    out: list[dict[str, Any]] = []
+    ordered = sorted(
+        [thread for thread in threads if _thread_topic(thread)],
+        key=lambda thread: str(getattr(thread, "id", "")),
+    )
+    for index, left in enumerate(ordered):
+        for right in ordered[index + 1 :]:
+            topic = _thread_topic(left)
+            if not topic or topic != _thread_topic(right):
+                continue
+            left_id = str(getattr(left, "id", ""))
+            right_id = str(getattr(right, "id", ""))
+            left_direction = _thread_direction(left)
+            right_direction = _thread_direction(right)
+            left_count = len(list(getattr(left, "messages", []) or []))
+            right_count = len(list(getattr(right, "messages", []) or []))
+            left_in = _thread_latest_age(left, inbound=True, as_of=as_of)
+            right_in = _thread_latest_age(right, inbound=True, as_of=as_of)
+            left_out = _thread_latest_age(left, inbound=False, as_of=as_of)
+            right_out = _thread_latest_age(right, inbound=False, as_of=as_of)
+            if left_direction == right_direction:
+                reason = "same_direction"
+            elif left_count == 1 and right_count == 1:
+                reason = "single_opposite_unmerged"
+            elif left_out is not None and right_in is not None:
+                reason = "out_before_in_unmerged"
+            else:
+                reason = "topic_shared_unmerged"
+            if left_id in hidden_ids or right_id in hidden_ids:
+                reason = "hidden_peer"
+            out.append(
+                {
+                    "topic_hash": diag_hash(salt, topic),
+                    "left_id": left_id,
+                    "right_id": right_id,
+                    "left_direction": left_direction,
+                    "right_direction": right_direction,
+                    "left_message_count": left_count,
+                    "right_message_count": right_count,
+                    "left_inbound_age_days": left_in,
+                    "right_inbound_age_days": right_in,
+                    "left_outbound_age_days": left_out,
+                    "right_outbound_age_days": right_out,
+                    "left_category": str(getattr(left, "category", "") or ""),
+                    "right_category": str(getattr(right, "category", "") or ""),
+                    "left_hidden": left_id in hidden_ids,
+                    "right_hidden": right_id in hidden_ids,
+                    "same_counterpart": str(getattr(left, "counterpart", ""))
+                    == str(getattr(right, "counterpart", "")),
+                    "reason": reason,
+                }
+            )
+            if len(out) >= 50:
+                return out
+    return out
+
+
+def _reply_parent_hashes(message: Any) -> list[str]:
+    """返信ヘッダの親候補を、近い順に返す。値はすでにハッシュ化されている。"""
+    out: list[str] = []
+    primary = getattr(message, "in_reply_to_hash", None)
+    if primary:
+        out.append(str(primary))
+    for value in reversed(getattr(message, "references_hashes", None) or []):
+        text = str(value or "")
+        if text and text not in out:
+            out.append(text)
+    return out
+
+
+def _thread_topic_match(left: Any, right: Any) -> bool:
+    from .classify import normalize_subject
+
+    left_text = normalize_subject(
+        str(getattr(left, "conversation_topic", "") or getattr(left, "subject", "") or "")
+    )
+    right_text = normalize_subject(
+        str(getattr(right, "conversation_topic", "") or getattr(right, "subject", "") or "")
+    )
+    return bool(left_text and right_text and left_text == right_text)
+
+
+def _thread_conversation_ids(thread: Any) -> set[str]:
+    return {
+        str(getattr(message, "conversation_id", "") or "")
+        for message in (getattr(thread, "messages", []) or [])
+        if getattr(message, "conversation_id", None)
+    }
+
+
+def reply_link_diags(
+    threads: list[Any],
+    hidden_ids: set[str],
+    *,
+    as_of: str | None = None,
+    max_links: int = 100,
+) -> list[dict[str, Any]]:
+    """受信した返信の親が、同じスレッド・別スレッド・取得外のどれかを記録する。"""
+    index: dict[str, tuple[Any, Any]] = {}
+    for thread in threads:
+        for message in getattr(thread, "messages", []) or []:
+            message_hash = getattr(message, "internet_message_id_hash", None)
+            if message_hash:
+                index[str(message_hash)] = (thread, message)
+
+    out: list[dict[str, Any]] = []
+    for thread in threads:
+        thread_id = str(getattr(thread, "id", "") or "")
+        thread_hidden = thread_id in hidden_ids
+        for message in getattr(thread, "messages", []) or []:
+            if bool(getattr(message, "is_from_me", False)):
+                continue
+            parent_hashes = _reply_parent_hashes(message)
+            if not parent_hashes:
+                continue
+            parent_entry: tuple[Any, Any] | None = None
+            matched_hash: str | None = None
+            for parent_hash in parent_hashes:
+                parent_entry = index.get(parent_hash)
+                if parent_entry is not None:
+                    matched_hash = parent_hash
+                    break
+            item: dict[str, Any] = {
+                "reply_thread_id": thread_id,
+                "reply_category": str(getattr(thread, "category", "") or ""),
+                "reply_hidden": thread_hidden,
+                "reply_age_days": days_between(getattr(message, "when", None), as_of)
+                if as_of
+                else None,
+                "has_in_reply_to": bool(getattr(message, "in_reply_to_hash", None)),
+                "reference_count": len(getattr(message, "references_hashes", None) or []),
+                "parent_found": parent_entry is not None,
+                "parent_thread_id": None,
+                "parent_category": None,
+                "parent_hidden": None,
+                "parent_age_days": None,
+                "same_thread": False,
+                "same_topic": False,
+                "same_counterpart": False,
+                "conversation_id_match": False,
+                "reference_kind": None,
+                "reason": "parent_missing",
+            }
+            if parent_entry is not None:
+                parent_thread, parent_message = parent_entry
+                parent_id = str(getattr(parent_thread, "id", "") or "")
+                parent_hidden = parent_id in hidden_ids
+                same_thread = parent_id == thread_id
+                item.update(
+                    {
+                        "parent_thread_id": parent_id,
+                        "parent_category": str(getattr(parent_thread, "category", "") or ""),
+                        "parent_hidden": parent_hidden,
+                        "parent_age_days": days_between(
+                            getattr(parent_message, "when", None), as_of
+                        )
+                        if as_of
+                        else None,
+                        "same_thread": same_thread,
+                        "same_topic": _thread_topic_match(thread, parent_thread),
+                        "same_counterpart": str(getattr(thread, "counterpart", "") or "")
+                        == str(getattr(parent_thread, "counterpart", "") or ""),
+                        "conversation_id_match": bool(
+                            _thread_conversation_ids(thread) & _thread_conversation_ids(parent_thread)
+                        ),
+                        "reference_kind": "in_reply_to"
+                        if matched_hash == getattr(message, "in_reply_to_hash", None)
+                        else "references",
+                    }
+                )
+                if same_thread:
+                    item["reason"] = "same_thread"
+                elif parent_hidden and not thread_hidden:
+                    item["reason"] = "parent_hidden"
+                elif thread_hidden and not parent_hidden:
+                    item["reason"] = "reply_hidden"
+                else:
+                    item["reason"] = "parent_other_thread"
+            out.append(item)
+            if len(out) >= max_links:
+                return out
+    return out
+
+
+def reply_link_summary(items: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "links": len(items),
+        "same_thread": sum(1 for item in items if item.get("reason") == "same_thread"),
+        "parent_other_thread": sum(
+            1 for item in items if item.get("reason") == "parent_other_thread"
+        ),
+        "parent_hidden": sum(1 for item in items if item.get("reason") == "parent_hidden"),
+        "reply_hidden": sum(1 for item in items if item.get("reason") == "reply_hidden"),
+        "parent_missing": sum(1 for item in items if item.get("reason") == "parent_missing"),
+        "same_topic": sum(1 for item in items if item.get("same_topic")),
+        "conversation_id_match": sum(
+            1 for item in items if item.get("conversation_id_match")
+        ),
+    }
+
+
+def split_diag(split: dict[str, Any], thread: Any, as_of: str | None = None) -> dict[str, Any]:
+    """SPLIT が最新の受信を材料にしているかを、内容なしで記録する。"""
+    latest_at = split.get("latest_at")
+    latest_in = getattr(thread, "latest_received_at", None) if thread is not None else None
+    latest_in_dt = parse_dt(latest_in) if latest_in else None
+    latest_at_dt = parse_dt(latest_at) if latest_at else None
+    topics = [item for item in (split.get("topics") or []) if isinstance(item, dict)]
+    latest_id = split.get("latest_message_id")
+    latest_index = split.get("latest_message_index")
+    positions = [
+        index
+        for index, topic in enumerate(topics)
+        if (latest_id and topic.get("message_id") == latest_id)
+        or (
+            isinstance(latest_index, int)
+            and topic.get("message_index") == latest_index
+        )
+    ]
+    latest_topic_index = positions[0] if positions else None
+    latest_topic = topics[latest_topic_index] if latest_topic_index is not None else {}
+    return {
+        "thread_id": str(getattr(thread, "id", "") or split.get("thread_id") or ""),
+        "topic_count": len(topics),
+        "latest_message_total": split.get("latest_message_total"),
+        "latest_message_index": latest_index,
+        "latest_is_from_me": bool(split.get("latest_is_from_me")),
+        "latest_inbound_present": latest_in_dt is not None,
+        "latest_inbound_age_days": days_between(latest_in, as_of) if latest_in and as_of else None,
+        "latest_inbound_is_latest": bool(
+            latest_in_dt is not None and latest_at_dt is not None and latest_in_dt == latest_at_dt
+        ),
+        "latest_topic_present": bool(positions),
+        "latest_topic_index": latest_topic_index,
+        "latest_topic_in_first3": bool(
+            latest_topic_index is not None and latest_topic_index < 3
+        ),
+        "latest_topic_is_quote": bool(latest_topic.get("quoted")) if latest_topic else False,
+        "category": str(getattr(thread, "category", "") or ""),
+    }
+
+
+def split_summary(items: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "splits": len(items),
+        "latest_outbound": sum(1 for item in items if item.get("latest_is_from_me")),
+        "missing_latest_inbound": sum(
+            1
+            for item in items
+            if item.get("latest_inbound_present")
+            and not item.get("latest_inbound_is_latest")
+        ),
+        "latest_topic_missing": sum(
+            1 for item in items if not item.get("latest_topic_present")
+        ),
+        "latest_topic_not_in_first3": sum(
+            1
+            for item in items
+            if item.get("latest_topic_present")
+            and not item.get("latest_topic_in_first3")
+        ),
+    }
+
+
+def hidden_threads_summary(
+    hidden: list[dict[str, Any]],
+    *,
+    emitted: int,
+) -> dict[str, Any]:
+    reasons: dict[str, int] = {}
+    for item in hidden:
+        code = item.get("hidden_reason_code")
+        if code:
+            reasons[str(code)] = reasons.get(str(code), 0) + 1
+    return {
+        "hidden": len(hidden),
+        "emitted": int(emitted),
+        "hidden_with_new_inbound": sum(
+            1 for item in hidden if item.get("new_inbound_after_hidden")
+        ),
+        "hidden_reason_codes": {key: reasons[key] for key in sorted(reasons)},
+    }
+
+
 def thread_decisions_summary(
     threads: list[Any],
     *,
@@ -420,17 +804,26 @@ def thread_decisions_summary(
     """thread_decision の件数だけをまとめる。内容は含めない。"""
     categories: dict[str, int] = {}
     reason_codes: dict[str, int] = {}
+    answer_block_reasons: dict[str, int] = {}
     for thread in threads:
         category = str(getattr(thread, "category", "unknown") or "unknown")
         categories[category] = categories.get(category, 0) + 1
         code = getattr(thread, "reason_code", None)
         if code:
             reason_codes[str(code)] = reason_codes.get(str(code), 0) + 1
+        answer_code = getattr(thread, "answer_block_reason", None)
+        if answer_code:
+            answer_block_reasons[str(answer_code)] = (
+                answer_block_reasons.get(str(answer_code), 0) + 1
+            )
     summary: dict[str, Any] = {
         "visible": len(threads),
         "emitted": emitted,
         "categories": {key: categories[key] for key in sorted(categories)},
         "reason_codes": {key: reason_codes[key] for key in sorted(reason_codes)},
+        "answer_block_reasons": {
+            key: answer_block_reasons[key] for key in sorted(answer_block_reasons)
+        },
         "cache_hits": int(cache_hits),
         "ai_applied": int(ai_applied),
         "ai_enabled": bool(ai_enabled),

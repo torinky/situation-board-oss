@@ -3,7 +3,7 @@ status: active
 type: guide
 owner: torinky
 updated: 2026-12-08
-applies_to: v0.1.54
+applies_to: v0.1.72
 supersedes: []
 superseded_by: null
 ---
@@ -118,20 +118,20 @@ Release の本文は `docs/releases/v<版>.md` を正とする。
 
 ```bash
 python scripts/check_release_notes.py
-python scripts/check_release_notes.py --body docs/releases/v0.1.54.md --output "$TEMP/notes.md"
-gh release create v0.1.54 --repo torinky/situation-board-oss \
-  --title 0.1.54 --notes-file "$TEMP/notes.md" --latest \
-  dist/situation-board-0.1.54-client-setup.zip \
-  dist/situation-board-0.1.54-client-setup.sha256 \
-  dist/situation-board-0.1.54-standalone.zip \
-  dist/situation-board-0.1.54-standalone.sha256
+python scripts/check_release_notes.py --body docs/releases/v0.1.72.md --output "$TEMP/notes.md"
+gh release create v0.1.72 --repo torinky/situation-board-oss \
+  --title 0.1.72 --notes-file "$TEMP/notes.md" --latest \
+  dist/situation-board-0.1.72-client-setup.zip \
+  dist/situation-board-0.1.72-client-setup.sha256 \
+  dist/situation-board-0.1.72-standalone.zip \
+  dist/situation-board-0.1.72-standalone.sha256
 ```
 
 `--output` を使い、シェルのリダイレクトで本文を書かない。
 Windows PowerShell 5.1 の `>` は UTF-16 で書き、`gh` に渡すと本文が壊れる。
 
 `check_release_notes.py` は、ファイル名と `version` の一致、`CHANGELOG.md` に版があること、用語、BOM を見る。
-本文を直したら Release も `gh release edit v0.1.54 --notes-file "$TEMP/notes.md"` で更新する。
+本文を直したら Release も `gh release edit v0.1.72 --notes-file "$TEMP/notes.md"` で更新する。
 
 ツリーに置かない理由は、履歴が版ごとに約 20MB 増えることと、zip の差分をレビューできないことである。
 

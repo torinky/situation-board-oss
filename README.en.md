@@ -12,7 +12,7 @@ It indexes mail locally and uses AI for classification, splitting, and summaries
 Reading Redmine and GitLab is planned.
 External systems remain the source of truth for tickets; SituationBoard stays a personal entry point and workbench.
 
-- Status: v0.1.54 is public. It is the first public release, and the main flows were checked on an air-gapped Windows machine.
+- Status: v0.1.72 is being prepared for release. Since v0.1.54, folder scope settings, an archive for search, and mail display fixes were added.
 - Target: air-gapped Windows clients (standard user, Office Classic, no Copilot).
 - Primary user: a technical project manager who reviews several projects in five minutes each morning. The trial covers P1 to P3.
 - Non-goals: a general AI agent, a chat UI, writes to external systems, local ticket numbers, a resident service.
@@ -21,9 +21,9 @@ External systems remain the source of truth for tickets; SituationBoard stays a 
 
 | Area | Items |
 |---|---|
-| Implemented | Anonymous fixtures; Outlook COM in a separate process; three-way classification; daily and weekly summaries; split candidates; full-text search with sorting; free time against estimated effort; one-screen UI; settings; logs; startup token; CI on Linux, macOS, and Windows; public-scope checks; distribution and manual update |
+| Implemented | Anonymous fixtures; Outlook COM in a separate process; three-way classification; daily and weekly summaries; split candidates; full-text search with sorting; free time against estimated effort; one-screen UI; settings; folder-scope selection; archive search outside the display window; logs; startup token; CI on Linux, macOS, and Windows; public-scope checks; distribution and manual update |
 | Design only | Redmine / GitLab reads; migration to SQLite as the source of truth; semantic search; self-update from the app |
-| Unverified | COM body reading and Object Model Guard on a Windows machine; JSON stability with a real AI model; a real MCP server; shared folders |
+| Unverified | COM body reading and Object Model Guard on a Windows machine; JSON stability with a real AI model; a real MCP server; shared folders; completion time for full-folder archiving; folder list loading with many folders |
 
 "Implemented" means checked by the CI tests and, for the main flows, on an air-gapped Windows machine.
 Anything that can only be checked on a Windows machine is listed as unverified.

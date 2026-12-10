@@ -209,7 +209,7 @@ v0.1 の実装が書き、画面が読む `view.json` の正本である。
 | `id` | 文字列 | 必須 | `mail:thread:001` の形 |
 | `category` | 文字列 | 必須 | `categories` にある分類の id |
 | `counterpart` | 文字列 | 必須 | `customer`、`internal`、`team`、`partner`、`external`、`unknown` |
-| `addressed` | 文字列または `null` | 必須 | `to`、`cc` |
+| `addressed` | 文字列または `null` | 必須 | 最新の受信メールが自分宛なら `to`、CC なら `cc`。受信メールがない送信のみのスレッドは `null`。送信先は `last_to` と `last_cc` を使う |
 | `subject` | 文字列 | 必須 | 件名。先頭の `RE:`、`FW:`、`返信:`、`転送:` とチケット札を除いた表示用の件名 |
 | `folder_path` | 文字列または `null` | 必須 | 最新のメッセージがある Outlook フォルダのパス。例 `\\受信トレイ`。取れなければ `null` |
 | `folder_name` | 文字列または `null` | 必須 | 最新のメッセージがある Outlook フォルダの名前。取れなければ `null` |
@@ -262,6 +262,8 @@ v0.1 の実装が書き、画面が読む `view.json` の正本である。
 | `hidden_by_rule` | 真偽 | 必須 | 送信者のスパム指定で非表示になったか |
 | `thread_done` | 真偽 | 必須 | このメール単体を完了にしたか |
 | `thread_hidden_at` | 時刻または `null` | 必須 | このメール単体を非表示にした時刻 |
+| `new_inbound_after_hidden` | 真偽 | 必須 | 非表示にした時刻より後に受信メールが届いたか |
+| `returned_from_hidden` | 文字列または `null` | 必須 | `new_inbound` のとき、完了後の新着で表示に戻した |
 | `mixed` | 真偽 | 必須 | 完了案件と進行中案件が混ざるか |
 | `spam_candidate` | 真偽 | 必須 | 自動配信として分類されたか。非表示はまだではない |
 

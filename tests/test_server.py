@@ -33,6 +33,8 @@ class ServerTest(unittest.TestCase):
         self.config["app"]["data_dir"] = self.tmp.name
         self.config["sources"]["outlook"]["mode"] = "dummy"
         self.state = server.ViewState(self.config, force_dummy=True)
+        self.heartbeat_touches: list[str] = []
+        self.heartbeat_leaves: list[str] = []
         handler = type(
             "QuietHandler",
             (server.Handler,),
@@ -41,6 +43,8 @@ class ServerTest(unittest.TestCase):
                 "web_dir": Path(server.__file__).resolve().parent / "web",
                 "auth_token": "test-token",
                 "log_message": lambda *args, **kwargs: None,
+                "heartbeat_touch": staticmethod(self.heartbeat_touches.append),
+                "heartbeat_leave": staticmethod(self.heartbeat_leaves.append),
             },
         )
         self.httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
@@ -215,6 +219,26 @@ class ServerTest(unittest.TestCase):
         status, body = self.post_json("/api/heartbeat", {"id": "window-a"})
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(body), {"ok": True})
+        self.assertEqual(self.heartbeat_touches, ["window-a"])
+
+    def test_heartbeat_handler_binding_passes_only_client_id(self):
+        # serve() と同じ組み立てで、self が余分に付かないことを確かめる。
+        touches: list[str] = []
+        leaves: list[str] = []
+        handler = server._handler_type(
+            server.Handler,
+            state=None,
+            web_dir=Path(server.__file__).resolve().parent / "web",
+            auth_token="test-token",
+            shutdown_event=threading.Event(),
+            heartbeat_touch=touches.append,
+            heartbeat_leave=leaves.append,
+        )
+        instance = handler.__new__(handler)
+        instance.heartbeat_touch("window-a")
+        instance.heartbeat_leave("window-a")
+        self.assertEqual(touches, ["window-a"])
+        self.assertEqual(leaves, ["window-a"])
 
     def test_heartbeat_requires_token(self):
         response = self.raw_post("/api/heartbeat")
@@ -225,6 +249,7 @@ class ServerTest(unittest.TestCase):
         status, body = self.post_json("/api/leave", {"id": "window-a"})
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(body), {"ok": True})
+        self.assertEqual(self.heartbeat_leaves, ["window-a"])
 
     def test_shutdown_get_is_not_accepted(self):
         response = self.raw_get(
@@ -239,6 +264,21 @@ class ServerTest(unittest.TestCase):
         self.assertIn("frame-ancestors 'none'", headers["content-security-policy"])
         self.assertEqual(headers["referrer-policy"], "no-referrer")
         self.assertEqual(headers["x-frame-options"], "DENY")
+
+    def test_doctor_airgap_details_keep_failed_check(self):
+        result = {
+            "checks": [
+                {"id": "outlook", "status": "nogo", "detail": "timeout", "error_code": "outlook_timeout"},
+                {"id": "admin", "status": "go", "detail": "ok"},
+            ]
+        }
+        details = server._doctor_airgap_details(result)
+        self.assertEqual(
+            details["failed"],
+            [{"id": "outlook", "status": "nogo", "reason": "outlook_timeout"}],
+        )
+        self.assertEqual(details["checks"]["permissions"], {"status": "go", "reason": None})
+        self.assertNotIn("detail", json.dumps(details, ensure_ascii=False))
 
     def test_serve_rejects_non_loopback_bind(self):
         config = dict(self.config)

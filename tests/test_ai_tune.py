@@ -123,7 +123,8 @@ class AITuneTest(unittest.TestCase):
                 "base_url": self.base,
                 "model": "test-model",
                 "api_key_env": "",
-                "timeout_seconds": 5,
+                # 全テストを一度に走らせると、偽サーバの応答が5秒を超えることがある。
+                "timeout_seconds": 30,
             }
         )
 

@@ -430,7 +430,14 @@
         outlook: savedConnection.outlook === false ? false : DEFAULT_CONNECTION.outlook,
         port: num(savedConnection.port) === null ? DEFAULT_CONNECTION.port : savedConnection.port,
         calendar: savedConnection.calendar === false ? false : DEFAULT_CONNECTION.calendar,
-        count_tentative: savedConnection.count_tentative === true
+        count_tentative: savedConnection.count_tentative === true,
+        folder_paths: Array.isArray(savedConnection.folder_paths)
+          ? savedConnection.folder_paths.map(function (path) { return str(path); }).filter(Boolean)
+          : [],
+        folder_mode: Array.isArray(savedConnection.folder_paths) && savedConnection.folder_paths.length
+          ? 'selected'
+          : 'all',
+        folder_setup_done: savedConnection.folder_setup_done !== false
       },
       workday: {
         start: str(workday.start) || '09:00',
@@ -2522,6 +2529,120 @@
     return section;
   }
 
+  var MOCK_FOLDER_FILTER = '';
+
+  var MOCK_FOLDERS = [
+    { path: 'Inbox', name: '受信トレイ', role: 'inbox' },
+    { path: 'Inbox/CustomerA', name: '受信トレイ / 顧客A', role: 'other' },
+    { path: 'Inbox/Internal', name: '受信トレイ / 社内', role: 'other' },
+    { path: 'Sent', name: '送信メール', role: 'sent' },
+    { path: 'Projects/Active', name: 'プロジェクト / 進行中', role: 'other' },
+    { path: 'Projects/Archive', name: 'プロジェクト / 保管', role: 'other' },
+    { path: 'Inbox/TeamA', name: '受信トレイ / チームA', role: 'other' },
+    { path: 'Inbox/TeamB', name: '受信トレイ / チームB', role: 'other' },
+    { path: 'Inbox/TeamC', name: '受信トレイ / チームC', role: 'other' },
+    { path: 'Inbox/Reports', name: '受信トレイ / レポート', role: 'other' },
+    { path: 'Inbox/Alerts', name: '受信トレイ / 通知', role: 'other' },
+    { path: 'Inbox/Vendors', name: '受信トレイ / 取引先', role: 'other' },
+    { path: 'Inbox/Support', name: '受信トレイ / サポート', role: 'other' },
+    { path: 'Inbox/Sales', name: '受信トレイ / 営業', role: 'other' },
+    { path: 'Inbox/Finance', name: '受信トレイ / 経理', role: 'other' },
+    { path: 'Inbox/Legal', name: '受信トレイ / 法務', role: 'other' },
+    { path: 'Inbox/HR', name: '受信トレイ / 人事', role: 'other' },
+    { path: 'Inbox/General', name: '受信トレイ / 一般', role: 'other' },
+    { path: 'Inbox/Temp', name: '受信トレイ / 一時', role: 'other' },
+    { path: 'Inbox/Old', name: '受信トレイ / 旧件', role: 'other' }
+  ];
+
+  function mockFolderLabel(folder) {
+    if (folder.role === 'inbox') { return '受信トレイ'; }
+    if (folder.role === 'sent') { return '送信メール'; }
+    return folder.name || folder.path;
+  }
+
+  function settingsFolderSection(draft) {
+    var section = el('div', 'sb-settings-folders');
+    var head = el('h3', null, '取得するフォルダ');
+    section.appendChild(head);
+    section.appendChild(el('p', 'sb-settings-note',
+      'メールを読む範囲をフォルダ単位で選べます。迷ったら、すべてのフォルダを取得してください。'));
+    var mode = el('select', 'sb-settings-select');
+    [['all', 'すべてのフォルダを取得する'], ['selected', '選んだフォルダだけ取得する']].forEach(function (pair) {
+      var option = el('option', null, pair[1]);
+      option.value = pair[0];
+      if (draft.connection.folder_mode === pair[0]) { option.selected = true; }
+      mode.appendChild(option);
+    });
+    mode.setAttribute('aria-label', '取得するフォルダの範囲');
+    mode.addEventListener('change', function () {
+      draft.connection.folder_mode = mode.value;
+      settingsDirty = true;
+      render(activeData);
+    });
+    section.appendChild(mode);
+    if (draft.connection.folder_mode !== 'selected') { return section; }
+    var filter = el('input', 'sb-settings-input sb-settings-folder-filter');
+    filter.type = 'search';
+    filter.value = MOCK_FOLDER_FILTER;
+    filter.placeholder = 'フォルダ名で絞り込む';
+    filter.setAttribute('aria-label', 'フォルダ名で絞り込む');
+    filter.addEventListener('input', function () {
+      MOCK_FOLDER_FILTER = filter.value;
+      render(activeData);
+      var next = document.querySelector('.sb-settings-folder-filter');
+      if (next) { next.focus(); }
+    });
+    section.appendChild(filter);
+    var needle = MOCK_FOLDER_FILTER.trim().toLowerCase();
+    var filtered = MOCK_FOLDERS.filter(function (folder) {
+      if (!needle) { return true; }
+      return (mockFolderLabel(folder) + ' ' + folder.path).toLowerCase().indexOf(needle) >= 0;
+    });
+    var tools = el('div', 'sb-settings-actions sb-settings-folder-tools');
+    tools.appendChild(el('span', 'sb-settings-folder-count',
+      '表示 ' + filtered.length + '件 ・ 選択 ' + draft.connection.folder_paths.length + '件'));
+    var selectAll = el('button', 'sb-live-btn is-compact', '表示中をすべて選ぶ');
+    selectAll.type = 'button';
+    selectAll.addEventListener('click', function () {
+      filtered.forEach(function (folder) {
+        if (draft.connection.folder_paths.indexOf(folder.path) < 0) {
+          draft.connection.folder_paths.push(folder.path);
+        }
+      });
+      settingsDirty = true;
+      render(activeData);
+    });
+    var clearAll = el('button', 'sb-live-btn is-compact', '選択を解除');
+    clearAll.type = 'button';
+    clearAll.addEventListener('click', function () {
+      draft.connection.folder_paths = [];
+      settingsDirty = true;
+      render(activeData);
+    });
+    add(tools, selectAll, clearAll);
+    section.appendChild(tools);
+    var list = el('div', 'sb-settings-folder-list');
+    filtered.forEach(function (folder) {
+      var label = el('label', 'sb-settings-folder');
+      var check = el('input');
+      check.type = 'checkbox';
+      check.checked = draft.connection.folder_paths.indexOf(folder.path) >= 0;
+      check.setAttribute('aria-label', mockFolderLabel(folder));
+      check.addEventListener('change', function () {
+        var selected = draft.connection.folder_paths.filter(function (path) {
+          return path !== folder.path;
+        });
+        if (check.checked) { selected.push(folder.path); }
+        draft.connection.folder_paths = selected;
+        settingsDirty = true;
+      });
+      add(label, check, el('span', null, mockFolderLabel(folder)));
+      list.appendChild(label);
+    });
+    section.appendChild(list);
+    return section;
+  }
+
   function settingsConnectionSection(draft) {
     var section = el('div', 'sb-settings-section');
     section.id = 'sb-connection-section';
@@ -2534,6 +2655,8 @@
       draft.connection.outlook = value;
       settingsDirty = true;
     }, 'オフにすると、デモデータで動きます。'));
+
+    section.appendChild(settingsFolderSection(draft));
 
     section.appendChild(settingsNumberField('画面のポート番号', draft.connection.port, 1, 65535, 1, '', function (value) {
       draft.connection.port = value;
@@ -3194,7 +3317,11 @@
       outlook: !!draft.connection.outlook,
       port: draft.connection.port,
       calendar: !!draft.connection.calendar,
-      count_tentative: !!draft.connection.count_tentative
+      count_tentative: !!draft.connection.count_tentative,
+      folder_paths: draft.connection.folder_mode === 'selected'
+        ? draft.connection.folder_paths.slice()
+        : [],
+      folder_setup_done: true
     };
     if (!isObj(d.schedule)) { d.schedule = {}; }
     d.schedule.workday = { start: draft.workday.start, end: draft.workday.end };
@@ -5581,9 +5708,9 @@
       top.appendChild(doneChip);
     }
     if (t.answered_by_reply === true) {
-      var answerChip = labelledChip('decision', '回答あり（完了候補）', 'is-answer-chip',
+      var answerChip = labelledChip('decision', '回答あり', 'is-answer-chip',
         '相手から回答が届いています。自動では完了にしません。');
-      answerChip.setAttribute('aria-label', '回答あり（完了候補）');
+      answerChip.setAttribute('aria-label', '回答あり');
       top.appendChild(answerChip);
     }
     top.appendChild(caret());
@@ -5602,10 +5729,15 @@
       meta.appendChild(from);
       meta.appendChild(el('span', 'sb-chip', show(t.last_from)));
     }
-    if (t.addressed === 'cc') {
+    if (!fromMe && t.addressed === 'cc') {
       var addrChip = el('span', 'sb-chip is-cc', 'CC');
       addrChip.title = 'このメールは自分宛（CC）';
       meta.appendChild(addrChip);
+    }
+    if (t.returned_from_hidden === 'new_inbound') {
+      var returnChip = el('span', 'sb-chip is-warn', '完了後に新着');
+      returnChip.title = '完了にした後に新しい受信メールが届いた';
+      meta.appendChild(returnChip);
     }
     if (parts(t.due)) {
       var left = dayDiff(asOf, t.due);
@@ -5639,8 +5771,13 @@
     if (latest) { body.appendChild(latest); }
     var dl = el('dl', 'sb-kv');
     kv(dl, '決め方', (DECIDED[t.decided_by] || '判定方法は不明') + (CONF[t.confidence] ? '（AI の確信度: ' + CONF[t.confidence] + '）' : ''));
-    kv(dl, '宛先', t.addressed === 'to' ? '自分宛（TO）' : t.addressed === 'cc' ? '自分宛（CC）' : DASH);
-    if (fromMe) { recipientDetail(dl, t); }
+    if (fromMe) {
+      // 送信メールの詳細は送信先だけを出す。カードのヘッダーと同じ
+      // 「自分宛（TO/CC）」は、送信メールでは意味がなく重複する。
+      recipientDetail(dl, t);
+    } else {
+      kv(dl, '宛先', t.addressed === 'to' ? '自分宛（TO）' : t.addressed === 'cc' ? '自分宛（CC）' : DASH);
+    }
     kv(dl, 'フォルダ', folderPath(t) || DASH);
     kv(dl, '期限', md(t.due));
     kv(dl, 'チケット', refs.length ? refs.join(', ') : DASH);
@@ -6147,6 +6284,9 @@
     if (window.SB_DATA) { render(window.SB_DATA); }
     var tabKey = requestedSettingsTab();
     if (tabKey) { openSettings(tabKey); }
+    else if (/(?:^|[?&])first-run=1(?:&|$)/.test(String(window.location.search || ''))) {
+      openSettings('connection');
+    }
   }
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', start);

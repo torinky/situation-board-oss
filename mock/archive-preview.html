@@ -1,0 +1,51 @@
+﻿<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>検索用の保管 プレビュー</title>
+<link rel="stylesheet" href="archive-preview.css">
+<style>
+  body { margin: 0; padding: 24px; background: #05080c; color: var(--sb-text); }
+  .preview { max-width: 760px; margin: 0 auto; display: grid; gap: 16px; }
+  .preview h1 { font: 600 1rem/1.4 var(--sb-mono); letter-spacing: .08em; color: var(--sb-cyan); }
+  .preview > p { color: var(--sb-dim); font-size: .8rem; }
+  .preview .sb-search-hit { max-width: 720px; }
+  .preview .sb-bg-status { position: static; right: auto; bottom: auto; width: 260px; margin-left: auto; }
+</style>
+</head>
+<body>
+<main class="preview">
+  <h1>検索用の保管</h1>
+  <p>表示窓の外のメールを、時間をかけて検索用に保管する。画面右下に進み具合を出す。</p>
+
+  <div class="sb-bg-status" id="sb-archive-status" role="status" aria-live="polite">
+    <div class="sb-bg-top">
+      <span class="sb-bg-label">検索用の保管</span>
+      <span class="sb-bg-pct">42%</span>
+    </div>
+    <span class="sb-bg-bar"><i style="width:42%"></i></span>
+  </div>
+  <p>12,480件 ・ 18/42フォルダ（ツールチップに表示）</p>
+
+  <article class="sb-search-hit">
+    <div class="sb-search-hit-head">
+      <span class="sb-search-hit-type"><span class="sb-ico">▣</span><span>保管メール</span></span>
+      <span class="sb-search-field"><span class="sb-ico">▤</span><span>本文</span></span>
+    </div>
+    <div class="sb-search-hit-title-row">
+      <h3 class="sb-search-hit-title">見積の回答（保管メール）</h3>
+      <div class="sb-search-hit-actions">
+        <button class="sb-btn is-compact" type="button" disabled title="保管メールは Outlook で開きます。">
+          <span class="sb-ico">▤</span><span class="sb-search-hit-action-label">詳細を開く</span>
+        </button>
+        <button class="sb-btn is-compact" type="button">
+          <span class="sb-ico">↗</span><span class="sb-search-hit-action-label">Outlook で開く</span>
+        </button>
+      </div>
+    </div>
+    <p class="sb-search-hit-excerpt">ご依頼の見積について、回答を送付します。数量は10台、納期は来週金曜日です。</p>
+  </article>
+</main>
+</body>
+</html>

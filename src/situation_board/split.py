@@ -646,10 +646,13 @@ def _units_from_thread(
         # 複数メッセージでは、最初のやり取りと直近6件を残す。
         units = units[:2] + units[-6:] if multi else units[:8]
     if multi:
+        # 引用内の日時ではなく、スレッドの最新メールを先頭に置く。
+        # 最新が引用だけの返信でも、先頭3件から落とさない。
         units.sort(
             key=lambda unit: (
-                str(unit.get("received_at") or ""),
+                1 if unit.get("is_latest") else 0,
                 int(unit.get("message_index") or 0),
+                str(unit.get("received_at") or ""),
                 int(unit.get("quote_index") or 0),
             ),
             reverse=True,

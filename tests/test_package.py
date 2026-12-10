@@ -289,6 +289,23 @@ class PackageTests(unittest.TestCase):
         self.assertTrue(record["selftest"]["ok"])
         self.assertTrue(record["selftest"]["build"]["ok"])
 
+    def test_selftest_does_not_touch_real_data(self):
+        home = self.base / "home-selftest-data"
+        data = home / "data"
+        data.mkdir(parents=True)
+        view = data / "view.json"
+        view.write_text('{"sentinel": true}\n', encoding="utf-8")
+        logs = home / "logs"
+        logs.mkdir(parents=True)
+        last_run = logs / "last-run.json"
+        last_run.write_text('{"sentinel": true}\n', encoding="utf-8")
+
+        proc = run_install(self.pkg, home)
+
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(view.read_text(encoding="utf-8"), '{"sentinel": true}\n')
+        self.assertEqual(last_run.read_text(encoding="utf-8"), '{"sentinel": true}\n')
+
     def test_tamper_is_rejected(self):
         pkg = self.base / "pkg-tamper"
         shutil.copytree(self.pkg, pkg)
@@ -352,12 +369,20 @@ class PackageTests(unittest.TestCase):
         self.assertEqual(again.returncode, 0, again.stderr)
         self.assertEqual((home / ".needs-configure").read_text(encoding="utf-8").strip(), "forced")
 
+    def test_install_cmd_reads_profile_not_runtime_folder(self):
+        text = (self.pkg / "install.cmd").read_text(encoding="ascii")
+        self.assertIn("profile.json", text)
+        self.assertIn("findstr", text)
+        self.assertNotIn('if exist "%~dp0runtime" set "SB_STANDALONE=1"', text)
+
     def test_setup_cmd_configures_only_with_marker(self):
         text = (self.pkg / "setup.cmd").read_text(encoding="ascii")
         self.assertIn(".needs-configure", text)
         self.assertIn("configure.cmd", text)
         self.assertIn("--configure", text)
-        self.assertIn("Settings can be changed", text)
+        self.assertIn("SB_NO_PAUSE", text)
+        self.assertIn("pause", text)
+        self.assertNotIn("Settings can be changed", text)
         self.assertNotIn("if exist \"%LOCALAPPDATA%\\SituationBoard\\configure.cmd\"", text)
 
     def test_older_version_without_force_does_not_switch_back(self):
@@ -706,6 +731,70 @@ class PackageTests(unittest.TestCase):
         self.assertTrue(marker.is_file())
         runtime_json = json.loads((home / "runtime.json").read_text(encoding="utf-8"))
         self.assertEqual(Path(runtime_json["python"]), existing)
+
+    def test_setup_output_shows_distribution_and_python_handling(self):
+        runtime = build_fake_runtime(self.base / "fake-runtime-cui")
+        standalone_zip = build_package(
+            "9.9.8",
+            self.base / "dist-cui-standalone",
+            profile="standalone",
+            runtime_dir=runtime,
+        )
+        client_zip = build_package("9.9.8", self.base / "dist-cui-client", profile="client-setup")
+        standalone = extract(standalone_zip, self.base / "pkg-cui-standalone")
+        client = extract(client_zip, self.base / "pkg-cui-client")
+        edgeai = self.base / "edgeai-cui"
+
+        home = self.base / "home-cui-copied"
+        copied = run_install(standalone, home, "--no-selftest", edgeai_home=edgeai)
+        self.assertEqual(copied.returncode, 0, copied.stderr)
+        self.assertIn("standalone（Python 同梱）", copied.stdout)
+        self.assertIn("同梱の", copied.stdout)
+        self.assertIn("ファイル複写", copied.stdout)
+        setup = json.loads((home / "logs" / "airgap-setup.json").read_text(encoding="utf-8"))
+        details = setup["details"]
+        self.assertEqual(details["profile"], "standalone")
+        self.assertEqual(details["runtime_source"], "copied")
+        self.assertGreater(details["runtime_copied_files"], 0)
+        self.assertTrue(details["python_version"])
+        self.assertTrue(details["pywin32_version"])
+        record = json.loads(
+            sorted((home / "logs").glob("install-*.json"))[-1].read_text(encoding="utf-8")
+        )
+        self.assertEqual(record["runtime"]["python_mode"], "copied")
+        self.assertEqual(record["runtime"]["copied_files"], details["runtime_copied_files"])
+
+        reuse_home = self.base / "home-cui-reused"
+        reused = run_install(standalone, reuse_home, "--no-selftest", edgeai_home=edgeai)
+        self.assertEqual(reused.returncode, 0, reused.stderr)
+        self.assertIn("既存の", reused.stdout)
+        self.assertIn("再利用します", reused.stdout)
+        reuse_setup = json.loads(
+            (reuse_home / "logs" / "airgap-setup.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(reuse_setup["details"]["runtime_source"], "reused")
+
+        client_home = self.base / "home-cui-client"
+        client_run = run_install(client, client_home, "--no-selftest", edgeai_home=edgeai)
+        self.assertEqual(client_run.returncode, 0, client_run.stderr)
+        self.assertIn("client-setup（共有 Python を使う）", client_run.stdout)
+        self.assertIn("共有の", client_run.stdout)
+        client_setup = json.loads(
+            (client_home / "logs" / "airgap-setup.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(client_setup["details"]["runtime_source"], "shared")
+
+        def line_with(text: str, needle: str) -> str:
+            return next(line for line in text.splitlines() if needle in line)
+
+        self.assertNotEqual(
+            line_with(copied.stdout, "配布物を確認しています"),
+            line_with(client_run.stdout, "配布物を確認しています"),
+        )
+        self.assertNotEqual(
+            line_with(copied.stdout, "Python:"),
+            line_with(client_run.stdout, "Python:"),
+        )
 
     def test_profiles_share_app_payload(self):
         runtime = build_fake_runtime(self.base / "fake-runtime-both")

@@ -1,0 +1,33 @@
+{
+  "as_of": "2026-12-09T12:00:00+09:00",
+  "period": {"start": "2026-12-09T00:00:00+09:00", "end": "2026-12-09T12:00:00+09:00"},
+  "messages": [
+    {
+      "id": "quoted-subject-1-sent",
+      "subject": "匿名の依頼 10012",
+      "sender_name": "自分",
+      "sender_email": "me@example.invalid",
+      "to": ["顧客A <customer@example.invalid>"],
+      "sent_at": "2026-12-09T09:00:00+09:00",
+      "folder": "sent",
+      "is_from_me": true,
+      "conversation_id": "conv-quoted-subject-1",
+      "internet_message_id_hash": "hash-quoted-subject-1-sent",
+      "body": "見積の件、ご対応をお願いします。"
+    },
+    {
+      "id": "quoted-subject-1-reply",
+      "subject": "Re: 匿名の依頼 10012",
+      "sender_name": "顧客A",
+      "sender_email": "customer@example.invalid",
+      "to": ["me@example.invalid"],
+      "received_at": "2026-12-09T10:00:00+09:00",
+      "folder": "inbox",
+      "is_from_me": false,
+      "conversation_id": "conv-quoted-subject-1",
+      "in_reply_to_hash": "hash-quoted-subject-1-sent",
+      "references_hashes": ["hash-quoted-subject-1-sent"],
+      "body": "From: 自分 <me@example.invalid>\nSent: Monday, December 7, 2026 10:06 AM\nTo: 顧客A <customer@example.invalid>\nSubject: test\n\n見積の件、ご対応をお願いします。"
+    }
+  ]
+}

@@ -24,6 +24,17 @@ def cache_path(config: dict[str, Any]) -> Path:
     return app_data_dir(config) / "mail-cache.json"
 
 
+def _selected_folder_paths(config: dict[str, Any]) -> set[str]:
+    sources = config.get("sources") if isinstance(config.get("sources"), dict) else {}
+    outlook = sources.get("outlook") if isinstance(sources, dict) else {}
+    if not isinstance(outlook, dict):
+        return set()
+    values = outlook.get("folder_paths")
+    if not isinstance(values, list):
+        return set()
+    return {str(value).strip() for value in values if str(value).strip()}
+
+
 def _message_dict(message: MailMessage) -> dict[str, Any]:
     return {
         "id": message.id,
@@ -43,6 +54,8 @@ def _message_dict(message: MailMessage) -> dict[str, Any]:
         "entry_id": message.entry_id,
         "store_id": message.store_id,
         "folder": message.folder,
+        "folder_path": message.folder_path,
+        "folder_name": message.folder_name,
         "is_from_me": message.is_from_me,
         "due_hint": message.due_hint,
         "internet_message_id_hash": message.internet_message_id_hash,
@@ -82,6 +95,12 @@ def _message_from(raw: dict[str, Any]) -> MailMessage | None:
         entry_id=raw.get("entry_id") if isinstance(raw.get("entry_id"), str) else None,
         store_id=raw.get("store_id") if isinstance(raw.get("store_id"), str) else None,
         folder=str(raw.get("folder") or "inbox"),
+        folder_path=(
+            raw.get("folder_path") if isinstance(raw.get("folder_path"), str) else None
+        ),
+        folder_name=(
+            raw.get("folder_name") if isinstance(raw.get("folder_name"), str) else None
+        ),
         is_from_me=bool(raw.get("is_from_me")),
         due_hint=raw.get("due_hint") if isinstance(raw.get("due_hint"), str) else None,
         internet_message_id_hash=(
@@ -171,12 +190,15 @@ def load_messages(config: dict[str, Any], *, as_of: str | None, days: int) -> li
         return []
     end = parse_dt(as_of)
     cutoff = end - timedelta(days=max(1, days)) if end else None
+    selected = _selected_folder_paths(config)
     out: list[MailMessage] = []
     for item in raw.values():
         if not isinstance(item, dict):
             continue
         message = _message_from(item)
         if message is None:
+            continue
+        if selected and message.folder_path not in selected:
             continue
         when = parse_dt(message.when)
         if cutoff is not None and when is not None and when < cutoff:
@@ -241,8 +263,11 @@ def update(
         merged[message.id] = message
     end = parse_dt(as_of)
     cutoff = end - timedelta(days=max(1, days)) if end else None
+    selected = _selected_folder_paths(config)
     kept: dict[str, MailMessage] = {}
     for message in merged.values():
+        if selected and message.folder_path not in selected:
+            continue
         when = parse_dt(message.when)
         if cutoff is not None and when is not None and when < cutoff:
             continue

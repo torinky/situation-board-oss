@@ -32,10 +32,17 @@
         "inbox",
         "sent"
       ],
+      "folder_paths": [],
+      "folder_setup_done": false,
       "max_items_per_folder": 500,
       "inbox_max_items": 500,
       "sent_max_items": 500,
+      "other_max_items": 200,
       "max_scanned_per_folder": 0,
+      "folder_time_budget_seconds": 20,
+      "collect_budget_seconds": 80,
+      "archive_budget_seconds": 80,
+      "skip_system_folders": true,
       "overlap_days": 7,
       "sent_overlap_days": 0,
       "thread_merge_max_gap_days": 14,
@@ -180,7 +187,7 @@
   },
   "update": {
     "enabled": false,
-    "manifest": "\\\\fileserver.example.invalid\\share\\situation-board\\latest.json",
+    "manifest": "",
     "channel": "stable",
     "check_interval_hours": 24,
     "auto_apply": "next_launch"

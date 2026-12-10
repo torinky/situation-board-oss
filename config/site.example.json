@@ -12,7 +12,10 @@
   "sources": {
     "outlook": {
       "enabled": true,
-      "mode": "auto"
+      "mode": "auto",
+      "folders": ["all"],
+      "folder_paths": [],
+      "folder_setup_done": false
     }
   },
   "identity": {

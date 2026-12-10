@@ -1,0 +1,33 @@
+{
+  "as_of": "2026-12-09T12:00:00+09:00",
+  "period": {"start": "2026-12-09T00:00:00+09:00", "end": "2026-12-09T12:00:00+09:00"},
+  "messages": [
+    {
+      "id": "raw-jp-1-sent",
+      "subject": "匿名の依頼 10008",
+      "sender_name": "自分",
+      "sender_email": "me@example.invalid",
+      "to": ["顧客A <customer@example.invalid>"],
+      "sent_at": "2026-12-09T09:00:00+09:00",
+      "folder": "sent",
+      "is_from_me": true,
+      "conversation_id": "conv-raw-jp-1",
+      "internet_message_id_hash": "hash-raw-jp-1-sent",
+      "body": "見積の件、ご対応をお願いします。"
+    },
+    {
+      "id": "raw-jp-1-reply",
+      "subject": "Re: 匿名の依頼 10008",
+      "sender_name": "顧客A",
+      "sender_email": "customer@example.invalid",
+      "to": ["me@example.invalid"],
+      "received_at": "2026-12-09T10:00:00+09:00",
+      "folder": "inbox",
+      "is_from_me": false,
+      "conversation_id": "conv-raw-jp-1",
+      "in_reply_to_hash": "hash-raw-jp-1-sent",
+      "references_hashes": ["hash-raw-jp-1-sent"],
+      "body": "金額は問題ありません。\n\n差出人: 自分\n送信日時: 2026年12月9日 9:00\n宛先: 顧客A\n件名: 匿名の依頼 10008\n\n見積の件、ご対応をお願いします。"
+    }
+  ]
+}

@@ -52,6 +52,14 @@ class LoggingTest(unittest.TestCase):
         close_logs()
         self.tmp.cleanup()
 
+    def test_ensure_logs_refreshes_readme_for_new_version(self):
+        readme = Path(self.tmp.name) / "logs" / "README.txt"
+        readme.write_text("version: 0.0.0\n", encoding="utf-8")
+        ensure_logs(self.config)
+        text = readme.read_text(encoding="utf-8")
+        self.assertIn(f"version: {logging_util.__version__}", text)
+        self.assertNotIn("version: 0.0.0", text)
+
     def test_run_recorder_writes_metrics_without_content(self):
         recorder = RunRecorder(self.config, "build", source="dummy")
         with recorder.stage("load"):

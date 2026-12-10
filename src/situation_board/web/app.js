@@ -200,6 +200,80 @@
     return panel;
   }
 
+  function ensureBackgroundStatus() {
+    if (backgroundStatus) { return backgroundStatus; }
+    backgroundStatus = el('div', 'sb-bg-status');
+    backgroundStatus.id = 'sb-bg-status';
+    backgroundStatus.setAttribute('role', 'status');
+    backgroundStatus.setAttribute('aria-live', 'polite');
+    var top = el('span', 'sb-bg-top');
+    top.appendChild(el('span', 'sb-bg-label', ''));
+    top.appendChild(el('b', 'sb-bg-pct', '0%'));
+    var bar = el('span', 'sb-bg-bar');
+    bar.appendChild(el('i'));
+    backgroundStatus.appendChild(top);
+    backgroundStatus.appendChild(bar);
+    document.body.appendChild(backgroundStatus);
+    return backgroundStatus;
+  }
+
+  var archiveDoneAt = 0;
+
+  function renderArchiveStatus(data) {
+    var panel = ensureBackgroundStatus();
+    if (panel.dataset.owner === 'auto' && !panel.hidden) { return; }
+    var running = data && data.running === true;
+    var cursor = (data && data.cursor) || {};
+    var total = Number(cursor.total_folders || 0);
+    var index = Number(cursor.folder_index || 0);
+    var messages = Number((data && data.messages) || 0);
+    var partial = !running && data && data.last && data.last.partial === true;
+    var active = running || partial;
+    if (!data || (!active && !messages && !total)) {
+      panel.hidden = true;
+      return;
+    }
+    if (!active && !archiveDoneAt) { archiveDoneAt = Date.now(); }
+    if (!active && Date.now() - archiveDoneAt > 12000) {
+      panel.hidden = true;
+      return;
+    }
+    if (active) { archiveDoneAt = 0; }
+    var percent = total > 0 ? Math.round((Math.min(index, total) / total) * 100) : 0;
+    if (!active) { percent = 100; }
+    panel.dataset.owner = 'archive';
+    panel.hidden = false;
+    panel.querySelector('.sb-bg-label').textContent =
+      running ? '検索用の保管' : (partial ? '検索用の保管（続き待ち）' : '検索用の保管 完了');
+    panel.querySelector('.sb-bg-pct').textContent = percent + '%';
+    panel.querySelector('.sb-bg-bar i').style.width = percent + '%';
+    panel.title = messages + '件 ・ ' + Math.min(index, total) + '/' + total + 'フォルダ';
+  }
+
+  function maybeOpenFolderSetup() {
+    if (typeof window.SB_OPEN_SETTINGS !== 'function') { return; }
+    get('/api/settings').then(function (r) {
+      var connection = r && r.value && r.value.connection;
+      if (connection && connection.folder_setup_done === false) {
+        window.SB_OPEN_SETTINGS('connection');
+      }
+    }).catch(function () {
+      // 設定を読めないときは、画面を止めない。
+    });
+  }
+
+  function pollArchive() {
+    fetch('/api/archive/status').then(function (r) { return r.json(); }).then(function (data) {
+      if (data && (data.running || data.messages || data.cursor)) {
+        renderArchiveStatus(data);
+      }
+    }).catch(function () {
+      // 保管の状態が読めなくても、画面の更新は止めない。
+    }).then(function () {
+      setTimeout(pollArchive, 5000);
+    });
+  }
+
   function renderProgress(data) {
     var panel = progressPanel();
     var steps = (data && data.steps) || [];
@@ -1004,23 +1078,14 @@
     var display = (data && data.display) || 'compact';
     var running = !!(data && data.status === 'running' && !data.manual);
     if (!running || display !== 'compact') {
-      if (backgroundStatus) { backgroundStatus.hidden = true; }
+      if (backgroundStatus && backgroundStatus.dataset.owner !== 'archive') {
+        backgroundStatus.hidden = true;
+      }
       return;
     }
-    if (!backgroundStatus) {
-      backgroundStatus = el('div', 'sb-bg-status');
-      backgroundStatus.id = 'sb-bg-status';
-      backgroundStatus.setAttribute('role', 'status');
-      backgroundStatus.setAttribute('aria-live', 'polite');
-      var top = el('span', 'sb-bg-top');
-      top.appendChild(el('span', 'sb-bg-label', '自動整理中'));
-      top.appendChild(el('b', 'sb-bg-pct', '0%'));
-      var bar = el('span', 'sb-bg-bar');
-      bar.appendChild(el('i'));
-      backgroundStatus.appendChild(top);
-      backgroundStatus.appendChild(bar);
-      document.body.appendChild(backgroundStatus);
-    }
+    ensureBackgroundStatus();
+    backgroundStatus.dataset.owner = 'auto';
+    backgroundStatus.querySelector('.sb-bg-label').textContent = '自動整理中';
     var steps = data.steps || [];
     var done = 0;
     steps.forEach(function (step) {
@@ -1153,6 +1218,8 @@
       window.SB_SET_RANGE(displayDays);
     }
     resumeProgress();
+    pollArchive();
+    setTimeout(maybeOpenFolderSetup, 600);
   }
 
   if (document.readyState === 'loading') {

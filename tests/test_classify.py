@@ -24,8 +24,9 @@ from situation_board.classify import (  # noqa: E402
     extract_due,
     extract_ticket_refs,
     normalize_subject,
+    reply_text,
 )
-from situation_board.models import MailMessage  # noqa: E402
+from situation_board.models import MailMessage, Thread  # noqa: E402
 
 AS_OF = "2026-11-11T09:00:00+09:00"
 CONFIG = {"identity": {"me_emails": ["me@example.invalid"], "me_names": ["自分"]}}
@@ -1332,6 +1333,24 @@ class WaitCardRecipientsTest(unittest.TestCase):
         self.assertIsNone(thread.latest_received_at)
         self.assertIsNone(thread.latest_received_from)
         self.assertIsNone(thread.latest_received_excerpt)
+        # 送信のみのスレッドは「自分宛」ではない。詳細の宛先行は出さない。
+        self.assertIsNone(thread.addressed)
+
+    def test_sent_reply_keeps_the_latest_received_addressed(self):
+        inbound = message(
+            id="in-cc",
+            conversation_id="recipients-4",
+            sender_name="顧客A",
+            sender_email="customer@example.invalid",
+            to=["部下B <teammate-b@example.invalid>"],
+            cc=["me@example.invalid"],
+            received_at="2026-11-10T09:00:00+09:00",
+            body="共有します。",
+        )
+        sent = self._sent(conversation_id="recipients-4")
+        thread = build_threads([inbound, sent], CONFIG, AS_OF)[0]
+        # 最後は自分でも、addressed は最新の受信メールの宛先種別を保つ。
+        self.assertEqual(thread.addressed, "cc")
 
 
 class ThreadGroupingTest(unittest.TestCase):
@@ -1522,6 +1541,63 @@ class ThreadGroupingTest(unittest.TestCase):
             "participants+time+direction+store+reply_or_history+ticket+list+forward+distinct_id",
         )
         self.assertEqual(thread.id, self._thread_id("topic:件名f"))
+
+    def test_single_outbound_then_single_inbound_with_same_topic_merge(self):
+        sent = message(
+            id="gr-a",
+            conversation_id="gr-a",
+            conversation_topic="匿名の依頼",
+            subject="匿名の依頼",
+            sender_name="自分",
+            sender_email="me@example.invalid",
+            to=["顧客A <customer@example.invalid>"],
+            is_from_me=True,
+            sent_at="2026-11-01T09:00:00+09:00",
+            received_at=None,
+        )
+        reply = message(
+            id="gr-b",
+            conversation_id="gr-b",
+            conversation_topic="匿名の依頼",
+            subject="匿名の依頼",
+            sender_name="顧客A",
+            sender_email="customer@example.invalid",
+            to=["me@example.invalid"],
+            received_at="2026-11-01T10:00:00+09:00",
+            body="対応しました。",
+        )
+        threads = build_threads([sent, reply], CONFIG, AS_OF)
+        self.assertEqual(len(threads), 1)
+        self.assertEqual(threads[0].conversation_id_distinct_count, 2)
+        self.assertEqual(sum(1 for m in threads[0].messages if m.is_from_me), 1)
+        self.assertEqual(sum(1 for m in threads[0].messages if not m.is_from_me), 1)
+
+    def test_single_inbound_then_single_outbound_with_same_topic_stays_separate(self):
+        received = message(
+            id="gr-c",
+            conversation_id="gr-c",
+            conversation_topic="匿名の連絡",
+            subject="匿名の連絡",
+            sender_name="顧客A",
+            sender_email="customer@example.invalid",
+            to=["me@example.invalid"],
+            received_at="2026-11-01T09:00:00+09:00",
+            body="共有します。",
+        )
+        sent = message(
+            id="gr-d",
+            conversation_id="gr-d",
+            conversation_topic="匿名の連絡",
+            subject="匿名の連絡",
+            sender_name="自分",
+            sender_email="me@example.invalid",
+            to=["顧客A <customer@example.invalid>"],
+            is_from_me=True,
+            sent_at="2026-11-01T10:00:00+09:00",
+            received_at=None,
+        )
+        threads = build_threads([received, sent], CONFIG, AS_OF)
+        self.assertEqual(len(threads), 2)
 
     def test_empty_subject_and_topic_uses_message_id(self):
         first = message(
@@ -2016,6 +2092,112 @@ class ThreadGroupingTest(unittest.TestCase):
         self.assertEqual(diag["conversation_id_distinct_count"], 0)
         self.assertEqual(
             diag["merge_guard"], "participants+time+direction+store+reply+ticket+list+forward"
+        )
+
+
+class RawReplyExtractionTest(unittest.TestCase):
+    """生本文の引用形ごとに、回答だけを切り出せるかを固定する。"""
+
+    def _reply_text(self, body: str) -> str:
+        sent = message(
+            id="raw-sent",
+            conversation_id="raw-1",
+            sender_name="自分",
+            sender_email="me@example.invalid",
+            to=["customer@example.invalid"],
+            is_from_me=True,
+            sent_at="2026-12-09T09:00:00+09:00",
+            received_at=None,
+            body="見積の件、ご対応をお願いします。",
+        )
+        reply = message(
+            id="raw-reply",
+            conversation_id="raw-1",
+            in_reply_to_hash="hash-raw-sent",
+            body=body,
+            received_at="2026-12-09T10:00:00+09:00",
+        )
+        thread = Thread(id="raw-thread", subject="件名", messages=[sent, reply])
+        return reply_text(reply, thread)
+
+    def test_top_post_with_english_headers(self):
+        body = (
+            "金額は問題ありません。ありがとうございます。\n\n"
+            "-----Original Message-----\n"
+            "From: 自分\nSent: 2026-12-09 09:00\nTo: 顧客A\n"
+            "Subject: 匿名の依頼 10006\n\n"
+            "見積の件、ご対応をお願いします。"
+        )
+        self.assertEqual(
+            self._reply_text(body), "金額は問題ありません。ありがとうございます。"
+        )
+
+    def test_bottom_post_with_english_headers(self):
+        body = (
+            "-----Original Message-----\n"
+            "From: 自分\nSent: 2026-12-09 09:00\nTo: 顧客A\n"
+            "Subject: 匿名の依頼 10007\n\n"
+            "見積の件、ご対応をお願いします。\n\n"
+            "対応しました。ありがとうございます。"
+        )
+        self.assertEqual(
+            self._reply_text(body), "対応しました。ありがとうございます。"
+        )
+
+    def test_outlook_classic_from_sent_headers(self):
+        body = (
+            "test\n \n\n"
+            "From: 自分 <me@example.invalid>\n"
+            "Sent: Monday, December 7, 2026 10:06 AM\n"
+            "To: 顧客A <customer@example.invalid>\n"
+            "Subject: 匿名の依頼 10011\n\n"
+            " \nああああ"
+        )
+        self.assertEqual(self._reply_text(body), "test")
+
+    def test_quoted_subject_header_is_not_an_answer(self):
+        body = (
+            "From: 自分 <me@example.invalid>\n"
+            "Sent: Monday, December 7, 2026 10:06 AM\n"
+            "To: 顧客A <customer@example.invalid>\n"
+            "Subject: test\n\n"
+            "見積の件、ご対応をお願いします。"
+        )
+        self.assertEqual(self._reply_text(body), "")
+
+    def test_top_post_with_japanese_headers(self):
+        body = (
+            "金額は問題ありません。\n\n"
+            "差出人: 自分\n送信日時: 2026年12月9日 9:00\n"
+            "宛先: 顧客A\n件名: 匿名の依頼 10008\n\n"
+            "見積の件、ご対応をお願いします。"
+        )
+        self.assertEqual(self._reply_text(body), "金額は問題ありません。")
+
+    @unittest.expectedFailure
+    def test_bottom_post_below_quoted_lines(self):
+        # #99: `>` 引用の下に回答がある形は、いま切り出せない。
+        body = (
+            "On 2026-12-09 09:00, 自分 wrote:\n"
+            "> 見積の件、ご対応をお願いします。\n\n"
+            "対応しました。ありがとうございます。"
+        )
+        self.assertEqual(
+            self._reply_text(body), "対応しました。ありがとうございます。"
+        )
+
+    @unittest.expectedFailure
+    def test_reply_without_blank_line_after_quote(self):
+        # #99: 引用本文の直後に空行なしで回答が続く形は、いま切り出せない。
+        body = (
+            "-----Original Message-----\n"
+            "From: 自分\nSent: 2026-12-09 09:00\nTo: 顧客A\n"
+            "Subject: 匿名の依頼 10010\n\n"
+            "見積の件、ご対応をお願いします。\n"
+            "対応しました。ありがとうございます。"
+        )
+        self.assertEqual(
+            self._reply_text(body), "対応しました。ありがとうございます。"
         )
 
 

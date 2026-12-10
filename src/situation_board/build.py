@@ -351,6 +351,30 @@ def build_view(
                 prompt_version=prompt_version,
             ),
         )
+        # 非表示スレッドは thread_decision に出ない。新着が来ても隠れたままかを
+        # 件数と理由コードだけで記録する。
+        preview_by_id = {
+            str(item.get("id")): item
+            for item in triage_preview.get("threads") or []
+            if isinstance(item, dict) and item.get("id")
+        }
+        hidden_items: list[dict[str, Any]] = []
+        hidden_emitted = 0
+        for thread in threads[:50]:
+            if thread.id not in hidden_ids:
+                continue
+            preview = preview_by_id.get(thread.id) or {}
+            item = outlook_diag.hidden_thread_diag(
+                thread, preview, salt, as_of=result.as_of
+            )
+            hidden_items.append(item)
+            outlook_diag.append(config, "thread_hidden", item)
+            hidden_emitted += 1
+        outlook_diag.append(
+            config,
+            "thread_hidden_summary",
+            outlook_diag.hidden_threads_summary(hidden_items, emitted=hidden_emitted),
+        )
     except Exception:  # noqa: BLE001 - 診断で表示を止めない
         pass
 
@@ -363,6 +387,49 @@ def build_view(
     brief_counts = counts_of(brief_threads, config)
     digest_days: list[dict[str, Any]] = []
     splits = build_splits(visible_threads, result.as_of, dummy_splits=dummy_splits, config=config)
+    # SPLIT が最新の受信を含むか、同じ話題のスレッドが別々に残っていないかを
+    # 件名、本文、宛先なしで記録する。
+    try:
+        salt = outlook_diag.get_salt(config)
+        threads_by_id = {thread.id: thread for thread in threads}
+        split_items: list[dict[str, Any]] = []
+        for split in splits[:50]:
+            thread = threads_by_id.get(str(split.get("thread_id") or ""))
+            item = outlook_diag.split_diag(split, thread, result.as_of)
+            split_items.append(item)
+            outlook_diag.append(config, "split_diag", item)
+        outlook_diag.append(
+            config, "split_summary", outlook_diag.split_summary(split_items)
+        )
+        links = outlook_diag.thread_link_diags(
+            threads, set(hidden_ids), salt, as_of=result.as_of
+        )
+        for link in links:
+            outlook_diag.append(config, "thread_link", link)
+        reasons: dict[str, int] = {}
+        for link in links:
+            reason = str(link.get("reason") or "unknown")
+            reasons[reason] = reasons.get(reason, 0) + 1
+        outlook_diag.append(
+            config,
+            "thread_link_summary",
+            {
+                "pairs": len(links),
+                "scanned_threads": len(threads),
+                "capped": len(links) >= 50,
+                "reasons": {key: reasons[key] for key in sorted(reasons)},
+            },
+        )
+        reply_links = outlook_diag.reply_link_diags(
+            threads, set(hidden_ids), as_of=result.as_of
+        )
+        for link in reply_links:
+            outlook_diag.append(config, "reply_link", link)
+        outlook_diag.append(
+            config, "reply_link_summary", outlook_diag.reply_link_summary(reply_links)
+        )
+    except Exception:  # noqa: BLE001 - 診断で表示を止めない
+        pass
     previous = previous_view if isinstance(previous_view, dict) else {}
     preserved_summaries: dict[str, Any] = {}
     if (preserve_summaries or preserve_summaries_on_failure) and previous:

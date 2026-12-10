@@ -1,0 +1,20 @@
+{
+  "as_of": "2026-12-09T12:00:00+09:00",
+  "period": {"start": "2026-12-02T00:00:00+09:00", "end": "2026-12-09T12:00:00+09:00"},
+  "messages": [
+    {
+      "id": "outside-1-reply",
+      "subject": "Re: 匿名の依頼 10004",
+      "sender_name": "顧客A",
+      "sender_email": "customer@example.invalid",
+      "to": ["me@example.invalid"],
+      "received_at": "2026-12-09T10:00:00+09:00",
+      "folder": "inbox",
+      "is_from_me": false,
+      "conversation_id": "conv-outside-1",
+      "in_reply_to_hash": "hash-outside-1-parent-not-collected",
+      "references_hashes": ["hash-outside-1-parent-not-collected"],
+      "body": "対応しました。ありがとうございます。"
+    }
+  ]
+}

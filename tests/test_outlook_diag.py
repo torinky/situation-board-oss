@@ -201,6 +201,67 @@ class OutlookDiagTest(unittest.TestCase):
         for secret in ("SECRET", "secret@", "parent-secret", "child"):
             self.assertNotIn(secret, text)
 
+    def test_answer_block_reason_is_logged_without_content(self):
+        thread = Thread(id="t1", subject="SECRET SUBJECT", message_count=1)
+        thread.answer_block_reason = "cc"
+        diag = outlook_diag.thread_decision_diag(
+            thread,
+            self.config,
+            outlook_diag.get_salt(self.config),
+            as_of="2026-11-13",
+        )
+        self.assertEqual(diag["answer_block_reason"], "cc")
+        summary = outlook_diag.thread_decisions_summary(
+            [thread],
+            ai_enabled=False,
+            cache_hits=0,
+            ai_applied=0,
+            emitted=1,
+        )
+        self.assertEqual(summary["answer_block_reasons"], {"cc": 1})
+        text = json.dumps({"diag": diag, "summary": summary}, ensure_ascii=False)
+        self.assertNotIn("SECRET", text)
+
+    def test_hidden_thread_diag_reports_new_inbound_after_hidden(self):
+        sent = MailMessage(
+            id="m1",
+            subject="SECRET SUBJECT",
+            sender_name="SECRET NAME",
+            sender_email="secret@example.invalid",
+            sent_at="2026-11-12T09:00:00+09:00",
+            body="SECRET OUTBOUND BODY",
+            folder="sent",
+            is_from_me=True,
+        )
+        received = MailMessage(
+            id="m2",
+            subject="SECRET SUBJECT",
+            sender_name="SECRET NAME",
+            sender_email="secret@example.invalid",
+            received_at="2026-11-12T10:00:00+09:00",
+            body="SECRET INBOUND BODY",
+            folder="inbox",
+        )
+        thread = Thread(id="t1", subject="SECRET SUBJECT", messages=[sent, received])
+        thread.answer_block_reason = "closing"
+        preview = {
+            "hidden_reason_code": "done",
+            "thread_hidden_at": "2026-11-12T09:30:00+09:00",
+        }
+        diag = outlook_diag.hidden_thread_diag(
+            thread,
+            preview,
+            outlook_diag.get_salt(self.config),
+            as_of="2026-11-13",
+        )
+        self.assertTrue(diag["new_inbound_after_hidden"])
+        self.assertEqual(diag["hidden_reason_code"], "done")
+        summary = outlook_diag.hidden_threads_summary([diag], emitted=1)
+        self.assertEqual(summary["hidden_with_new_inbound"], 1)
+        text = json.dumps({"diag": diag, "summary": summary}, ensure_ascii=False)
+        for secret in ("SECRET", "secret@"):
+            self.assertNotIn(secret, text)
+
     def test_thread_decisions_summary_includes_prompt_version(self):
         thread = Thread(id="t1", subject="件名", message_count=1)
         summary = outlook_diag.thread_decisions_summary(
@@ -977,6 +1038,187 @@ class OutlookCollectAuditTest(unittest.TestCase):
         self.assertEqual(scope["declared"], ["inbox", "sent"])
         self.assertEqual(scope["read"], ["inbox", "sent"])
         self.assertEqual(scope["unsupported"], [])
+
+
+class ThreadLinkDiagTest(unittest.TestCase):
+    def test_same_topic_pair_is_logged_without_content(self):
+        salt = "salt"
+        sent = MailMessage(
+            id="m1",
+            subject="非公開の件名",
+            sender_name="自分",
+            sender_email="me@example.invalid",
+            to=["a@example.invalid"],
+            is_from_me=True,
+            sent_at="2026-12-09T09:00:00+09:00",
+            body="SECRET BODY",
+        )
+        received = MailMessage(
+            id="m2",
+            subject="非公開の件名",
+            sender_name="顧客A",
+            sender_email="a@example.invalid",
+            to=["me@example.invalid"],
+            received_at="2026-12-09T10:00:00+09:00",
+            body="SECRET BODY",
+        )
+        left = Thread(id="t1", subject="非公開の件名", messages=[sent])
+        left.conversation_topic = "非公開の件名"
+        left.category = "wait"
+        left.counterpart = "customer"
+        right = Thread(id="t2", subject="非公開の件名", messages=[received])
+        right.conversation_topic = "非公開の件名"
+        right.category = "act"
+        right.counterpart = "customer"
+        links = outlook_diag.thread_link_diags(
+            [left, right], set(), salt, as_of="2026-12-09T12:00:00+09:00"
+        )
+        self.assertEqual(len(links), 1)
+        self.assertEqual(links[0]["reason"], "single_opposite_unmerged")
+        text = json.dumps(links, ensure_ascii=False)
+        self.assertNotIn("非公開の件名", text)
+        self.assertNotIn("SECRET", text)
+        self.assertIn("topic_hash", links[0])
+
+    def test_reply_link_reports_parent_in_other_thread_without_content(self):
+        sent = MailMessage(
+            id="m1",
+            subject="非公開の件名",
+            sender_name="自分",
+            sender_email="me@example.invalid",
+            to=["a@example.invalid"],
+            is_from_me=True,
+            sent_at="2026-12-09T09:00:00+09:00",
+            body="SECRET BODY",
+            internet_message_id_hash="parent-hash",
+            conversation_id="conv-sent",
+        )
+        reply = MailMessage(
+            id="m2",
+            subject="非公開の件名",
+            sender_name="顧客A",
+            sender_email="a@example.invalid",
+            to=["me@example.invalid"],
+            received_at="2026-12-09T10:00:00+09:00",
+            body="SECRET BODY",
+            in_reply_to_hash="parent-hash",
+            conversation_id="conv-reply",
+        )
+        parent = Thread(id="t1", subject="非公開の件名", messages=[sent])
+        parent.category = "wait"
+        parent.counterpart = "customer"
+        reply_thread = Thread(id="t2", subject="非公開の件名", messages=[reply])
+        reply_thread.category = "act"
+        reply_thread.counterpart = "customer"
+        links = outlook_diag.reply_link_diags(
+            [parent, reply_thread],
+            {"t2"},
+            as_of="2026-12-09T12:00:00+09:00",
+        )
+        self.assertEqual(len(links), 1)
+        self.assertFalse(links[0]["same_thread"])
+        self.assertTrue(links[0]["parent_found"])
+        self.assertEqual(links[0]["parent_thread_id"], "t1")
+        self.assertTrue(links[0]["reply_hidden"])
+        self.assertEqual(links[0]["reference_kind"], "in_reply_to")
+        self.assertEqual(links[0]["reason"], "reply_hidden")
+        summary = outlook_diag.reply_link_summary(links)
+        self.assertEqual(summary["reply_hidden"], 1)
+        text = json.dumps(links, ensure_ascii=False)
+        self.assertNotIn("非公開の件名", text)
+        self.assertNotIn("SECRET", text)
+        self.assertNotIn("a@example.invalid", text)
+
+    def test_reply_link_reports_missing_parent(self):
+        reply = MailMessage(
+            id="m2",
+            subject="非公開の件名",
+            sender_name="顧客A",
+            sender_email="a@example.invalid",
+            received_at="2026-12-09T10:00:00+09:00",
+            body="SECRET BODY",
+            in_reply_to_hash="missing-parent",
+        )
+        thread = Thread(id="t2", subject="非公開の件名", messages=[reply])
+        thread.category = "read"
+        links = outlook_diag.reply_link_diags(
+            [thread], set(), as_of="2026-12-09T12:00:00+09:00"
+        )
+        self.assertEqual(len(links), 1)
+        self.assertFalse(links[0]["parent_found"])
+        self.assertEqual(links[0]["reason"], "parent_missing")
+        summary = outlook_diag.reply_link_summary(links)
+        self.assertEqual(summary["parent_missing"], 1)
+
+    def test_split_diag_reports_latest_topic_position(self):
+        latest = {
+            "message_id": "m5",
+            "message_index": 4,
+            "quoted": True,
+            "is_latest": True,
+        }
+        split = {
+            "thread_id": "t1",
+            "topics": [
+                {"message_id": "m2", "message_index": 1},
+                {"message_id": "m3", "message_index": 2},
+                {"message_id": "m4", "message_index": 3},
+                latest,
+            ],
+            "latest_at": "2026-12-09T10:00:00+09:00",
+            "latest_message_id": "m5",
+            "latest_message_index": 4,
+            "latest_message_total": 5,
+            "latest_is_from_me": False,
+        }
+        thread = Thread(id="t1", subject="非公開の件名", messages=[])
+        thread.latest_received_at = "2026-12-09T10:00:00+09:00"
+        item = outlook_diag.split_diag(split, thread, "2026-12-09T12:00:00+09:00")
+        self.assertTrue(item["latest_topic_present"])
+        self.assertEqual(item["latest_topic_index"], 3)
+        self.assertFalse(item["latest_topic_in_first3"])
+        self.assertTrue(item["latest_topic_is_quote"])
+        summary = outlook_diag.split_summary([item])
+        self.assertEqual(summary["latest_topic_not_in_first3"], 1)
+
+    def test_split_diag_reports_latest_inbound_not_used(self):
+        sent = MailMessage(
+            id="m1",
+            subject="非公開の件名",
+            sender_name="自分",
+            sender_email="me@example.invalid",
+            to=["a@example.invalid"],
+            is_from_me=True,
+            sent_at="2026-12-09T11:00:00+09:00",
+            body="SECRET BODY",
+        )
+        received = MailMessage(
+            id="m2",
+            subject="非公開の件名",
+            sender_name="顧客A",
+            sender_email="a@example.invalid",
+            to=["me@example.invalid"],
+            received_at="2026-12-09T10:00:00+09:00",
+            body="SECRET BODY",
+        )
+        thread = Thread(id="mail:thread:t1", subject="非公開の件名", messages=[received, sent])
+        thread.latest_received_at = "2026-12-09T10:00:00+09:00"
+        thread.category = "wait"
+        split = {
+            "thread_id": thread.id,
+            "topics": [{"id": "u1"}],
+            "latest_at": "2026-12-09T11:00:00+09:00",
+            "latest_is_from_me": True,
+            "latest_message_index": 1,
+            "latest_message_total": 2,
+        }
+        item = outlook_diag.split_diag(split, thread, "2026-12-09T12:00:00+09:00")
+        self.assertTrue(item["latest_is_from_me"])
+        self.assertTrue(item["latest_inbound_present"])
+        self.assertFalse(item["latest_inbound_is_latest"])
+        summary = outlook_diag.split_summary([item])
+        self.assertEqual(summary["latest_outbound"], 1)
+        self.assertEqual(summary["missing_latest_inbound"], 1)
 
 
 if __name__ == "__main__":

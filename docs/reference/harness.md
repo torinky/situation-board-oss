@@ -22,7 +22,7 @@ superseded_by: null
 | OpenCode 設定 | `.opencode/opencode.json` | 自動 | 権限、監視対象、MCP、プラグイン |
 | Claude Code 設定 | `.claude/settings.json` | 自動 | 権限、MCP の有効化 |
 | MCP | `opencode.json` と `.mcp.json` | 自動 | Playwright と Context7（開発機のみ） |
-| スキル | `.claude/skills/*/SKILL.md` | 必要時 | 調査、検査、モック確認、振り返り、設計、UI テキストの手順 |
+| スキル | `.claude/skills/*/SKILL.md` | 必要時 | 調査、検査、モック確認、振り返り、設計、UI テキスト、issue 同期の手順 |
 | 外部スキル | `.agents/skills/` と `skills-lock.json` | 必要時 | 取得元と commit を固定したスキル |
 | サブエージェント | `.claude/agents/` と `.opencode/agents/` | 明示 | 読み取り専用の監査 |
 | コマンド | `.opencode/commands/*.md` | 明示 | 振り返り、ハーネス監査 |
@@ -38,6 +38,10 @@ superseded_by: null
 - MCP は `opencode.json` と `.mcp.json` の両方に必要である。
   サーバ名、起動コマンド、URL の一致を `check_harness.py` で確認する。
 - 同じ規則を `AGENTS.md` とスキルへ二重に書かない。正本を1つ決め、他はリンクにする。
+- issue と実装のずれは `.claude/skills/issue-sync/` の手順で点検する。
+  点検では全チェックボックスを見直し、証拠のある項目だけを付け、残す項目には理由をコメントに書く。
+  機械検査は `scripts/issue_audit.py` で、`gh issue list` と `git log` を突き合わせる。
+  `--require-review` は、全 open issue に点検コメントがあることを確かめる。
 - UI テキストの規範は `docs/reference/ui-text-guidelines.md` に置く。
   `.claude/skills/ui-text-writing/` は書き方の手順だけを持ち、語の一覧を複製しない。
   `.claude/skills/mock-review/` はモックの確認順だけを持ち、画面固有の判断を複製しない。

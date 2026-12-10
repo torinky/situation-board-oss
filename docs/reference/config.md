@@ -50,7 +50,9 @@ Outlook を使うか、AI を使うか、接続先、モデルID、APIキーの�
 | キー | 意味 | 既定 |
 |---|---|---|
 | `sources.outlook.mode` | `auto` / `dummy` / `live` | `auto` |
-| `sources.outlook.folders` | 読むフォルダの役割。`inbox` と `sent` だけを受け付ける。未対応の役割は読まず監査に数える | `["inbox", "sent"]` |
+| `sources.outlook.folders` | 読むフォルダの役割。`inbox`、`sent`、`all` を受け付ける。`all` は既定メールボックスのサブフォルダを含む。未対応の役割は読まず監査に数える。セットアップと更新は `["all"]` を書く | セットアップ後は `["all"]`。設定が無いときのフォールバックは `["inbox", "sent"]` |
+| `sources.outlook.folder_paths` | 取得するフォルダのパス。空なら `folders` の役割どおり。設定画面で選んだフォルダだけを読む | `[]` |
+| `sources.outlook.folder_setup_done` | 初回のフォルダ設定を終えたか。`false` のとき起動後に設定画面を開く | 新規は `false` |
 | `sources.outlook.overlap_days` | 受信トレイから取得する日数 | `7` |
 | `sources.outlook.sent_overlap_days` | 送信済みから取得する日数。0は自動（受信、表示期間、AI 整理期間の最長。`cache_days` を30日で頭打ち） | `0` |
 | `sources.outlook.thread_merge_max_gap_days` | 返信ヘッダや件名でスレッドをまとめてよい最大の間隔（日）。整数以外は既定 14 に戻し、1〜365 に収める | `14` |
@@ -58,7 +60,12 @@ Outlook を使うか、AI を使うか、接続先、モデルID、APIキーの�
 | `sources.outlook.max_items_per_folder` | 1フォルダあたりの取得上限。`inbox_max_items` と `sent_max_items` の既定 | `500` |
 | `sources.outlook.inbox_max_items` | 受信トレイで採用する件数の上限。未設定なら `max_items_per_folder` | `500` |
 | `sources.outlook.sent_max_items` | 送信済みで採用する件数の上限。未設定なら `max_items_per_folder` | `500` |
+| `sources.outlook.other_max_items` | 受信・送信以外の1フォルダで採用する件数の上限 | `200` |
 | `sources.outlook.max_scanned_per_folder` | 1フォルダで走査する件数の上限。0は自動で採用上限の2倍 | `0` |
+| `sources.outlook.folder_time_budget_seconds` | 1フォルダの走査時間の上限（秒）。超えたら次回へ送る。5〜60 | `20` |
+| `sources.outlook.collect_budget_seconds` | 1回の取得で使う時間の上限（秒）。超えたら次のフォルダから次回に回す。30〜600 | `80` |
+| `sources.outlook.archive_budget_seconds` | 検索用の保管を1回で進める時間の上限（秒）。超えたら次回に回す | `80` |
+| `sources.outlook.skip_system_folders` | 削除済み、迷惑メール、同期の問題、RSS などの既定フォルダを飛ばす | `true` |
 | `sources.outlook.timeout_seconds` | Outlook ワーカーの制限時間（秒）。15〜600 に丸める | `120` |
 | `sources.outlook.exclude_sensitivity` | 取得しない機密区分。`2` は Private、`3` は Confidential | `[2, 3]` |
 | `sources.outlook.dummy_fixture` | dummy で読む fixture のパス | `fixtures/mock/normal.json` |
@@ -195,8 +202,11 @@ AI が使えるときは前回の要約を残し、AI が使えないときは A
 standalone も `%EDGEAI_HOME%\bin\python\python\python.exe` を共有する。
 client-setup が既にある PC では、その Python を再利用する。
 `runtime.json` は `%LOCALAPPDATA%\SituationBoard\runtime.json` にあり、
-`source`、`runtime_id`、`python`（絶対パス）、`edgeai_home`、
+`source`、`python_mode`、`copied_files`、`runtime_id`、`python`（絶対パス）、`edgeai_home`、
 `python_version`、`pywin32_version` を持つ。
+`source` は配布物の種類で、`bundled`（standalone）か `client-setup` である。
+`python_mode` は実際の扱いで、`copied`（同梱を複写）、`reused`（既存を再利用）、
+`shared`（client-setup の共有 Python）のどれかである。
 `python` は `%LOCALAPPDATA%\EdgeAI\bin\python\python\python.exe` を指す。
 環境変数は起動用 `.cmd` が `setlocal` の中で設定する。
 通常はユーザー環境変数とマシン環境変数を変更しない。

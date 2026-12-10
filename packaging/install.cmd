@@ -5,8 +5,18 @@ rem Args: --no-selftest / --force / --version VERSION
 
 rem Use the bundled runtime when this is the standalone package.
 rem Otherwise use client-setup's Python. Do not use bare "python".
+rem Decide from profile.json, not from a runtime folder. A client-setup zip
+rem extracted over an old standalone folder can leave a stale runtime folder.
 set "SB_STANDALONE="
-if exist "%~dp0runtime" set "SB_STANDALONE=1"
+if not exist "%~dp0profile.json" goto :package_known
+findstr /r /c:"profile.*standalone" "%~dp0profile.json" >nul 2>nul
+if not errorlevel 1 set "SB_STANDALONE=1"
+:package_known
+if defined SB_STANDALONE (
+  echo Package: standalone - Python bundled
+) else (
+  echo Package: client-setup - shared Python
+)
 if not defined EDGEAI_HOME set "EDGEAI_HOME=%LOCALAPPDATA%\EdgeAI"
 set "PY="
 if defined SB_STANDALONE (
@@ -18,6 +28,7 @@ if defined SB_STANDALONE (
 if not defined PY (
   echo.
   echo No Python runtime was found.
+  echo   Expected: "%EDGEAI_HOME%\bin\python\python\python.exe"
   if defined SB_STANDALONE (
     echo The bundled runtime is incomplete. Extract the zip again.
   ) else (

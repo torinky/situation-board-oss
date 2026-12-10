@@ -53,6 +53,7 @@ client-setup が既にある配布先には Python を置かない。詳細は `
 `.claude/skills/retrospective` から symlink する。
 Windows では symlink が実体化して解決できないことがある。その場合は `.opencode/skills/retrospective` を直接読む。
 Windows とエアギャップの制約は `windows-airgap-dev` で模擬し、`windows-constraints-auditor` に監査させる。
+issue と実装のずれは `issue-sync` で点検し、証拠のあるチェックボックスだけを更新する。`scripts/issue_audit.py` で作業漏れを検査する。
 外部スキルは `.agents/skills/` に置き、`skills-lock.json` で取得元と commit を固定する。
 
 ## AI ハーネス

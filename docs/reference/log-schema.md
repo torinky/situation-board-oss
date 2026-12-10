@@ -144,15 +144,22 @@ PYTHONPATH=src python3 -m situation_board doctor
 メールの内容は残さず、次の形だけを1行1イベントで書く。
 
 ```json
-{"ts":"...","event":"collect","message_count":15,"messages":[{"id":"<hash>","thread_id":"<hash>","subject_hash":"<hash>","subject_len":24,"sender_hash":"<hash>","sender_len":12,"to_count":2,"cc_count":0,"body_hash":"<hash>","body_len":1834,"line_count":42,"has_original_message":true,"has_from_header":true,"has_sent_header":false,"has_japanese_header":false,"has_on_wrote":false,"has_gt_quote":true,"has_signature":true,"has_forwarded":false,"body_format":1,"attachment_count":1,"has_entry_id":true,"has_store_id":true,"has_conversation_id":true,"has_internet_message_id":true,"folder":"inbox","from_me":false,"received_at":"..."}]}
+{"ts":"...","event":"collect","message_count":15,"messages":[{"id":"<hash>","thread_id":"<hash>","subject_hash":"<hash>","subject_len":24,"sender_hash":"<hash>","sender_len":12,"to_count":2,"cc_count":0,"body_hash":"<hash>","body_len":1834,"line_count":42,"has_original_message":true,"has_from_header":true,"has_sent_header":false,"has_japanese_header":false,"has_on_wrote":false,"has_gt_quote":true,"has_signature":true,"has_forwarded":false,"body_format":1,"attachment_count":1,"has_entry_id":true,"has_store_id":true,"has_conversation_id":true,"has_internet_message_id":true,"internet_message_id_hash":"<hash>","in_reply_to_hash":"<hash>","references_hashes":["<hash>"],"conversation_id_hash":"<hash>","store_id_hash":"<hash>","folder":"inbox","from_me":false,"received_at":"..."}]}
 ```
 
 - ハッシュはインストールごとの salt（`data/outlook-diagnostics.salt`）を使う。
 - 件名、送信者、宛先、本文、添付名の生値は入れない。
+- `collect` の `internet_message_id_hash`、`in_reply_to_hash`、`references_hashes` は
+  返信の親子を後から照合するためのハッシュ。生の Message-ID は書かない。
+  `conversation_id_hash`、`store_id_hash` も salt 付きハッシュだけを書く。
 - `collect` の `audit` には、フォルダごとに `role`、`path_hash`、日数、上限、件数だけを書く。
   `path`、`name`、件名、本文、宛先、生の ID は書かない。
   `scope` は役割の一覧だけ、`window_days_by_role` は役割ごとの日数だけを書く。
-  `cap_reason` は `kept` / `scan` / `none` の列挙だけを書く。
+  `cap_reason` は `kept` / `scan` / `time` / `none` の列挙だけを書く。
+  `time_capped` と `elapsed_ms` で、フォルダの時間切れと処理時間を書く。
+  `collect` には開始位置 `offset`、次回位置 `next_offset`、全体のフォルダ数
+  `total_folders`、処理数 `processed`、次回へ送った数 `deferred`、
+  途中終了 `partial` だけを書く。
 
 ```json
 {"audit":{"window_days":7,"max_items_per_folder":500,"scope":{"declared":["inbox","sent","archive"],"read":["inbox","sent"],"unsupported":["archive"]},"window_days_by_role":{"inbox":7,"sent":21},"folders":[{"role":"inbox","path_hash":"<hash>","window_days":7,"max_items":500,"max_scanned":1000,"total":123,"restricted":80,"window_out":43,"scanned":80,"kept":75,"cap_hit":false,"cap_reason":"none","non_mail":2,"sensitivity":1,"item_error":0,"missing_entry_id":0,"missing_conversation_id":5,"missing_body":0,"duplicates":0,"sort_skipped":false}],"totals":{"total":123,"restricted":80,"window_out":43,"scanned":80,"kept":75,"cap_hit":false,"non_mail":2,"sensitivity":1,"item_error":0,"missing_entry_id":0,"missing_conversation_id":5,"missing_body":0,"duplicates":0}}}
@@ -161,6 +168,8 @@ PYTHONPATH=src python3 -m situation_board doctor
 - 予定を読んだときは `calendar` イベントに、`as_of`、`event_count`、`private_count`、
   `all_day_count`、`tentative_count`、`with_location_count` を書く。
   件名、場所、主催者、参加者は書かない。
+- 検索用の保管を進めたときは `archive_collect` に、`ok`、`stored`、`scanned`、
+  `folders`、`partial`、`error` だけを書く。件名、本文、宛先、実パスは書かない。
 - 取得に失敗したときは、`collect_error` と例外コードだけを書く。
   `com_timeout` のときは `timeout_seconds` と、ワーカーが残した `progress` の
   `last`（段階、フォルダ、走査件数、経過ミリ秒）を書く。件名と本文は書かない。
@@ -222,13 +231,17 @@ PYTHONPATH=src python3 -m situation_board doctor
 続けて `thread_decisions_summary` に件数だけを書く。
 
 ```json
-{"ts":"...","event":"thread_decision","thread_id":"<hash>","first_at":"...","last_at":"...","first_age_days":3,"last_age_days":1,"message_count":3,"inbound_count":2,"outbound_count":1,"unread_count":0,"last_direction":"out","last_time_source":"sent_at","latest_inbound_age_days":1,"latest_inbound_present":true,"latest_inbound_index":1,"latest_outbound_age_days":1,"latest_outbound_present":true,"latest_outbound_index":2,"conversation_key_kind":"conversation_id","thread_signal":"conversation_id","reference_depth":0,"has_in_reply_to":false,"has_references":false,"has_conversation_index":false,"headers_used_count":0,"list_id_present":false,"auto_submitted":false,"ticket_conflict":false,"manual_override":false,"conversation_topic_present":true,"merged_by_topic":false,"merge_guard":null,"conversation_id_presence":"all","conversation_id_distinct_count":1,"folders_present":["inbox","sent"],"folder_message_counts":{"inbox":2,"sent":1},"window_days":7,"addressed":"to","me_email_count":1,"me_name_count":1,"reply_raw_len":120,"reply_stripped_len":20,"reply_empty":false,"rule_category":"read","rule_reason_code":"closing_inbound_ack_outbound","rule_closed":true,"rule_answered":false,"request_body":false,"request_subject":false,"sent_last_intent":"informational","open_inbound_requests":0,"open_outbound_promises":0,"open_outbound_requests":0,"unresolved_owner":"none","direction_guard_applied":false,"completion_direction":"inbound","latest_inbound_closed":true,"latest_outbound_closed":false,"excerpt_source":"last","excerpt_from_me":true,"excerpt_len":20,"ai_enabled":true,"ai_applied":false,"ai_skip_reason":null,"prompt_version":"classify-v7","cache_hit":true,"final_category":"read","final_source":"llm","ui_completion_candidate":false,"source_status":"go"}
+{"ts":"...","event":"thread_decision","thread_id":"<hash>","first_at":"...","last_at":"...","first_age_days":3,"last_age_days":1,"message_count":3,"inbound_count":2,"outbound_count":1,"unread_count":0,"last_direction":"out","last_time_source":"sent_at","latest_inbound_age_days":1,"latest_inbound_present":true,"latest_inbound_index":1,"latest_outbound_age_days":1,"latest_outbound_present":true,"latest_outbound_index":2,"conversation_key_kind":"conversation_id","thread_signal":"conversation_id","reference_depth":0,"has_in_reply_to":false,"has_references":false,"has_conversation_index":false,"headers_used_count":0,"list_id_present":false,"auto_submitted":false,"ticket_conflict":false,"manual_override":false,"conversation_topic_present":true,"merged_by_topic":false,"merge_guard":null,"conversation_id_presence":"all","conversation_id_distinct_count":1,"folders_present":["inbox","sent"],"folder_message_counts":{"inbox":2,"sent":1},"window_days":7,"addressed":"to","me_email_count":1,"me_name_count":1,"reply_raw_len":120,"reply_stripped_len":20,"reply_empty":false,"rule_category":"read","rule_reason_code":"closing_inbound_ack_outbound","rule_closed":true,"rule_answered":false,"request_body":false,"request_subject":false,"sent_last_intent":"informational","open_inbound_requests":0,"open_outbound_promises":0,"open_outbound_requests":0,"unresolved_owner":"none","direction_guard_applied":false,"completion_direction":"inbound","answer_block_reason":null,"latest_inbound_closed":true,"latest_outbound_closed":false,"excerpt_source":"last","excerpt_from_me":true,"excerpt_len":20,"ai_enabled":true,"ai_applied":false,"ai_skip_reason":null,"prompt_version":"classify-v7","cache_hit":true,"final_category":"read","final_source":"llm","ui_completion_candidate":false,"source_status":"go"}
 ```
 
 - `ui_completion_candidate` は、UI の完了候補と同じ条件にする。
   完了または回答の候補で、最後の送信者が自分でないときだけ `true` にする。
   受信側の完了の後に自分の相づちだけが続くスレッドは、`rule_closed` が `true` でも
   最後の送信者が自分なので `ui_completion_candidate` は `false` になる。
+- `answer_block_reason` は、回答候補にしなかった理由コード。
+  `outbound_last`、`no_outbound`、`cc`、`not_to_me`、`noise`、`auto_reply`、
+  `empty`、`closing`、`blocker`、`request_body`、`pending`、`unknown` のどれか。
+  回答候補になったときは `null`。本文、件名、宛先、引用は書かない。
 
 - スレッド ID は `outlook_diag.diag_hash` と `data/outlook-diagnostics.salt` でハッシュする。
   生の EntryID、ConversationID、件名、本文、宛先、表示名は書かない。
@@ -258,10 +271,58 @@ PYTHONPATH=src python3 -m situation_board doctor
 - `ai_skip_reason` は `disabled`、`skip_ai`、`error`、`not_selected` のどれか。
 - `prompt_version` は実効プロンプトの版。`latest_inbound_present` と `latest_outbound_present` は方向別の最新メールの有無だけを持ち、内容は持たない。
 - `thread_decisions_summary` は `visible`、`emitted`、`categories`、`reason_codes`、
-  `cache_hits`、`ai_applied`、`ai_enabled`、`window_days` と、取得できたときの
-  `source_status`、`source_error_code` を持つ。
+  `answer_block_reasons`、`cache_hits`、`ai_applied`、`ai_enabled`、`window_days` と、
+  取得できたときの `source_status`、`source_error_code` を持つ。
 - 取得件数（走査数、上限切れ、フォルダ総数）は、このイベントに含めない。
   まだ数えていない値を 0 として偽らない。
+
+非表示のスレッドは `thread_decision` に出ない。新着が来ても隠れたままかを確かめるため、
+`thread_hidden` を最大50件と、続けて `thread_hidden_summary` を書く。
+```json
+{"ts":"...","event":"thread_hidden","thread_id":"<hash>","message_count":2,"inbound_count":2,"outbound_count":0,"latest_inbound_present":true,"latest_inbound_age_days":0,"latest_outbound_present":false,"latest_outbound_age_days":null,"hidden_reason_code":"done","hidden_at":"2026-12-09T09:30:00+09:00","new_inbound_after_hidden":true,"category":"read","addressed":"to","answer_block_reason":"closing","ui_completion_candidate":true}
+```
+- `hidden_reason_code` は `done`、`spam`、`null` のどれか。
+- `new_inbound_after_hidden` は、最後の受信が非表示にした時刻より後のときだけ `true`。
+  件名、本文、宛先、非表示の理由文は書かない。
+- `thread_hidden_summary` は `hidden`、`emitted`、`hidden_with_new_inbound`、
+  `hidden_reason_codes` を持つ。
+- `thread_decision` と `thread_hidden` の `topic_hash` は、`ConversationTopic` を
+  salt 付きでハッシュした値。件名そのものは書かない。
+同じ話題なのに別スレッドのまま残った組を調べるため、`thread_link` を最大50件と、
+続けて `thread_link_summary` を書く。`thread_link` は診断専用で、スレッドの結合、
+分類、表示には使わない。
+```json
+{"ts":"...","event":"thread_link","topic_hash":"<hash>","left_id":"mail:thread:...","right_id":"mail:thread:...","left_direction":"out","right_direction":"in","left_message_count":1,"right_message_count":1,"left_inbound_age_days":null,"right_inbound_age_days":0,"left_outbound_age_days":0,"right_outbound_age_days":null,"left_category":"wait","right_category":"act","left_hidden":false,"right_hidden":false,"same_counterpart":true,"reason":"single_opposite_unmerged"}
+```
+- `reason` は `same_direction`、`single_opposite_unmerged`、`out_before_in_unmerged`、
+  `topic_shared_unmerged`、`hidden_peer` のどれか。
+- 件名、本文、宛先、表示名、生の `ConversationTopic` は書かない。
+- `thread_link_summary` は `pairs`、`scanned_threads`、`capped`、`reasons` を持つ。
+  `scanned_threads` は比較したスレッド数、`capped` は50組で打ち切ったかである。
+受信した返信の親が、同じスレッド・別スレッド・取得外のどれかを調べるため、
+`reply_link` を最大100件と、続けて `reply_link_summary` を書く。
+```json
+{"ts":"...","event":"reply_link","reply_thread_id":"mail:thread:...","reply_category":"act","reply_hidden":false,"reply_age_days":0,"has_in_reply_to":true,"reference_count":1,"parent_found":true,"parent_thread_id":"mail:thread:...","parent_category":"wait","parent_hidden":false,"parent_age_days":0,"same_thread":false,"same_topic":true,"same_counterpart":true,"conversation_id_match":false,"reference_kind":"in_reply_to","reason":"parent_other_thread"}
+```
+- `reason` は `same_thread`、`parent_other_thread`、`parent_hidden`、`reply_hidden`、
+  `parent_missing` のどれか。
+- `parent_missing` は、返信ヘッダの親が取得したメールの中にないことを示す。
+  取得期間の外、別フォルダ、別アカウントのどれかは、このログだけでは決めない。
+- `reply_link_summary` は `links`、`same_thread`、`parent_other_thread`、`parent_hidden`、
+  `reply_hidden`、`parent_missing`、`same_topic`、`conversation_id_match` を持つ。
+- 件名、本文、宛先、表示名、生の Message-ID は書かない。
+SPLIT が最新の受信を材料にしているかを調べるため、`split_diag` を最大50件と、
+続けて `split_summary` を書く。
+```json
+{"ts":"...","event":"split_diag","thread_id":"mail:thread:...","topic_count":2,"latest_message_total":6,"latest_message_index":5,"latest_is_from_me":true,"latest_inbound_present":true,"latest_inbound_age_days":1,"latest_inbound_is_latest":false,"latest_topic_present":true,"latest_topic_index":0,"latest_topic_in_first3":true,"latest_topic_is_quote":false,"category":"wait"}
+```
+- `latest_inbound_is_latest` が `false` で `latest_is_from_me` が `true` なら、
+  SPLIT の最新が自分の送信で、相手の最新回答より後である。
+- `latest_topic_present` は最新メールが SPLIT の話題に残っているか。
+  `latest_topic_in_first3` は画面が先頭3件だけを出すときに最新が見えるか。
+  `latest_topic_is_quote` は最新の話題が引用部分かどうか。
+- `split_summary` は `splits`、`latest_outbound`、`missing_latest_inbound`、
+  `latest_topic_missing`、`latest_topic_not_in_first3` を持つ。
 
 ## 7.5 起動と更新のログ
 
