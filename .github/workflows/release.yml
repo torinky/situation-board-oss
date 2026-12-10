@@ -67,12 +67,13 @@ jobs:
             exit 1
           fi
 
-      # build.cmd は既定で standalone を作る。Release では両方そろえる。
+      # 公開ツリーには docs/retrospectives を置かない。
+      # 振り返りは非公開側の記録なので、公開 Release のパッケージ検査では省略する。
       - name: Build packages
         shell: pwsh
         env:
           VERSION: ${{ steps.release.outputs.version }}
-        run: ./scripts/build.cmd -Profile all -Version $env:VERSION
+        run: ./scripts/build.cmd -Profile all -Version $env:VERSION -SkipRetrospective
 
       - name: Verify packages
         shell: pwsh

@@ -71,6 +71,8 @@ Release は自動で公開しない。添付物を確認してから公開する
 
 このワークフローは公開リポジトリでだけ動く。
 私有リポジトリのタグでは何もしない。
+公開ツリーには `docs/retrospectives/` を置かないため、Release のパッケージ作成では
+`-SkipRetrospective` を付ける。テスト、UI テキスト、ドキュメント検査は省略しない。
 Release の作成に `contents: write` を使う。
 公開リポジトリの Actions の権限が読み取りだけなら、Release の作成で止まる。
 

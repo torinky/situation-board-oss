@@ -37,7 +37,9 @@ param(
 
     [string]$StageDir = "",
 
-    [switch]$SkipPrecheck
+    [switch]$SkipPrecheck,
+
+    [switch]$SkipRetrospective
 )
 
 $ErrorActionPreference = "Stop"
@@ -234,6 +236,7 @@ try {
             $packageArgs += @("--stage-dir", $StageDir)
         }
         if ($SkipPrecheck) { $packageArgs += "--skip-tests" }
+        if ($SkipRetrospective) { $packageArgs += "--skip-retrospective" }
         Invoke-Python -Python $python -Arguments $packageArgs
     }
 
