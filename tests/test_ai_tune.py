@@ -115,7 +115,7 @@ class AITuneTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         STATE.update(mode="ok", hide_context=False, overflow_at=0)
-        self.config = load_config()
+        self.config = load_config(ROOT / "config" / "config.example.json", root=ROOT)
         self.config["app"]["data_dir"] = self.tmp.name
         self.config["ai"].update(
             {

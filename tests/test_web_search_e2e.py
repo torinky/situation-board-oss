@@ -153,6 +153,34 @@ class SearchBrowserTest(unittest.TestCase):
                 browser.close()
 
 
+    def test_sort_menu_shows_labels(self):
+        with sync_playwright() as playwright:
+            try:
+                browser = playwright.chromium.launch()
+            except Exception as exc:  # noqa: BLE001 - ブラウザ未導入は skip
+                self.skipTest(f"Chromium を起動できないため skip: {exc}")
+            try:
+                page = browser.new_page(viewport={"width": 985, "height": 900})
+                page.goto(self.page_path.as_uri())
+                page.fill("#sb-search-input", "検収")
+                page.wait_for_selector(
+                    "#sb-search-offscreen:not([hidden])", timeout=5000
+                )
+                page.click(".sb-search-sort-btn")
+                menu = page.locator(".sb-search-sort-menu")
+                menu.wait_for(state="visible", timeout=5000)
+                text = menu.inner_text()
+                self.assertIn("関連度", text)
+                self.assertIn("一致度が高い順", text)
+                self.assertIn("新しい順", text)
+                self.assertNotIn("[object", text)
+                page.click('[data-sort-key="newest"]')
+                self.assertEqual(
+                    page.locator(".sb-search-sort-value").inner_text(), "新しい順"
+                )
+            finally:
+                browser.close()
+
     def test_ime_composition_does_not_search_until_commit(self):
         with sync_playwright() as playwright:
             try:

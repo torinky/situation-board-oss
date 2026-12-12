@@ -60,4 +60,6 @@
 
 - `update.manifest` は共有フォルダの `latest.json` を指す。
 - 実パスは `site/config.json` に置く。
+- 配布パッケージ直下の `update-manifest.txt` と、`latest.json` と同じフォルダの
+  `update-manifest.txt` でも指定できる。後者が優先される。
 - `update.enabled` が false のときは、更新確認を行わない。

@@ -42,7 +42,7 @@ class LoggingTest(unittest.TestCase):
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.config = load_config()
+        self.config = load_config(ROOT / "config" / "config.example.json", root=ROOT)
         self.config["app"]["data_dir"] = str(Path(self.tmp.name) / "data")
         self.config["logging"]["dir"] = str(Path(self.tmp.name) / "logs")
         ensure_logs(self.config)

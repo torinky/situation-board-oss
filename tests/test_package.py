@@ -22,6 +22,7 @@ def build_package(
     *,
     profile: str = "client-setup",
     runtime_dir: Path | None = None,
+    extra_args: list[str] | None = None,
 ) -> Path:
     args = [
         sys.executable,
@@ -37,6 +38,8 @@ def build_package(
     ]
     if runtime_dir is not None:
         args.extend(["--runtime-dir", str(runtime_dir)])
+    if extra_args:
+        args.extend(extra_args)
     proc = subprocess.run(
         args,
         cwd=ROOT,
@@ -895,6 +898,85 @@ class PackageTests(unittest.TestCase):
         record = json.loads(logs[0].read_text(encoding="utf-8"))
         self.assertEqual(record["stage"], "runtime")
         self.assertIn("python.exe", " ".join(record["missing"]))
+
+
+class NotesTests(unittest.TestCase):
+    """latest.json の変更点の読み書き。"""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tmp = tempfile.TemporaryDirectory(prefix="sb-notes-")
+        cls.base = Path(cls.tmp.name)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.tmp.cleanup()
+
+    def write_notes(self, name: str, text: str) -> Path:
+        path = self.base / name
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def module(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "sb_package_notes", ROOT / "scripts" / "package.py"
+        )
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_read_notes_skips_blank_and_comment_lines(self):
+        path = self.write_notes("notes.txt", "# 見出し\n\n設定画面から更新できる\n\n# 補足\n配布先を変えられる\n")
+        self.assertEqual(
+            self.module().read_notes(path),
+            ["設定画面から更新できる", "配布先を変えられる"],
+        )
+
+    def test_read_notes_limits_count_and_length(self):
+        lines = [f"変更点{i}" + "あ" * 300 for i in range(8)]
+        path = self.write_notes("notes-long.txt", "\n".join(lines) + "\n")
+        notes = self.module().read_notes(path)
+        self.assertEqual(len(notes), 5)
+        self.assertTrue(all(len(note) <= 200 for note in notes))
+
+    def test_read_notes_removes_control_characters(self):
+        path = self.write_notes("notes-ctl.txt", "改行\tと\x07制御\x00文字\n")
+        notes = self.module().read_notes(path)
+        self.assertEqual(notes, ["改行 と 制御 文字"])
+
+    def test_read_notes_rejects_empty_and_missing_files(self):
+        empty = self.write_notes("notes-empty.txt", "\n# だけ\n")
+        with self.assertRaises(SystemExit):
+            self.module().read_notes(empty)
+        with self.assertRaises(SystemExit):
+            self.module().read_notes(self.base / "no-such-notes.txt")
+
+    def test_latest_json_has_notes_and_critical(self):
+        out = self.base / "dist-notes"
+        notes = self.write_notes("notes-build.txt", "更新を画面から実行できる\n失敗したら前の版に戻る\n")
+        build_package(
+            "9.9.6",
+            out,
+            extra_args=["--notes-file", str(notes), "--critical"],
+        )
+        latest = json.loads((out / "latest.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            latest["notes"],
+            ["更新を画面から実行できる", "失敗したら前の版に戻る"],
+        )
+        self.assertIs(latest["critical"], True)
+
+    def test_latest_json_drops_stale_notes_on_rebuild(self):
+        out = self.base / "dist-notes-rebuild"
+        notes = self.write_notes("notes-rebuild.txt", "一度だけの変更点\n")
+        build_package("9.9.7", out, extra_args=["--notes-file", str(notes), "--critical"])
+        build_package("9.9.7", out, extra_args=[])
+        latest = json.loads((out / "latest.json").read_text(encoding="utf-8"))
+        self.assertNotIn("notes", latest)
+        self.assertNotIn("critical", latest)
 
 
 if __name__ == "__main__":

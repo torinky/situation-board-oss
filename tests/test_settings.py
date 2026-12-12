@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import tempfile
 import threading
 import time
@@ -15,17 +16,26 @@ from situation_board.models import MailLoadResult, MailMessage, Thread
 from situation_board import server, settings, triage
 from situation_board.categories import category_defs, normalize_categories
 
+ROOT = Path(__file__).resolve().parent.parent
+EXAMPLE = ROOT / "config" / "config.example.json"
+
 
 class SettingsTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
-        self.config = config_module.load_config()
+        # 同梱の既定だけを読む。開発機の site/config.json を混ぜない。
+        self.config = config_module.load_config(EXAMPLE, root=ROOT)
         self.config["_meta"]["user_config_path"] = str(self.root / "site" / "config.json")
         self.config["_meta"]["root"] = str(self.root)
 
     def tearDown(self):
         self.tmp.cleanup()
+
+    def test_config_comes_from_bundled_example(self):
+        """開発機の site/config.json を読むと、結果が環境で変わる。"""
+        self.assertTrue(self.config["_meta"]["explicit_config"])
+        self.assertEqual(Path(self.config["_meta"]["config_path"]), EXAMPLE)
 
     def _payload(self):
         view = settings.settings_view(self.config)
@@ -700,6 +710,29 @@ class SettingsViewStateTest(unittest.TestCase):
         for value in ("person@customer.example.invalid", "customer.example.invalid", "顧客A"):
             self.assertNotIn(value, classify_text)
 
+    def test_save_settings_logs_folder_counts_without_paths(self):
+        state = self._state()
+        payload = settings.settings_view(state.config)
+        payload["connection"]["folder_paths"] = ["受信トレイ/顧客A"]
+        payload["connection"]["folder_setup_done"] = True
+        with (
+            mock.patch.object(server.ViewState, "start_refresh", return_value=0),
+            mock.patch.object(server.ViewState, "start_organizer", return_value=True),
+        ):
+            state.save_settings(payload)
+        events_path = logging_util.logs_dir(state.config) / "events.jsonl"
+        events = [
+            json.loads(line)
+            for line in events_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        event = next(item for item in reversed(events) if item.get("event") == "settings")
+        self.assertEqual(event["folder_mode"], "selected")
+        self.assertEqual(event["folder_path_count"], 1)
+        self.assertIs(event["folder_setup_done"], True)
+        text = json.dumps(event, ensure_ascii=False)
+        self.assertNotIn("受信トレイ", text)
+
     def test_summary_event_records_status_without_text(self):
         state = self._state()
         state._log_summary_event(
@@ -986,9 +1019,21 @@ class CategoryUseTest(unittest.TestCase):
         self.assertEqual(counts["act"], 1)
 
 
+class TestConfigIsolationTest(unittest.TestCase):
+    def test_tests_do_not_load_ambient_site_config(self):
+        """引数なしで設定を読むと、開発機の site/config.json が混ざる。"""
+        pattern = re.compile(r"load_config\(\)")
+        offenders = sorted(
+            path.name
+            for path in Path(__file__).parent.glob("test_*.py")
+            if pattern.search(path.read_text(encoding="utf-8"))
+        )
+        self.assertEqual(offenders, [])
+
+
 class CategoryAITest(unittest.TestCase):
     def setUp(self):
-        self.config = config_module.load_config()
+        self.config = config_module.load_config(EXAMPLE, root=ROOT)
         self.config["workflow"]["categories"] = [
             {"id": "act", "label": "動く", "role": "act", "builtin": True},
             {"id": "wait", "label": "待つ", "role": "wait", "builtin": True},

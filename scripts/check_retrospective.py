@@ -2,7 +2,9 @@
 """振り返りの様式を機械で検査する。ファイルは書き換えない。
 
 既定では、`docs/retrospectives/` の最新のファイルを検査する。
+最新は front matter の `updated` と `covers_commit` の日時で決める。ファイル名の並び順は使わない。
 `--path` で1ファイルを指定できる。
+`--names` を付けると、全ファイルの名前を検査する。
 `--require-covers` を付けると、`covers_commit` が HEAD を覆い、
 未コミットのコード変更がないことも検査する。パッケージ前の門で使う。
 """
@@ -10,6 +12,7 @@
 from __future__ import annotations
 
 import argparse
+import datetime
 import re
 import subprocess
 import sys
@@ -18,6 +21,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 RETRO_DIR = ROOT / "docs" / "retrospectives"
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+NAME_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})-([a-z0-9]+(?:[.-][a-z0-9]+)*)\.md$")
 SECTIONS = (
     ("1", "事実"),
     ("2", "5問の回答"),
@@ -127,6 +131,37 @@ def dirty_paths(root: Path) -> list[str]:
     return paths
 
 
+def check_name(path: Path) -> list[str]:
+    """ファイル名と front matter の日付だけを検査する。"""
+    match = NAME_RE.match(path.name)
+    if match is None:
+        return [f"ファイル名が YYYY-MM-DD-<topic>.md ではない: {path.name}"]
+    date_text, topic = match.groups()
+    errors: list[str] = []
+    try:
+        datetime.date.fromisoformat(date_text)
+    except ValueError:
+        errors.append(f"ファイル名の日付が実在しない: {path.name}")
+    if re.search(r"z{2,}", topic):
+        errors.append("ファイル名の topic に並び順のための z の連続を使わない")
+    updated = front_matter(read(path)).get("updated", "")
+    if updated and updated != date_text:
+        errors.append("ファイル名の日付と front matter の updated が違う")
+    return errors
+
+
+def check_names(folder: Path) -> tuple[list[str], int]:
+    """フォルダ内の全振り返りのファイル名を検査する。"""
+    errors: list[str] = []
+    count = 0
+    for path in sorted(folder.glob("*.md")):
+        if path.name == "README.md":
+            continue
+        count += 1
+        errors.extend(f"{path.name}: {error}" for error in check_name(path))
+    return errors, count
+
+
 def check_file(
     path: Path,
     *,
@@ -134,10 +169,10 @@ def check_file(
     readme: bool = True,
     require_covers: str | None = None,
 ) -> list[str]:
-    errors: list[str] = []
+    errors: list[str] = check_name(path)
     text = read(path)
     if not text:
-        return [f"{path.name}: 読めない"]
+        return errors + [f"{path.name}: 読めない"]
     meta = front_matter(text)
     if meta.get("type") != "retrospective":
         errors.append("front matter の type が retrospective ではない")
@@ -226,38 +261,74 @@ def check_file(
     return errors
 
 
+def commit_time(root: Path, sha: str) -> int:
+    if not re.fullmatch(r"[0-9a-f]{7,40}", sha or ""):
+        return 0
+    code, output = git(root, "show", "-s", "--format=%ct", sha)
+    if code != 0:
+        return 0
+    try:
+        return int(output.strip())
+    except ValueError:
+        return 0
+
+
 def latest(root: Path = ROOT) -> Path | None:
     folder = root / "docs" / "retrospectives"
     if not folder.is_dir():
         return None
     files = [path for path in folder.glob("*.md") if path.name != "README.md"]
-    return max(files, key=lambda path: path.name) if files else None
+
+    def order(path: Path) -> tuple[str, int, str]:
+        meta = front_matter(read(path))
+        return (
+            meta.get("updated", ""),
+            commit_time(root, meta.get("covers_commit", "")),
+            path.name,
+        )
+
+    return max(files, key=order) if files else None
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="振り返りの様式を検査する")
     parser.add_argument("--path", type=Path, help="検査するファイル")
     parser.add_argument("--latest", action="store_true", help="最新の振り返りを検査する")
+    parser.add_argument("--names", action="store_true", help="全ファイルの名前を検査する")
     parser.add_argument(
         "--require-covers",
         action="store_true",
         help="最新の振り返りが HEAD までの変更を覆っているか検査する",
     )
     args = parser.parse_args()
-    path = args.path or latest()
-    if path is None:
+
+    errors: list[str] = []
+    name_count = 0
+    if args.names:
+        name_errors, name_count = check_names(RETRO_DIR)
+        errors.extend(name_errors)
+
+    needs_path = bool(args.path or args.latest or args.require_covers or not args.names)
+    path = args.path or (latest() if needs_path else None)
+    if path is None and needs_path:
         if args.require_covers:
             print("ERROR: パッケージ前に振り返りが必要です")
             return 1
         print("OK: retrospective はない")
         return 0
-    errors = check_file(path, require_covers="HEAD" if args.require_covers else None)
+    if path is not None:
+        for message in check_file(path, require_covers="HEAD" if args.require_covers else None):
+            errors.append(f"{path.name}: {message}")
+
     if errors:
         for message in errors:
-            print(f"ERROR {path.name}: {message}")
-        print(f"\nchecked {path.name}: {len(errors)} error(s)")
+            print(f"ERROR {message}")
+        print(f"\nchecked {len(errors)} error(s)")
         return 1
-    print(f"OK: {path}")
+    if path is not None:
+        print(f"OK: {path}")
+    else:
+        print(f"OK: retrospective names ({name_count} files)")
     return 0
 
 

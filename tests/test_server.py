@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -29,7 +30,7 @@ from situation_board.logging_util import close_logs, logs_dir  # noqa: E402
 class ServerTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.config = load_config()
+        self.config = load_config(ROOT / "config" / "config.example.json", root=ROOT)
         self.config["app"]["data_dir"] = self.tmp.name
         self.config["sources"]["outlook"]["mode"] = "dummy"
         self.state = server.ViewState(self.config, force_dummy=True)
@@ -510,6 +511,98 @@ class ServerTest(unittest.TestCase):
         _, body = self.get("/api/view")
         self.assertEqual(json.loads(body)["hidden"]["count"], 0)
 
+    def test_bulk_thread_done_and_undo_persona_p1_p3(self):
+        """S26 の一括完了と S27 の取り消しを、API の往復で固定する。"""
+        _, body = self.get("/api/view")
+        view = json.loads(body)
+        ids = [t["id"] for t in view["threads"] if not t.get("hidden")][:2]
+        self.assertEqual(len(ids), 2)
+        status, body = self.post_json(
+            "/api/triage/threads", {"thread_ids": ids, "status": "done"}
+        )
+        self.assertEqual(status, 200)
+        result = json.loads(body)
+        self.assertEqual(result["applied"], 2)
+        self.assertTrue(result["undo_token"])
+        self.assertEqual(result["skipped"]["already_done"], 0)
+
+        status, body = self.post_json(
+            "/api/triage/threads/undo", {"token": result["undo_token"]}
+        )
+        self.assertEqual(status, 200)
+        restored = json.loads(body)
+        self.assertEqual(restored["restored"], 2)
+
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            self.post_json("/api/triage/threads/undo", {"token": result["undo_token"]})
+        self.assertEqual(caught.exception.code, 400)
+
+    def test_bulk_completed_cases_counts_only_closed_cases(self):
+        _, body = self.get("/api/view")
+        view = json.loads(body)
+        ids = [
+            t["id"] for t in view["threads"]
+            if not t.get("hidden") and "name:A案件" in (t.get("case_ids") or [])
+        ]
+        self.assertGreater(len(ids), 2)
+        _, body = self.post_json(
+            "/api/triage/threads", {"thread_ids": ids, "status": "done"}
+        )
+        result = json.loads(body)
+        self.assertEqual(result["applied"], len(ids))
+        self.assertGreaterEqual(result["completed_cases"], 1)
+
+    def test_bulk_undo_expires_and_does_not_survive_restart(self):
+        _, body = self.get("/api/view")
+        view = json.loads(body)
+        ids = [t["id"] for t in view["threads"] if not t.get("hidden")][:2]
+        _, body = self.post_json(
+            "/api/triage/threads", {"thread_ids": ids, "status": "done"}
+        )
+        token = json.loads(body)["undo_token"]
+        self.state._triage_bulk_undo["expires"] = 0
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            self.post_json("/api/triage/threads/undo", {"token": token})
+        self.assertEqual(caught.exception.code, 400)
+
+        _, body = self.get("/api/view")
+        remaining = [t["id"] for t in json.loads(body)["threads"] if not t.get("hidden")][:1]
+        _, body = self.post_json(
+            "/api/triage/threads", {"thread_ids": remaining, "status": "done"}
+        )
+        token = json.loads(body)["undo_token"]
+        self.state._triage_bulk_undo = None
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            self.post_json("/api/triage/threads/undo", {"token": token})
+        self.assertEqual(caught.exception.code, 400)
+
+    def test_bulk_thread_done_skips_already_done_and_rejects_bad_input(self):
+        _, body = self.get("/api/view")
+        view = json.loads(body)
+        thread_id = next(t["id"] for t in view["threads"] if not t.get("hidden"))
+        status, body = self.post_json(
+            "/api/triage/threads", {"thread_ids": [thread_id], "status": "done"}
+        )
+        self.assertEqual(status, 200)
+        status, body = self.post_json(
+            "/api/triage/threads", {"thread_ids": [thread_id], "status": "done"}
+        )
+        self.assertEqual(status, 200)
+        again = json.loads(body)
+        self.assertEqual(again["applied"], 0)
+        self.assertEqual(again["skipped"]["already_done"], 1)
+
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            self.post_json(
+                "/api/triage/threads", {"thread_ids": ["x"] * 201, "status": "done"}
+            )
+        self.assertEqual(caught.exception.code, 400)
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            self.post_json(
+                "/api/triage/threads", {"thread_ids": [thread_id], "status": "spam"}
+            )
+        self.assertEqual(caught.exception.code, 400)
+
     def test_thread_done_hides_only_one_and_restores(self):
         _, body = self.get("/api/view")
         view = json.loads(body)
@@ -625,9 +718,15 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(updated["effort_source"], "manual")
         self.assertEqual(result["view"]["meta"]["display"]["days"], 7)
 
-        stored = (Path(self.tmp.name) / "triage.json").read_text(encoding="utf-8")
-        self.assertIn(item["id"], stored)
-        self.assertNotIn("subject", stored)
+        stored = (Path(self.tmp.name) / "triage.sqlite3")
+        conn = sqlite3.connect(stored)
+        try:
+            count = conn.execute(
+                "select count(*) from triage_effort where thread_id = ?", (item["id"],)
+            ).fetchone()[0]
+        finally:
+            conn.close()
+        self.assertEqual(count, 1)
 
         status, body = self.post_json(
             "/api/effort", {"thread_id": item["id"], "reset": True}
@@ -638,7 +737,14 @@ class ServerTest(unittest.TestCase):
         )
         self.assertEqual(reset["effort_minutes"], before_minutes)
         self.assertEqual(reset["effort_source"], before_source)
-        self.assertNotIn(item["id"], (Path(self.tmp.name) / "triage.json").read_text(encoding="utf-8"))
+        conn = sqlite3.connect(stored)
+        try:
+            count = conn.execute(
+                "select count(*) from triage_effort where thread_id = ?", (item["id"],)
+            ).fetchone()[0]
+        finally:
+            conn.close()
+        self.assertEqual(count, 0)
 
     def test_effort_rejects_bad_minutes(self):
         _, body = self.get("/api/view")

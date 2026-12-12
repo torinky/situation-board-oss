@@ -174,8 +174,8 @@ class SearchUiTest(unittest.TestCase):
 
     def test_search_result_actions_open_detail_and_outlook(self):
         code = self.search_code()
-        self.assertIn("el('button', 'sb-btn is-compact')", code)
-        self.assertIn("'詳細を開く'", code)
+        self.assertIn("function searchActionButton(name, label, title, onClick, disabled)", code)
+        self.assertIn("'メールを開く'", code)
         self.assertIn("'Outlook で開く'", code)
         self.assertIn("action.kind === 'open_mail'", code)
         self.assertIn("window.SB_OPEN_MAIL(action)", code)
@@ -185,6 +185,45 @@ class SearchUiTest(unittest.TestCase):
         self.assertIn("border-color: var(--sb-line-strong);", _block(".sb-search-hit-actions .sb-btn"))
         self.assertIn(".sb-search-hit-action-label { display: none; }", self.css)
         self.assertIn(".sb-search-hit-actions .sb-btn .sb-search-hit-action-label { display: inline; }", self.css)
+
+    def test_search_results_offer_a_way_back_for_every_kind(self):
+        code = self.search_code()
+        for token in ("'分割候補を開く'", "'要約を開く'", "'予定を開く'", "'メールを開く'"):
+            self.assertIn(token, code, token)
+        self.assertIn("function searchPrimary(hit)", code)
+        self.assertIn("function searchMailActions(actions, threadId)", code)
+        self.assertIn("function revealSearchNode(key)", code)
+        self.assertIn("function searchSplitParts(key)", code)
+        self.assertIn("str(bullet.thread_id)", code)
+
+    def test_search_split_and_schedule_switch_the_visible_page(self):
+        code = self.search_code()
+        self.assertIn("var page = Math.floor(pos / SPLIT_PAGE_SIZE);", code)
+        self.assertIn("SPLIT_PAGE = page;", code)
+        self.assertIn("SCHED2_STATE.date = day.date;", code)
+        self.assertIn("function searchScheduleDayOf(key)", code)
+
+    def test_unavailable_search_targets_are_explained_not_hidden(self):
+        code = self.search_code()
+        self.assertIn("labelledChip('lock', '開けません', 'is-na', primary.reason)", code)
+        self.assertIn("button.disabled = true;", code)
+        self.assertIn("button.setAttribute('aria-label', label + ': ' + title);", code)
+        self.assertIn("'この分割候補は今の画面にありません。メールを開いて確認してください。'", code)
+        self.assertIn("'この予定は今の画面にありません。予定を更新してください。'", code)
+
+    def test_completed_summaries_are_marked_in_search_results(self):
+        code = self.search_code()
+        self.assertIn("str(bullet && bullet.kind) === 'done'", code)
+        self.assertIn("'完了'", code)
+        self.assertIn("'完了・非表示'", code)
+        self.assertIn("var done = hit.hidden === true", code)
+
+    def test_search_hit_labels_follow_the_available_width(self):
+        self.assertIn("@container (max-width: 43.99rem)", self.css)
+        self.assertIn("@container (min-width: 44rem)", self.css)
+        self.assertIn("min-block-size: 2.75rem;", self.css)
+        self.assertIn(".sb-search-hit.is-done { border-inline-start-color: var(--sb-go); }", self.css)
+        self.assertIn("cursor: not-allowed;", _block(".sb-search-hit-actions .sb-btn:disabled"))
 
     def test_search_result_marks_use_icons_tooltips_and_width_labels(self):
         code = self.search_code()

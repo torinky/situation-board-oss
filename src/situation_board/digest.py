@@ -21,7 +21,7 @@ def _short(text: str, limit: int = 40) -> str:
 _FALLBACK_NOTICES = {
     "startup": "起動時は AI を使いません。更新すると AI の要約に切り替わります。",
     "disabled": "AI を使わない設定です。",
-    "unavailable": "AI: unavailable",
+    "unavailable": "AI を利用できないため、ルールで要約した。",
 }
 
 

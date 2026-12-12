@@ -101,6 +101,7 @@ def settings_view(config: dict[str, Any]) -> dict[str, Any]:
             "env_mode": str(logging.get("env_mode") or "ask"),
         },
         "organize": _organize_view(config),
+        "update": _update_view(config),
         "missing_keys": config_defaults.missing_keys_for_config(config),
     }
 
@@ -157,6 +158,7 @@ def save_settings(config: dict[str, Any], payload: dict[str, Any]) -> dict[str, 
         "ai": settings_view(merged)["ai"],
         "logging": settings_view(merged)["logging"],
         "organize": settings_view(merged)["organize"],
+        "update": settings_view(merged)["update"],
         "missing_keys": config_defaults.missing_keys_for_config(merged),
     }
 
@@ -447,6 +449,28 @@ def validate_identity(value: Any) -> dict[str, Any]:
         result[IDENTITY_KEYS[group][1]] = names
         result[MATCH_MODE_KEYS[group]] = mode
     return result
+
+
+def _update_view(config: dict[str, Any]) -> dict[str, Any]:
+    """更新の設定を、画面に出す形にする。値は保存しない。
+
+    `update.manifest` の値と共有パスは返さない。設定済みかどうかだけを返す。
+    """
+    update = _section(config, "update")
+
+    def number(key: str, default: int, low: int, high: int) -> int:
+        try:
+            value = int(update.get(key, default))
+        except (TypeError, ValueError):
+            value = default
+        return max(low, min(high, value))
+
+    return {
+        "enabled": bool(update.get("enabled", False)),
+        "configured": bool(str(update.get("manifest") or "").strip()),
+        "channel": str(update.get("channel") or "stable"),
+        "interval_hours": number("check_interval_hours", 24, 1, 720),
+    }
 
 
 def _organize_view(config: dict[str, Any]) -> dict[str, Any]:

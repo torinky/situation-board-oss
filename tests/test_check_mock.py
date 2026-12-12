@@ -85,6 +85,21 @@ class ExternalRefTest(unittest.TestCase):
         self.assertEqual(len(vs), 1)
         self.assertLessEqual(len(vs[0].message), 40 + 20)
 
+    def test_public_doc_constant_is_allowed(self):
+        line = "  var APP_HOME_URL = 'https://github.com/torinky/situation-board-oss';\n"
+        self.assertEqual(cm.check_external_refs(line), [])
+
+    def test_public_doc_url_without_constant_is_detected(self):
+        line = "'https://github.com/torinky/situation-board-oss';\n"
+        self.assertEqual(len(cm.check_external_refs(line)), 1)
+
+    def test_public_doc_url_as_script_is_detected(self):
+        line = (
+            '<script src="https://github.com/torinky/situation-board-oss/x.js">'
+            "</script>\n"
+        )
+        self.assertEqual(len(cm.check_external_refs(line)), 1)
+
 
 class EmailTest(unittest.TestCase):
     def test_email_with_other_domain_is_detected(self):

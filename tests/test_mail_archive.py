@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+import json
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
-from situation_board import mail_archive  # noqa: E402
+from situation_board import logging_util, mail_archive  # noqa: E402
 
 
 def _row(**overrides):
@@ -63,6 +65,26 @@ class MailArchiveTest(unittest.TestCase):
             self.assertEqual(result["mode"], "fts5")
             self.assertEqual(result["total"], 1)
 
+    def test_search_excludes_ids_from_hits_and_total(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = {"app": {"data_dir": tmp}}
+            mail_archive.upsert_messages(
+                mail_archive.archive_path(config),
+                [
+                    _row(id="a1", body="見積 customer の本文。"),
+                    _row(id="a2", body="見積 customer の本文。"),
+                ],
+            )
+            for query in ("見積", "customer"):
+                with self.subTest(query=query):
+                    result = mail_archive.search(
+                        config, query, exclude_ids=["a1"]
+                    )
+                    self.assertEqual(result["total"], 1)
+                    self.assertEqual(
+                        [hit["key"] for hit in result["hits"]], ["archive:a2"]
+                    )
+
     def test_upsert_is_idempotent(self):
         with tempfile.TemporaryDirectory() as tmp:
             config = {"app": {"data_dir": tmp}}
@@ -94,6 +116,66 @@ class MailArchiveTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             status = mail_archive.status({"app": {"data_dir": tmp}})
             self.assertEqual(status["state"], "empty")
+
+    def _diag(self, config):
+        path = logging_util.logs_dir(config) / "outlook-diagnostics.jsonl"
+        return [
+            json.loads(line)
+            for line in path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+
+    def test_backfill_once_logs_progress_and_cursor(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = {"app": {"data_dir": tmp}}
+            worker = json.dumps(
+                {
+                    "ok": True,
+                    "done": False,
+                    "stored": 2,
+                    "scanned": 3,
+                    "folders": 5,
+                    "partial": True,
+                }
+            )
+            with (
+                mock.patch.object(mail_archive, "_archive_payload", return_value={}),
+                mock.patch(
+                    "situation_board.sources._run_worker",
+                    return_value=(0, worker, ""),
+                ),
+                mock.patch.object(
+                    mail_archive,
+                    "load_cursor",
+                    return_value={
+                        "folder_index": 2,
+                        "item_offset": 10,
+                        "total_folders": 5,
+                        "cycle": 3,
+                    },
+                ),
+            ):
+                result = mail_archive.backfill_once(config)
+            self.assertFalse(result["done"])
+            event = self._diag(config)[-1]
+            self.assertEqual(event["event"], "archive_collect")
+            self.assertIs(event["done"], False)
+            self.assertEqual(event["folder_index"], 2)
+            self.assertEqual(event["item_offset"], 10)
+            self.assertEqual(event["total_folders"], 5)
+            self.assertEqual(event["cycle"], 3)
+            self.assertIsInstance(event["duration_ms"], int)
+            self.assertNotIn(tmp, json.dumps(event, ensure_ascii=False))
+
+    def test_folder_setup_wait_is_logged_once_per_wait(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = {"app": {"data_dir": tmp}}
+            mail_archive._note_folder_setup_wait(config)
+            event = self._diag(config)[-1]
+            self.assertEqual(event["event"], "archive_collect")
+            self.assertIs(event["waiting"], True)
+            self.assertEqual(event["reason"], "folder_setup_pending")
+            self.assertNotIn(tmp, json.dumps(event, ensure_ascii=False))
 
 
 if __name__ == "__main__":

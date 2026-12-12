@@ -20,7 +20,7 @@ from situation_board.models import CalendarEvent, CalendarLoadResult  # noqa: E4
 class CalendarCacheTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.config = load_config()
+        self.config = load_config(ROOT / "config" / "config.example.json", root=ROOT)
         self.config["app"]["data_dir"] = self.tmp.name
         self.config["sources"]["outlook"]["mode"] = "dummy"
         self.config["sources"]["outlook_calendar"] = {

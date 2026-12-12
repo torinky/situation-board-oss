@@ -67,7 +67,7 @@ jobs:
         run: python scripts/check_release_notes.py
 
       - name: Check retrospective
-        run: python scripts/check_retrospective.py --latest
+        run: python scripts/check_retrospective.py --latest --names
 
       - name: Check AI harness
         run: python scripts/check_harness.py

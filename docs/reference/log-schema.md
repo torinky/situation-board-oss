@@ -2,8 +2,8 @@
 status: active
 type: reference
 owner: torinky
-updated: 2026-12-07
-applies_to: v0.1.52
+updated: 2026-12-12
+applies_to: v0.1.78
 supersedes: []
 superseded_by: null
 ---
@@ -47,7 +47,12 @@ superseded_by: null
 | `events.jsonl` の `browser` | 画面を開いたブラウザの UA と、`fetch`、`Promise`、`URLSearchParams` の有無 | ○ | ○ |
 | `events.jsonl` の `client_error` | 画面の未捕捉例外。メッセージ、発生元、行、列だけ | ○ | ○ |
 | `events.jsonl` の `thread_effort` | 工数の修正。スレッド ID、型の ID、分、戻したかだけ | ○ | ○ |
-| `events.jsonl` の `settings` | 設定画面の保存。分類の数、勤務時間の開始・終了、接続ポート、再起動が必要な変更か、工数モデルの数、自動整理の有効・間隔・件数・表示方法 | ○ | ○ |
+| `events.jsonl` の `settings` | 設定画面の保存。分類の数、勤務時間の開始・終了、接続ポート、再起動が必要な変更か、フォルダの選択方式（`all` / `selected`）と選択数、フォルダ設定を終えたか、工数モデルの数、自動整理の有効・間隔・件数・表示方法 | ○ | ○ |
+| `events.jsonl` の `update_check` | 画面からの更新確認。強制確認か、成功したか、新しい版があるか、配布先を設定済みか、現在と最新の版、理由コード、所要時間 | ○ | ○ |
+| `events.jsonl` の `update_apply` | 画面からの更新開始。成否、拒否理由、版、現在の版、画面から開始したこと、所要時間 | ○ | ○ |
+| `events.jsonl` の `update_notice` | 更新の知らせ。`prompted`、`snoozed`、`skipped`、`opened`、`apply_clicked` の別、版、必須更新か、出した場所 | ○ | ○ |
+| `events.jsonl` の `settings_open` | 設定画面を開いた理由（初回、利用者、更新、このアプリについて）とタブ、更新があるか | ○ | ○ |
+| `events.jsonl` の `about` | 公開情報のリンクを開いたこと。`home`、`releases`、`issues`、`license` の別 | ○ | ○ |
 | `events.jsonl` の `refresh_start` | 更新ジョブの開始。ジョブ ID、理由、利用者の操作か | ○ | ○ |
 | `events.jsonl` の `refresh` | 更新ジョブの終了。ジョブ ID、理由、利用者の操作か、表示方法、所要時間、件数 | ○ | ○ |
 | `events.jsonl` の `open_mail` | メールを開く操作。成否、理由コード、試行回数、各試行の段階と所要時間、ID のハッシュ、種別 | ○ | ○ |
@@ -168,8 +173,10 @@ PYTHONPATH=src python3 -m situation_board doctor
 - 予定を読んだときは `calendar` イベントに、`as_of`、`event_count`、`private_count`、
   `all_day_count`、`tentative_count`、`with_location_count` を書く。
   件名、場所、主催者、参加者は書かない。
-- 検索用の保管を進めたときは `archive_collect` に、`ok`、`stored`、`scanned`、
-  `folders`、`partial`、`error` だけを書く。件名、本文、宛先、実パスは書かない。
+- 検索用の保管を進めたときは `archive_collect` に、`ok`、`done`、`stored`、`scanned`、
+  `folders`、`partial`、`folder_index`、`item_offset`、`total_folders`、`cycle`、
+  `duration_ms`、`error` を書く。フォルダ設定を待つ間は `waiting` と
+  `reason: folder_setup_pending` を書く。件名、本文、宛先、実パスは書かない。
 - 取得に失敗したときは、`collect_error` と例外コードだけを書く。
   `com_timeout` のときは `timeout_seconds` と、ワーカーが残した `progress` の
   `last`（段階、フォルダ、走査件数、経過ミリ秒）を書く。件名と本文は書かない。

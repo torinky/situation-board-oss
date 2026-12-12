@@ -337,6 +337,7 @@ def search(
     limit: int = 20,
     offset: int = 0,
     sort: str = "relevance",
+    exclude_ids: Iterable[str] | None = None,
 ) -> dict[str, Any]:
     path = archive_path(config)
     if not path.exists():
@@ -344,6 +345,22 @@ def search(
     db = _connect(path)
     try:
         _ensure_schema(db)
+        excluded = {
+            str(value).strip()
+            for value in (exclude_ids or ())
+            if str(value).strip()
+        }
+        if excluded:
+            # 変数の個数上限を避けるため、除外する ID は一時表に置く。
+            db.execute(
+                "CREATE TEMP TABLE IF NOT EXISTS archive_excluded "
+                "(id TEXT PRIMARY KEY)"
+            )
+            db.execute("DELETE FROM archive_excluded")
+            db.executemany(
+                "INSERT OR IGNORE INTO archive_excluded(id) VALUES(?)",
+                ((value,) for value in excluded),
+            )
         terms, excludes = _like_terms(query)
         fts = _fts_query(query)
         use_fts = bool(fts) and len(terms) == len([t for t in terms if len(t) >= 3])
@@ -353,6 +370,11 @@ def search(
             if excludes:
                 where += " AND " + " AND ".join("archive_fts.body NOT LIKE ?" for _ in excludes)
                 params.extend(f"%{term}%" for term in excludes)
+            if excluded:
+                where += (
+                    " AND archive_fts.id NOT IN "
+                    "(SELECT id FROM archive_excluded)"
+                )
             order = (
                 "bm25(archive_fts)"
                 if sort == "relevance"
@@ -378,6 +400,10 @@ def search(
             for term in excludes:
                 where_parts.append("m.body NOT LIKE ?")
                 params.append(f"%{term}%")
+            if excluded:
+                where_parts.append(
+                    "m.id NOT IN (SELECT id FROM archive_excluded)"
+                )
             where = " AND ".join(where_parts) if where_parts else "1=1"
             order = (
                 "COALESCE(m.received_at, m.sent_at) DESC"
@@ -499,6 +525,7 @@ def backfill_once(config: dict[str, Any]) -> dict[str, Any]:
     """アーカイブの続きを1回だけ読む。失敗しても表示は止めない。"""
     from . import outlook_diag, sources
 
+    started = time.monotonic()
     with _RUNTIME_LOCK:
         _RUNTIME["running"] = True
         _RUNTIME["started_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
@@ -519,15 +546,25 @@ def backfill_once(config: dict[str, Any]) -> dict[str, Any]:
     except Exception as exc:  # noqa: BLE001 - 取得の失敗でアプリを止めない
         result = {"ok": False, "error": "archive_failed", "detail": type(exc).__name__}
     try:
+        cursor = load_cursor(archive_path(config))
+    except Exception:  # noqa: BLE001 - 記録のために読み直せなくても止めない
+        cursor = {}
+    try:
         outlook_diag.append(
             config,
             "archive_collect",
             {
                 "ok": bool(result.get("ok")),
+                "done": bool(result.get("done")),
                 "stored": result.get("stored"),
                 "scanned": result.get("scanned"),
                 "folders": result.get("folders"),
                 "partial": result.get("partial"),
+                "folder_index": cursor.get("folder_index"),
+                "item_offset": cursor.get("item_offset"),
+                "total_folders": cursor.get("total_folders"),
+                "cycle": cursor.get("cycle"),
+                "duration_ms": int((time.monotonic() - started) * 1000),
                 "error": result.get("error"),
             },
         )
@@ -540,6 +577,25 @@ def backfill_once(config: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+def _note_folder_setup_wait(config: dict[str, Any]) -> None:
+    """フォルダ設定が終わるまで保管を始めないことを、1回だけ記録する。"""
+    from . import outlook_diag
+
+    try:
+        outlook_diag.append(
+            config,
+            "archive_collect",
+            {
+                "ok": True,
+                "done": False,
+                "waiting": True,
+                "reason": "folder_setup_pending",
+            },
+        )
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _folder_setup_done(config: dict[str, Any]) -> bool:
     sources = config.get("sources") if isinstance(config.get("sources"), dict) else {}
     outlook = sources.get("outlook") if isinstance(sources, dict) else {}
@@ -550,11 +606,16 @@ def _folder_setup_done(config: dict[str, Any]) -> bool:
 
 def backfill_loop(config: dict[str, Any], stop_event: threading.Event) -> None:
     """検索用の保管を、時間を空けて少しずつ進める。"""
+    setup_pending_noted = False
     while not stop_event.is_set():
         if not _folder_setup_done(config):
             # 初回のフォルダ設定より先に、全フォルダを読み始めない。
+            if not setup_pending_noted:
+                _note_folder_setup_wait(config)
+                setup_pending_noted = True
             stop_event.wait(5)
             continue
+        setup_pending_noted = False
         result = backfill_once(config)
         if result.get("done"):
             stop_event.wait(60)

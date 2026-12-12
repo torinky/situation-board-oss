@@ -2,7 +2,7 @@
 status: active
 type: guide
 owner: torinky
-updated: 2026-12-07
+updated: 2026-12-11
 applies_to: v0.1.52
 supersedes: []
 superseded_by: null
@@ -116,6 +116,97 @@ standalone は展開後に約45MBを使う。
 空き容量を確認する。
 インストール後は `%LOCALAPPDATA%\EdgeAI\bin\python` にも同じだけ使う。
 client-setup が既にある PC では、その Python を再利用するため二重に増えない。
+
+### 5.1 配布先の更新先を変える
+
+拠点ごとに共有フォルダが違うときや、次の版で更新先を変えるときは、
+**配布する zip の中に** `update-manifest.txt` を入れる。
+利用者へ渡すのは zip 1つでよい。設定のための別ファイルは配らない。
+
+#### 配布用 zip を作る
+
+1. 公式 zip の SHA-256 を確認し、`.sha256` と照合する。
+
+```bat
+certutil -hashfile situation-board-<版数>-<profile>.zip SHA256
+```
+
+2. 空のフォルダへ展開する。古いフォルダへ重ねて展開しない。
+3. `setup.cmd` の隣に `update-manifest.txt` を置く。
+4. フォルダの中身を再圧縮し、公式と違う名前にする。
+
+```text
+situation-board-<版数>-<profile>-site.zip
+```
+
+5. 新しい zip の SHA-256 を計算し、配布台帳に記録する。
+
+```bat
+certutil -hashfile situation-board-<版数>-<profile>-site.zip SHA256
+```
+
+6. 1台で `setup.cmd` を実行し、設定が入ったことを確認する。
+
+```bat
+findstr /c:"manifest" "%LOCALAPPDATA%\SituationBoard\site\config.json"
+%LOCALAPPDATA%\SituationBoard\update.cmd
+```
+
+`update.cmd` は版と SHA-256 を表示したあと確認を求める。最後は `n` で中止してよい。
+7. 同じ zip を他の PC へ配る。
+
+```text
+\\fileserver.example.invalid\share\situation-board\latest.json
+```
+
+- 1行だけ書く。空行と `#` で始まる行は無視する。
+- UTF-8 で保存する。メモ帳の既定でよい。
+- UNC か絶対パスを書く。相対パスは `site\` 基準になる。
+- フォルダを指すと、その中の `latest.json` を読む。
+- `%VAR%` は保存時に展開せず、更新時に展開する。
+
+利用者は今までどおり zip を展開し、`setup.cmd` を実行するだけでよい。
+`site\config.json` を手で編集しない。
+初回導入と、版が上がるときに `update.manifest` へ反映される。
+同じ版で反映し直すときは `setup.cmd --apply-site` を使う。
+前の版へ戻すときは反映しない。
+
+`setup.cmd` は `manifest.json` に載っているファイルだけを照合する。
+追加した `update-manifest.txt` は照合の対象外なので、再圧縮しても導入できる。
+`install.py` がこのファイルを読み、`site\config.json` の `update.manifest` に入れる。
+`update-manifest.txt` はアプリの release には複写されない。
+
+再圧縮するときは、次の点に注意する。
+
+- `app\config\site.example.json` など、既存のファイルを書き換えない。
+  書き換えると `manifest.json` の SHA-256 と合わず、導入が止まる。
+- 公式 zip を上書きしない。必ず別名で作る。
+- 公式の `.sha256` を配らない。配布用 zip の SHA-256 を別に記録する。
+- 初回配布用の zip は、更新共有の `latest.json` には登録しない。
+  更新にも使う場合は、`latest.json` の `size` と `sha256` を新しい zip に合わせて作り直す。
+- 拠点ごとに更新先が違うときは、拠点ごとに zip を作る。
+  同じ `latest.json` で同じ profile と版数の zip を複数持つことはできない。
+
+`update.cmd` で更新するときは、`latest.json` と同じフォルダに
+`update-manifest.txt` を置く。パッケージ側より優先される。
+これは利用者へ配るファイルではなく、共有フォルダ側の設定である。
+古い共有に1ファイル置けば、そこから更新する PC の次回の更新先をまとめて変えられる。
+現在の更新は古い共有から行うため、新しい共有を先に用意する。
+切り替えが終わったら、古い共有のファイルを消すか、同じ場所を指したままにする。
+
+1台だけ変えるときは、次のどちらかを使う。
+
+```bat
+%LOCALAPPDATA%\SituationBoard\update.cmd --set-manifest \\fileserver.example.invalid\share\situation-board\latest.json
+setup.cmd --set-manifest \\fileserver.example.invalid\share\situation-board\latest.json
+```
+
+どちらもインストールせず、`update.manifest` だけを変える。
+変更前の設定は `site\config.json.bak-<日時>` に退避される。
+
+設定が不正なときは、1ファイルも複写する前に止まる。
+画面とログには共有パスを出さない。
+`logs\install-*.json` の `site_update_manifest` で、反映の有無と SHA-256 の先頭だけを確認できる。
 
 ## 6. Phase 3: 導入
 
@@ -295,10 +386,35 @@ client-setup を後から入れても、Python は同じ場所の1つだけに�
 
 ## 9. Phase 5: 更新
 
-### 9.1 更新の確認
+### 9.1 画面から更新する
+
+設定画面の「更新」から、新しい版を確認して更新できる。
+
+1. 右上の設定ボタンの背景がゆっくり明滅したら、設定を開き「更新」を選ぶ。
+   設定の中では、左の「更新」も同じように明滅する。
+2. 現在のバージョン、新しいバージョン、構成、SHA-256 の先頭、変更点を確認する。
+3. 「更新して再起動」を押し、確認の画面でもう一度押す。
+4. 画面に「更新しています」と出て、いったん閉じる。そのまま待つ。
+5. 新しいバージョンの画面が開く。開かないときは `SituationBoard.cmd` で開き直す。
+
+更新の確認と失敗の記録は `update.cmd` と同じである。
+失敗したときは、前の版に戻して起動し直す。
+更新の間、メールと要約は読み直さない。
+
+明滅は「後で」または「このバージョンをスキップ」を選ぶまで続く。
+動きを減らす設定の端末では、明滅せず背景の色と枠だけになる。
+右下の小さな案内は、同じ版について一度だけ出る。
+「後で」を押すと、次に起動したときにまた出る。
+「このバージョンをスキップ」を押すと、そのバージョンでは二度と出ない。
+配布元が `critical` を付けた版は、「後で」と「このバージョンをスキップ」を出さない。
+
+署名はまだない。確認の画面に「署名のない配布物です」と出る。
+配布元が正しいことを確認してから更新する。
+
+### 9.2 更新の確認
 
 1. `update.cmd` を実行する。アプリは起動したままでよい。
-2. 表示された現在の版、新しい版、profile、zip の SHA-256 の先頭を確認する。
+2. 表示された現在のバージョン、新しいバージョン、profile、zip の SHA-256 の先頭を確認する。
 3. `y` で続ける。
 
 ```bat
@@ -306,6 +422,7 @@ client-setup を後から入れても、Python は同じ場所の1つだけに�
 ```
 
 `update.cmd` は `site\config.json` の `update.manifest` を読む。
+`latest.json` と同じフォルダに `update-manifest.txt` があれば、そちらを優先する。
 署名はまだない。
 配布元の共有フォルダが正しいことを確認してから実行する。
 `update.enabled=false` でも、手動で実行したときは確認する。
@@ -327,7 +444,7 @@ client-setup を後から入れても、Python は同じ場所の1つだけに�
 どちらのときも `current.txt` は変えない。
 表示には共有パスを出さない。設定した場所は `site\config.json` で確認する。
 
-### 9.2 更新の動き
+### 9.3 更新の動き
 
 - `latest.json` の schema、package、version を確認する。
 - インストール済みの `runtime.json` から profile を選ぶ。
@@ -351,7 +468,7 @@ standalone は `%LOCALAPPDATA%\EdgeAI\bin\python` に Python があれば再利�
 更新中に古い画面が閉じ、新しい版の画面が開く。
 古い画面が残ったときは `stop.cmd` を実行してから `SituationBoard.cmd` で開き直す。
 
-### 9.3 zip を手で展開する場合
+### 9.4 zip を手で展開する場合
 
 共有フォルダを使わず、新しい zip を手で展開するときは、これまでどおり `setup.cmd` を使える。
 
@@ -415,15 +532,21 @@ API キーは `site\config.json` に複写しない。
 - [ ] 起動中に `update.cmd` を実行すると、古い版が止まり、新しい版が起動した
 - [ ] `logs\lifecycle-history.jsonl` に、版と停止方法だけが残った
 - [ ] `site\config.json` ができた
+- [ ] `update-manifest.txt` を置いた場合、`update.manifest` が設定され、ログに値が出ていない
 - [ ] `runtime.json` の `source` が `client-setup` または `bundled` になった
 - [ ] `launcher.cmd` で画面が開いた
 - [ ] 画面を閉じると、`pythonw` のプロセスが残らなかった
 - [ ] 2回目の起動で、サーバが増えず、既存の画面が前に出た
 - [ ] `stop.cmd` でサーバを止められた
 - [ ] スタートメニューとデスクトップに `SituationBoard` のショートカットができた
-- [ ] 設定画面の「このアプリについて」で版数が読めた
+- [ ] 設定画面の「このアプリについて」でバージョンが読めた
+- [ ] 同画面の公開情報に、README、変更点、不具合の報告、ライセンスへのリンクと URL が出た
+- [ ] 同画面の「更新を確認」で、更新タブへ移った
+- [ ] 設定画面の「更新」で、現在のバージョンと配布先の設定有無が読めた（パスは出ない）
+- [ ] 設定画面の「更新」から更新すると、新しいバージョンの画面が開いた
+- [ ] 更新に失敗したとき、前の版で起動し直した
 - [ ] `環境` が表示され、NO-GO の理由が読める
-- [ ] `更新` が完了した
+- [ ] `メールと要約を再取得` が完了した
 - [ ] `ログ` で zip のパスが出た
 - [ ] ログ zip に件名、本文、宛先、`view.json` が入っていない
 - [ ] Outlook Classic 起動中なら、実メールの件数が出た

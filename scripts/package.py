@@ -7,6 +7,7 @@
     python3 scripts/package.py                          # 既定は client-setup と standalone の両方
     python3 scripts/package.py --profile client-setup   # client-setup だけ
     python3 scripts/package.py --profile standalone     # standalone だけ
+    python3 scripts/package.py --notes-file notes.txt --critical
 
 出力:
     dist/situation-board-<版数>-client-setup.zip
@@ -17,6 +18,10 @@
 
 パッケージは、展開して setup.cmd を実行するだけで導入できる。
 管理者権限は使わない。manifest.json の SHA-256 を導入時に照合する。
+
+`--notes-file` は変更点を1行1項目で書く。最大5件、1件200文字まで。
+`--critical` は、この版を必須の更新として扱う。設定画面でスキップできない。
+会社名、件名、本文、共有パスは書かない。
 """
 
 from __future__ import annotations
@@ -40,6 +45,8 @@ ROOT = Path(__file__).resolve().parent.parent
 PACKAGE = "situation-board"
 DEFAULT_PROFILE = "all"
 PROFILES = ("client-setup", "standalone")
+MAX_NOTES = 5
+MAX_NOTE_CHARS = 200
 RUNTIME_DIR = "runtime"
 RUNTIME_META = "runtime-meta.json"
 RUNTIME_MANIFEST = "runtime-manifest.json"
@@ -232,6 +239,8 @@ def run_precheck(version: str, skip_tests: bool, skip_retrospective: bool, log) 
             env=env,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=60,
             check=False,
         )
@@ -247,6 +256,8 @@ def run_precheck(version: str, skip_tests: bool, skip_retrospective: bool, log) 
             env=env,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=300,
             check=False,
         )
@@ -267,6 +278,8 @@ def run_precheck(version: str, skip_tests: bool, skip_retrospective: bool, log) 
         env=env,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=120,
         check=False,
     )
@@ -282,6 +295,8 @@ def run_precheck(version: str, skip_tests: bool, skip_retrospective: bool, log) 
         env=env,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=120,
         check=False,
     )
@@ -462,6 +477,30 @@ def verify_zip(out: Path) -> dict[str, Any]:
         return manifest
 
 
+def read_notes(path: Path) -> list[str]:
+    """変更点を読む。1行1項目、空行と `#` 行は無視する。"""
+    if not path.is_file():
+        raise SystemExit(f"変更点のファイルがありません: {path}")
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise SystemExit(f"変更点のファイルが UTF-8 ではありません: {path}") from exc
+    notes: list[str] = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        line = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]", " ", line)
+        line = " ".join(line.split())[:MAX_NOTE_CHARS]
+        if line:
+            notes.append(line)
+        if len(notes) >= MAX_NOTES:
+            break
+    if not notes:
+        raise SystemExit(f"変更点が空です: {path}")
+    return notes
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="SituationBoard の配布パッケージを作る")
     parser.add_argument("--version", default=read_version(), help="版数。既定は src の __version__")
@@ -475,6 +514,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out-dir", default=str(ROOT / "dist"), help="出力先。既定は dist")
     parser.add_argument("--stage-dir", default="", help="作業場所。既定は一時ディレクトリ")
     parser.add_argument("--skip-tests", action="store_true", help="テストを省略する（非推奨）")
+    parser.add_argument(
+        "--notes-file",
+        default="",
+        help="変更点のファイル。1行1項目、最大5件、1件200文字まで",
+    )
+    parser.add_argument(
+        "--critical",
+        action="store_true",
+        help="この版を必須の更新として扱う（設定画面でスキップできない）",
+    )
     parser.add_argument(
         "--skip-retrospective",
         action="store_true",
@@ -529,6 +578,16 @@ def main(argv: list[str] | None = None) -> int:
                 "published_at": now_iso(),
             }
         )
+        if args.notes_file:
+            notes = read_notes(Path(args.notes_file))
+            latest["notes"] = notes
+            log(f"変更点: {len(notes)} 件")
+        else:
+            latest.pop("notes", None)
+        if args.critical:
+            latest["critical"] = True
+        else:
+            latest.pop("critical", None)
         latest.setdefault("profiles", {})
 
         built: dict[str, dict[str, Any]] = {}

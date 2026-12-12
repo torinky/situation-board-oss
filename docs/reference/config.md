@@ -2,7 +2,7 @@
 status: active
 type: reference
 owner: torinky
-updated: 2026-12-07
+updated: 2026-12-11
 applies_to: v0.1.51
 supersedes: []
 superseded_by: null
@@ -180,7 +180,7 @@ AI が使えるときは前回の要約を残し、AI が使えないときは A
 この変換は `configure.cmd` の入力だけで行う。設定画面は方式を切り替えても値を変換しない。
 入力後は、登録したドメイン数と表示名数をその場で表示する。
 設定後に個別のメールだけをパートナーにしたいときは、画面のカードを開いて
-`パートナー` を押す。送信者ごとの指定は `triage.json` に追加され、何件でも保持する。
+`パートナー` を押す。送信者ごとの指定は `triage.sqlite3` の `triage_sender` に追加され、何件でも保持する。
 解除は同じボタンで行う。
 
 メールアドレス欄は Outlook の複数宛先をそのまま貼り付けられる。
@@ -328,10 +328,39 @@ client-setup が同じ変数を使っている場合は消さない。
 
 | キー | 意味 | 既定 |
 |---|---|---|
-| `update.enabled` | 更新確認を使うか。v0.1 は無効 | `false` |
-| `update.manifest_url` | `latest.json` の場所 | なし |
+| `update.enabled` | 起動後に新しい版を確認するか。`false` でも設定画面から確認と更新ができる | `false` |
+| `update.manifest` | `latest.json` の場所。フォルダを指すと中の `latest.json` を読む | 空 |
+| `update.check_interval_hours` | 起動後に確認する間隔（時間）。1〜720 | `24` |
 
-v0.1 では自動更新しない。共有フォルダの新しい zip を人が選ぶ。
+自動では適用しない。新しい版があっても、更新するかは人が決める。
+共有フォルダの新しい zip を人が選ぶのも残す。
+
+設定画面の「更新」では、現在のバージョン、新しいバージョン、配布先の設定有無、最終確認、
+構成、zip の SHA-256 の先頭12文字、変更点を表示する。
+`update.manifest` の値は表示しない。「設定済み」か「未設定」だけを出す。
+`update.enabled=false` のときも、「更新を確認」と「更新して再起動」は使える。
+起動後に自動で確認するのは `update.enabled=true` のときだけである。
+
+`update.manifest` は、初回導入と版が上がるときに、次の順で決まる。
+
+1. `latest.json` と同じフォルダの `update-manifest.txt`（`update.cmd` のとき）
+2. 配布パッケージ直下の `update-manifest.txt`
+3. 既存の `site\config.json` の値
+4. 空
+
+同じ版と、前の版へ戻すときは、既存の `site\config.json` の値を変えない。
+
+`update-manifest.txt` は1行で書き、UTF-8 で保存する。
+空行と `#` で始まる行は無視する。
+UNC か絶対パスを書き、相対パスは `site\` 基準とする。
+`%VAR%` は保存時に展開せず、更新時に展開する。
+
+`setup.cmd --set-manifest <場所>` と `update.cmd --set-manifest <場所>` は、
+インストールせずに値だけを変える。
+変更前の設定は `config.json.bak-<日時>` に退避する。
+
+値、UNC、ホスト名は画面にもログにも出さない。
+ログに残すのは、指定の有無と SHA-256 の先頭12文字だけとする。
 
 ## 9. 仕事の流れ
 
@@ -380,6 +409,6 @@ v0.1 では自動更新しない。共有フォルダの新しい zip を人が�
 AI はメールの内容から id を1つ選ぶ。失敗と未設定は `workflow.default_effort_model` へ戻す。
 
 画面の「工数を直す」から、この4型を選ぶか、0.25〜8時間を直接入れる。
-型を選ぶと設定の時間を使う。直した値は `data/triage.json` の `effort` に置き、
+型を選ぶと設定の時間を使う。直した値は `data/triage.sqlite3` の `triage_effort` に置き、
 表示では「修正」の札を出す。`view.json` の `effort_models` と `default_effort_model` はこの設定を写す。
 順位、期限、AI の要約は変えない。

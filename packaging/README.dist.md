@@ -196,8 +196,29 @@ client-setup の `REDMINE_URL`、`REDMINE_API_KEY`、`GITLAB_API_URL`、
 
 ## 更新
 
+画面から更新する方法と、`update.cmd` で更新する方法があります。
+どちらも、失敗したときは `current.txt` を変えず、前の版に戻します。
+
+### 画面から更新する
+
+1. 右上の設定ボタンの背景がゆっくり明滅したら、設定を開き「更新」を選びます。
+2. 現在のバージョン、新しいバージョン、構成、SHA-256 の先頭、変更点を確認します。
+3. 「更新して再起動」を押し、確認の画面でもう一度押します。
+4. 画面に「更新しています」と出て、いったん閉じます。そのまま待ちます。
+5. 新しいバージョンの画面が開きます。開かないときは `SituationBoard.cmd` で開き直します。
+
+設定の中では、左の「更新」も同じように明滅します。
+明滅は「後で」または「このバージョンをスキップ」を選ぶまで続きます。
+動きを減らす設定の端末では、明滅せず背景の色と枠だけになります。
+右下の案内は、同じ版について一度だけ出ます。
+「後で」は次回の起動でまた出て、「このバージョンをスキップ」はそのバージョンでは出ません。
+配布元が `critical` を付けた版は、「後で」と「このバージョンをスキップ」を出しません。
+署名はまだないため、確認の画面に「署名のない配布物です」と出ます。
+
+### `update.cmd` で更新する
+
 1. `update.cmd` を実行します。アプリは起動したままでかまいません。
-2. 現在の版、新しい版、profile、zip の SHA-256 の先頭を確認します。
+2. 現在のバージョン、新しいバージョン、profile、zip の SHA-256 の先頭を確認します。
 3. `y` で続けます。
 
 ```bat
@@ -224,6 +245,17 @@ client-setup の `REDMINE_URL`、`REDMINE_API_KEY`、`GITLAB_API_URL`、
 どちらのときも `current.txt` は変わりません。
 表示には共有パスを出しません。設定した場所は `site\config.json` で確認してください。
 
+配布先の更新先は、`setup.cmd` の隣に `update-manifest.txt` を置いても設定できます。
+1行に `latest.json` の場所を書き、UTF-8 で保存します。
+配布する zip の中に入れて再圧縮すれば、利用者へ渡すのは zip 1つで済みます。
+`app\config\site.example.json` など既存のファイルは書き換えません。
+再圧縮した zip は公式 zip と別名にし、新しい SHA-256 を記録します。
+初回導入と版が上がるときに反映されます。
+同じ版で反映し直すときは `setup.cmd --apply-site` を使います。
+`update.cmd` は、`latest.json` と同じフォルダの `update-manifest.txt` を優先して読みます。
+1台だけ変えるときは `update.cmd --set-manifest <場所>` を使います。
+どちらも変更前の設定を `config.json.bak-<日時>` に退避します。
+
 更新では、`latest.json` の schema、package、version、zip の SHA-256 と大きさ、
 内側の `manifest.json` を確認します。
 途中で共有フォルダの `latest.json` が変わったときは中止します。
@@ -232,6 +264,7 @@ client-setup の `REDMINE_URL`、`REDMINE_API_KEY`、`GITLAB_API_URL`、
 起動中の版が新しい版と違うときは、切り替えの前に古い版を止めます。
 止められないときは更新を中止し、`current.txt` を変えません。
 更新の前に起動していたときは、更新の後に新しい版を起動します。
+切り替えの後に失敗したときは、`current.txt` を前の版に戻し、前の版を起動し直します。
 起動し直さないときは `update.cmd --no-restart` を使います。
 
 `site` と `data` は残ります。
@@ -255,10 +288,25 @@ client-setup の `REDMINE_URL`、`REDMINE_API_KEY`、`GITLAB_API_URL`、
 導入先の受入では、次を確認します。
 
 - `環境` が表示され、NO-GO の理由が読める
-- `更新` が完了する
+- `メールと要約を再取得` が完了する
 - `ログ` で zip のパスが出る
 - Outlook Classic 起動中なら、実メールの件数が出る
 - 管理者権限を求められない
+
+## このアプリについて
+
+設定の「このアプリについて」に、バージョンと公開情報へのリンクがあります。
+
+- 使い方と仕様: `https://github.com/torinky/situation-board-oss`
+- 変更点: `https://github.com/torinky/situation-board-oss/releases`
+- 不具合の報告: `https://github.com/torinky/situation-board-oss/issues`
+- ライセンスと同梱物: `https://github.com/torinky/situation-board-oss/blob/main/THIRD_PARTY_NOTICES.md`
+
+不具合を連絡するときは、画面に出ているバージョンを添えてください。
+インターネットに接続していない端末では、リンクを開けません。
+URL を控えて、接続できる端末で開いてください。
+
+「更新を確認」で、同じ画面の「更新」へ移ります。
 
 ## 困ったとき
 
@@ -268,6 +316,9 @@ client-setup の `REDMINE_URL`、`REDMINE_API_KEY`、`GITLAB_API_URL`、
 | `update.cmd` がない | `tools\update.py` | 版を上げて `setup.cmd` を再実行する |
 | `update.manifest` が空 | `site\config.json` の `update` | 共有フォルダの `latest.json` を指すパスを設定する |
 | `latest.json がありません` | `update.manifest` のパス | 共有フォルダの場所とファイル名を確認する |
+| `配布先設定が空です` | 展開したフォルダの `update-manifest.txt` | `latest.json` の場所を1行で書く。空行と `#` 以外を入れる |
+| `配布先設定に複数の場所が書かれています` | `update-manifest.txt` | 1行だけにする。コメント行は残してよい |
+| `配布先設定を読めません` | `update-manifest.txt` の文字コード | UTF-8 で保存し直す。値は画面に出ないため、配布担当が確認する |
 | 署名がないと言われる | 更新の表示 | 今は署名なしの手動更新である。配布元の共有フォルダを確認する |
 | 更新したのに前の版の画面が出る | `logs\lifecycle-history.jsonl`、`data\instance.json` | 古いサーバが残っている。`stop.cmd` を実行してから `SituationBoard.cmd` で開き直す |
 | `configure.cmd` で `先に setup.cmd を実行してください` と出る | `site\config.json`、`configure.cmd` の版 | 版を上げて `setup.cmd` を再実行する |

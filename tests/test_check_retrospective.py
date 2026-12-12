@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import subprocess
 import tempfile
 import unittest
@@ -199,6 +200,84 @@ class CheckRetrospectiveTest(unittest.TestCase):
     def test_require_covers_requires_field(self) -> None:
         errors = self.checker.check_file(self.path, root=self.root, require_covers="HEAD")
         self.assertTrue(any("covers_commit" in error for error in errors))
+
+    def test_filename_rejects_z_padding_and_bad_topic(self) -> None:
+        padded = self.path.parent / "2026-12-08-zz-test.md"
+        padded.write_text(valid_text(), encoding="utf-8")
+        errors, count = self.checker.check_names(self.path.parent)
+        self.assertEqual(count, 2)
+        self.assertTrue(any("z の連続" in error for error in errors))
+
+        bad = self.path.parent / "2026-12-08-Bad_Topic.md"
+        bad.write_text(valid_text(), encoding="utf-8")
+        errors, _ = self.checker.check_names(self.path.parent)
+        self.assertTrue(any("YYYY-MM-DD-<topic>.md" in error for error in errors))
+
+    def test_filename_accepts_version_dots(self) -> None:
+        dotted = self.path.parent / "2026-12-08-release-0.1.52.md"
+        dotted.write_text(valid_text(), encoding="utf-8")
+        self.assertEqual(self.checker.check_name(dotted), [])
+
+    def test_check_file_rejects_bad_filename(self) -> None:
+        bad = self.path.parent / "2026-12-08-zz-test.md"
+        bad.write_text(valid_text(), encoding="utf-8")
+        (self.path.parent / "README.md").write_text(
+            f"| 2026-12-08 | [test]({bad.name}) |\n", encoding="utf-8"
+        )
+        errors = self.checker.check_file(bad, root=self.root)
+        self.assertTrue(any("z の連続" in error for error in errors))
+
+    def test_latest_uses_updated_date(self) -> None:
+        later = self.path.parent / "2026-12-09-later.md"
+        later.write_text(
+            valid_text().replace("updated: 2026-12-08", "updated: 2026-12-09"),
+            encoding="utf-8",
+        )
+        self.assertEqual(self.checker.latest(self.root), later)
+
+    def test_latest_uses_covers_commit_before_filename(self) -> None:
+        git(self.root, "init", "-q")
+        git(self.root, "config", "user.email", "test@example.invalid")
+        git(self.root, "config", "user.name", "test")
+        docs = self.root / "docs"
+        (docs / "foo.md").write_text("one\n", encoding="utf-8")
+        git(self.root, "add", "docs/foo.md")
+        self._commit_at("one", "2026-12-08T10:00:00+0900")
+        first = git(self.root, "rev-parse", "HEAD")
+        (docs / "foo.md").write_text("two\n", encoding="utf-8")
+        git(self.root, "add", "docs/foo.md")
+        self._commit_at("two", "2026-12-08T11:00:00+0900")
+        second = git(self.root, "rev-parse", "HEAD")
+
+        older = self.path.parent / "2026-12-08-aaa.md"
+        newer = self.path.parent / "2026-12-08-bbb.md"
+        older.write_text(
+            valid_text().replace(
+                "applies_to: v0.1.52", f"applies_to: v0.1.52\ncovers_commit: {first}"
+            ),
+            encoding="utf-8",
+        )
+        newer.write_text(
+            valid_text().replace(
+                "applies_to: v0.1.52", f"applies_to: v0.1.52\ncovers_commit: {second}"
+            ),
+            encoding="utf-8",
+        )
+        self.assertEqual(self.checker.latest(self.root), newer)
+
+    def _commit_at(self, message: str, date: str) -> None:
+        env = os.environ.copy()
+        env["GIT_AUTHOR_DATE"] = date
+        env["GIT_COMMITTER_DATE"] = date
+        subprocess.run(
+            ["git", "commit", "-q", "-m", message],
+            cwd=self.root,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=True,
+        )
 
 
 if __name__ == "__main__":

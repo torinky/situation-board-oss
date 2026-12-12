@@ -10,6 +10,7 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest import mock
 
@@ -23,6 +24,8 @@ from situation_board.llm import LLMCall, LLMClient, extract_json  # noqa: E402
 from situation_board.classify import build_threads, completion_evidence  # noqa: E402
 from situation_board.llm_tasks import (  # noqa: E402
     _apply_classification,
+    _apply_split_action,
+    _brief_result,
     _date_literal_in_text,
     _normalize_kind,
     _thread_payload,
@@ -435,7 +438,7 @@ class LLMTest(unittest.TestCase):
         STATE["overflow_calls"] = 0
         STATE["classify_calls"] = 0
         STATE["cut_items"] = 0
-        self.config = load_config()
+        self.config = load_config(ROOT / "config" / "config.example.json", root=ROOT)
         self.config["app"]["data_dir"] = self.tmp.name
         self.config["logging"]["dir"] = str(Path(self.tmp.name) / "logs")
         self.config["sources"]["outlook"]["mode"] = "dummy"
@@ -1794,6 +1797,67 @@ class DirectionGuardAndClassificationContextTest(unittest.TestCase):
         applied = apply_classification_cache([thread], {"t1": entry}, config)
         self.assertEqual(applied, ["t1"])
         self.assertEqual(thread.reason, "共有のみ。")
+
+    def test_mixed_ai_reason_keeps_japanese_without_key(self):
+        thread = self._outbound_thread("read", body="明日の会議は10時からです。")
+        item = {"id": "t1", "category": "read", "reason": "ACT: 返信が必要"}
+        _apply_classification(LLMClient({}), [item], [thread], {})
+        self.assertEqual(thread.reason, "返信が必要")
+        self.assertNotIn("ACT", thread.reason)
+
+    def test_parenthetical_ai_reason_keeps_japanese(self):
+        thread = self._outbound_thread("read", body="明日の会議は10時からです。")
+        item = {"id": "t1", "category": "read", "reason": "返信が必要（wait）"}
+        _apply_classification(LLMClient({}), [item], [thread], {})
+        self.assertEqual(thread.reason, "返信が必要")
+
+    def test_mixed_cached_reason_keeps_japanese_without_key(self):
+        thread = self._outbound_thread("read", body="明日の会議は10時からです。")
+        thread.reason = "共有のみ。"
+        config = {"identity": {"me_emails": ["me@example.invalid"]}}
+        version = LLMClient(config).prompt_version("classify")
+        entry = classification_entry(thread, version, config)
+        entry["reason"] = "READ: 共有のみ"
+        applied = apply_classification_cache([thread], {"t1": entry}, config)
+        self.assertEqual(applied, ["t1"])
+        self.assertEqual(thread.reason, "共有のみ")
+
+    def test_split_action_reason_removes_status_key(self):
+        topic = {
+            "kind": "fyi",
+            "who_acts": "other",
+            "action_needed": True,
+            "action_reason": "共有のみ。",
+        }
+        _apply_split_action(
+            topic,
+            {
+                "kind": "request",
+                "who_acts": "me",
+                "action_needed": True,
+                "reason": "READ: 返信する",
+            },
+            "本文",
+        )
+        self.assertEqual(topic["action_reason"], "返信する")
+
+    def test_daily_brief_text_removes_status_keys(self):
+        call = SimpleNamespace(
+            ok=True,
+            data={
+                "headline": "ACT のメールが3件",
+                "bullets": [{"kind": "change", "text": "READ: 共有のみ"}],
+                "unknowns": ["WAIT"],
+                "overview": {"activity": "ACT の対応"},
+            },
+        )
+        result = _brief_result(call, [], {"change"}, 5)
+        self.assertIsNotNone(result)
+        assert result is not None
+        self.assertEqual(result["headline"], "メールが3件")
+        self.assertEqual(result["bullets"][0]["text"], "共有のみ")
+        self.assertEqual(result["unknowns"], [])
+        self.assertEqual(result["overview"]["activity"], "対応")
 
     def test_ai_wait_on_my_sent_promise_is_forced_to_act(self):
         thread = self._outbound_thread("wait", body="明日送ります。")

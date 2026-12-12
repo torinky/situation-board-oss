@@ -51,6 +51,8 @@ client-setup が既にある配布先には Python を置かない。詳細は `
 
 `.claude/skills/` を使う。`retrospective` の実体は `.opencode/skills/retrospective` に置き、
 `.claude/skills/retrospective` から symlink する。
+持ち帰りログからの issue の追加とクローズは `.claude/skills/log-issue-sweep/` で候補を作り、
+状態の判定と書き込みは `.claude/skills/issue-sync/` に従う。
 Windows では symlink が実体化して解決できないことがある。その場合は `.opencode/skills/retrospective` を直接読む。
 Windows とエアギャップの制約は `windows-airgap-dev` で模擬し、`windows-constraints-auditor` に監査させる。
 issue と実装のずれは `issue-sync` で点検し、証拠のあるチェックボックスだけを更新する。`scripts/issue_audit.py` で作業漏れを検査する。

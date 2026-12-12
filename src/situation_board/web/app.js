@@ -255,7 +255,7 @@
     get('/api/settings').then(function (r) {
       var connection = r && r.value && r.value.connection;
       if (connection && connection.folder_setup_done === false) {
-        window.SB_OPEN_SETTINGS('connection');
+        window.SB_OPEN_SETTINGS('connection', 'first_run');
       }
     }).catch(function () {
       // 設定を読めないときは、画面を止めない。
@@ -817,14 +817,55 @@
     }).then(actionEnd);
   };
 
-  window.SB_THREAD_TRIAGE = function (threadId, status) {
+  window.SB_THREAD_TRIAGE = function (threadId, status, options) {
+    var opts = options || {};
     post('/api/triage/thread', { thread_id: threadId, status: status, days: displayDays }).then(function (r) {
       if (!r.ok || !r.value.ok) { throw new Error((r.value && r.value.error) || 'thread_triage'); }
-      if (!useView(r.value.view)) { notice('画面を更新できませんでした。もう一度お試しください。'); return; }
-      syncSoon();
-      notice(status === 'active' ? 'メールを戻しました。最新の表示を確認しています' : 'メールを非表示にしました。最新の表示を確認しています');
+      var prepared = typeof opts.prepare === 'function' ? opts.prepare(r.value) : null;
+      return Promise.resolve(prepared).then(function () {
+        if (!useView(r.value.view)) { throw new Error('view_unavailable'); }
+        syncSoon();
+        notice(status === 'active' ? 'メールを戻しました。最新の表示を確認しています' : 'メールを非表示にしました。最新の表示を確認しています');
+      });
     }).catch(function (e) {
+      if (typeof opts.fail === 'function') { opts.fail(e); return; }
       notice('メールを更新できません: ' + e.message);
+    }).then(actionEnd);
+  };
+
+  window.SB_BULK_TRIAGE = function (threadIds, options) {
+    var opts = options || {};
+    actionStart();
+    post('/api/triage/threads', {
+      thread_ids: Array.isArray(threadIds) ? threadIds : [],
+      status: 'done',
+      days: displayDays
+    }).then(function (r) {
+      if (!r.ok || !r.value.ok) { throw new Error((r.value && r.value.error) || 'triage_bulk'); }
+      var prepared = typeof opts.prepare === 'function' ? opts.prepare(r.value) : null;
+      return Promise.resolve(prepared).then(function () {
+        if (!useView(r.value.view)) { throw new Error('view_unavailable'); }
+        syncSoon();
+      });
+    }).catch(function (e) {
+      if (typeof opts.fail === 'function') { opts.fail(e); return; }
+      notice('完了にできませんでした: ' + e.message);
+    }).then(actionEnd);
+  };
+
+  window.SB_BULK_UNDO = function (token, options) {
+    var opts = options || {};
+    actionStart();
+    post('/api/triage/threads/undo', { token: token, days: displayDays }).then(function (r) {
+      if (!r.ok || !r.value.ok) { throw new Error((r.value && r.value.error) || 'triage_bulk_undo'); }
+      var prepared = typeof opts.prepare === 'function' ? opts.prepare(r.value) : null;
+      return Promise.resolve(prepared).then(function () {
+        if (!useView(r.value.view)) { throw new Error('view_unavailable'); }
+        syncSoon();
+      });
+    }).catch(function (e) {
+      if (typeof opts.fail === 'function') { opts.fail(e); return; }
+      notice('完了を取り消せませんでした: ' + e.message);
     }).then(actionEnd);
   };
 
@@ -902,13 +943,18 @@
     }).then(actionEnd);
   };
 
-  window.SB_SENDER_RULE = function (threadId, kind) {
+  window.SB_SENDER_RULE = function (threadId, kind, options) {
+    var opts = options || {};
     post('/api/sender-rule', { thread_id: threadId, kind: kind, days: displayDays }).then(function (r) {
       if (!r.ok || !r.value.ok) { throw new Error((r.value && r.value.error) || 'sender_rule'); }
-      if (!useView(r.value.view)) { notice('画面を更新できませんでした。もう一度お試しください。'); return; }
-      syncSoon();
-      notice(kind === 'partner' ? 'この送信者をパートナーとして扱います。最新の表示を確認しています' : kind === 'spam' ? 'スパムとして非表示にしました。すべてのパネルから外しています' : '送信者の指定を解除しました。最新の表示を確認しています');
+      var prepared = typeof opts.prepare === 'function' ? opts.prepare(r.value) : null;
+      return Promise.resolve(prepared).then(function () {
+        if (!useView(r.value.view)) { throw new Error('view_unavailable'); }
+        syncSoon();
+        notice(kind === 'partner' ? 'この送信者をパートナーとして扱います。最新の表示を確認しています' : kind === 'spam' ? 'スパムとして非表示にしました。すべてのパネルから外しています' : '送信者の指定を解除しました。最新の表示を確認しています');
+      });
     }).catch(function (e) {
+      if (typeof opts.fail === 'function') { opts.fail(e); return; }
       notice('送信者の指定を変更できません: ' + e.message);
     }).then(actionEnd);
   };
@@ -916,6 +962,23 @@
   window.SB_LOAD_SETTINGS = function () {
     return get('/api/settings').then(function (r) {
       if (!r.ok) { throw new Error((r.value && r.value.error) || 'settings'); }
+      return r.value;
+    });
+  };
+
+  // 更新の状態は読むだけ。実行は update.cmd に任せる。
+  window.SB_UPDATE_STATUS = function (force) {
+    return get('/api/update/status' + (force ? '?force=1' : '')).then(function (r) {
+      if (!r.ok) { throw new Error((r.value && r.value.error) || 'update_status'); }
+      return r.value;
+    });
+  };
+
+  window.SB_UPDATE_APPLY = function () {
+    return post('/api/update/apply', { confirm: true }).then(function (r) {
+      if (!r.ok || !r.value.ok) {
+        throw new Error((r.value && r.value.error) || 'update_apply');
+      }
       return r.value;
     });
   };

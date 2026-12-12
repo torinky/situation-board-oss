@@ -11,6 +11,7 @@ from typing import Any, Callable
 from . import ai_fit
 from .categories import category_defs, category_ids, category_order
 from .classify import (
+
     completion_evidence,
     completion_names,
     enforce_direction_guard,
@@ -21,6 +22,7 @@ from .classify import (
     strip_quoted,
 )
 from .digest import note_importance, overview_from_notes
+from .display_text import reason_fallback, sanitize_display_text
 from .llm import LLMClient
 from .models import Thread, parse_dt
 from .schedule import (
@@ -58,42 +60,19 @@ def _normalize_kind(raw: str, kinds: set[str]) -> str:
     return ""
 
 
-_REASON_FALLBACKS = {
-    "act": "自分の対応が必要。",
-    "wait": "相手の返信を待っている。",
-    "read": "読むだけでよい。",
-    "unknown": "判断できない。",
-}
-
-
-def _has_japanese(text: str) -> bool:
-    return bool(re.search(r"[\u3040-\u30ff\u3400-\u9fff\uff66-\uff9f]", text))
-
-
 def _display_reason(value: Any, fallback: str) -> str:
     """画面に出す判断理由を日本語に保つ。
 
     AI や分類キャッシュは `act`、`wait`、`read` などの分類 ID を
-    そのまま reason に入れることがある。日本語を含まない理由は採用せず、
-    ルールが作った日本語の理由へ戻す。
+    そのまま reason に入れることがある。文中、括弧の中、矢印の後ろに
+    あるキーも除き、日本語が残らないときはルールの理由へ戻す。
     """
-    text = str(value or "").strip()[:120]
-    text = re.sub(
-        r"^(act|wait|read|unknown)\s*[:：\-–—]?\s*",
-        "",
-        text,
-        flags=re.IGNORECASE,
-    ).strip()
-    if not text or not _has_japanese(text):
-        return fallback
-    return text
+    return sanitize_display_text(value, fallback=fallback)[:120]
 
 
 def _reason_fallback(thread: Thread) -> str:
-    current = str(getattr(thread, "reason", "") or "").strip()
-    if _has_japanese(current):
-        return current
-    return _REASON_FALLBACKS.get(thread.category, "判断の理由を表示できない。")
+    current = sanitize_display_text(getattr(thread, "reason", ""), fallback="")
+    return current or reason_fallback(thread.category)
 
 
 def _cfg(config: dict[str, Any]) -> dict[str, Any]:
@@ -1146,7 +1125,7 @@ def _valid_notes(value: Any, threads: list[Thread], limit: int) -> list[dict[str
     for item in value[:limit]:
         if not isinstance(item, dict):
             continue
-        text = str(item.get("text") or "").strip()
+        text = sanitize_display_text(item.get("text"), fallback="")
         if not text:
             continue
         thread_id = item.get("thread_id")
@@ -1193,14 +1172,14 @@ def _valid_overview(
         return fallback
     out: dict[str, Any] = {}
     for key in ("activity", "report", "insights"):
-        text = value.get(key)
-        text = re.sub(r"\s+", " ", text).strip() if isinstance(text, str) else ""
+        text = sanitize_display_text(value.get(key), fallback="")
         out[key] = text[:120] if text else fallback[key]
     raw_work = value.get("work")
     work_out: dict[str, str | None] = {}
     for key in ("done", "received", "doing", "blocked"):
-        text = raw_work.get(key) if isinstance(raw_work, dict) else None
-        text = re.sub(r"\s+", " ", text).strip() if isinstance(text, str) else ""
+        text = sanitize_display_text(
+            raw_work.get(key) if isinstance(raw_work, dict) else None, fallback=""
+        )
         work_out[key] = text[:120] if text else fallback["work"][key]
     out["work"] = work_out
     return out
@@ -1209,7 +1188,7 @@ def _valid_overview(
 def _brief_result(call: Any, threads: list[Thread], kinds: set[str], limit: int) -> dict[str, Any] | None:
     if call is None or not call.ok or not isinstance(call.data, dict):
         return None
-    headline = str(call.data.get("headline") or "").strip()
+    headline = sanitize_display_text(call.data.get("headline"), fallback="")
     bullets = _valid_bullets(call.data.get("bullets"), threads, kinds, limit)
     activity = _valid_notes(call.data.get("activity"), threads, 5)
     report = _valid_notes(call.data.get("report"), threads, 3)
@@ -1224,6 +1203,17 @@ def _brief_result(call: Any, threads: list[Thread], kinds: set[str], limit: int)
         first = candidates[0]["text"] if candidates else "今日の整理"
         headline = first[:80]
     unknowns = call.data.get("unknowns")
+    unknown_texts = (
+        [
+            text
+            for text in (
+                sanitize_display_text(x, fallback="")[:120] for x in unknowns[:5]
+            )
+            if text
+        ]
+        if isinstance(unknowns, list)
+        else []
+    )
     return {
         "status": "ok",
         "headline": headline[:160],
@@ -1233,7 +1223,7 @@ def _brief_result(call: Any, threads: list[Thread], kinds: set[str], limit: int)
         "insights": insights,
         "work": work,
         "bullets": bullets,
-        "unknowns": [str(x)[:120] for x in unknowns[:5]] if isinstance(unknowns, list) else [],
+        "unknowns": unknown_texts,
         "notice": None,
     }
 
@@ -1353,7 +1343,7 @@ def _valid_bullets(value: Any, threads: list[Thread], kinds: set[str], limit: in
         if not isinstance(item, dict):
             continue
         kind = _normalize_kind(str(item.get("kind") or ""), kinds)
-        text = str(item.get("text") or "").strip()
+        text = sanitize_display_text(item.get("text"), fallback="")
         if not kind or not text:
             continue
         thread_id = item.get("thread_id")
@@ -1427,13 +1417,14 @@ def _apply_split_action(topic: dict[str, Any], data: dict[str, Any], text: str) 
         confidence = max(0.0, min(1.0, float(data.get("confidence") or 0.0)))
     except (TypeError, ValueError):
         confidence = 0.0
-    reason = str(data.get("reason") or "").strip()[:120]
+    reason = sanitize_display_text(data.get("reason"), fallback="")[:120]
+    previous_reason = sanitize_display_text(topic.get("action_reason"), fallback="")
     topic.update(
         {
             "kind": kind,
             "who_acts": who,
             "action_needed": action,
-            "action_reason": reason or topic.get("action_reason"),
+            "action_reason": reason or previous_reason or None,
             "action_confidence": confidence,
             "evidence": evidence,
             "decided_by": "llm",
@@ -1578,7 +1569,7 @@ def _apply_split_chain_result(
         if state in {"done", "open"} and evidence is None:
             # 根拠のない状態は採用しない。
             state = "unknown"
-        reason = str(item.get("reason") or "").strip()[:120]
+        reason = sanitize_display_text(item.get("reason"), fallback="")[:120]
         topic["chain_state"] = state
         topic["chain_evidence"] = evidence
         topic["chain_reason"] = reason or None

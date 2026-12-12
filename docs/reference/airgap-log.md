@@ -2,8 +2,8 @@
 status: active
 type: reference
 owner: torinky
-updated: 2026-12-05
-applies_to: v0.1.50
+updated: 2026-12-12
+applies_to: v0.1.78
 supersedes: []
 superseded_by: null
 ---
@@ -74,14 +74,43 @@ superseded_by: null
 
 `airgap.setup` は `install.py` と `update.py` が書く。
 `airgap.update` は `update.py` が書く。
+`airgap.update` の `rollback_available` は、失敗したときも記録する。
+戻せる版が残っているかを、更新後の起動で確かめるために使う。
 それ以外はアプリが書く。
 同じ起動中に同じイベントが複数回起きるときは、`airgap-history.jsonl` には全部を残し、`airgap-latest.json` には最後だけを残す。
 
 `airgap.mail` の `item_count` と `message_count` はメールの通数の合計、`thread_count` はスレッド数である。
-`audit` は取得監査の要約で、`window_days`、フォルダ数、件数の合計だけを持つ。
+`audit` は取得監査の要約で、`window_days`、フォルダ数、件数の合計に加え、次の項目を持つ。
+
+- `collect`: `offset`、`next_offset`、`total_folders`、`processed`、`deferred`、`partial`
+- `scope`: `declared`、`read`、`unsupported`
+- `folder_flags`: `time_capped` の件数と `cap_reasons` の内訳
+- `folder_mode`、`folder_selected_count`、`folder_setup_done`
+
 フォルダの実パス、表示名、件名、本文、アドレスは持たない。
 P6.5 の個別操作（`open_mail`、`open_event`、`settings_apply`、`classify`、`summary`、`search_filter`、`search_ime`、`thread_decision`）は `events.jsonl` と `outlook-diagnostics.jsonl` に残す。
 `airgap-latest.json` には入れない。
+
+### 4.1 画面と更新の確認イベント
+
+画面からの確認と実行は `events.jsonl` に残す。持ち帰り zip に含まれる。
+版数は数字と点だけに絞り、読めない値は `null` にする。
+URL、共有パス、フォルダ名、アドレス、件名は残さない。
+
+| イベント | 主な項目 | 分かること |
+|---|---|---|
+| `update_check` | `force`、`ok`、`available`、`configured`、`current`、`latest`、`reason`、`duration_ms` | 画面が更新を確認したか、新しい版があったか、どこで止まったか |
+| `update_apply` | `ok`、`error`、`reason`、`version`、`current`、`trigger`、`duration_ms` | 画面から更新を開始できたか、拒否された理由は何か |
+| `update_notice` | `action`、`version`、`critical`、`source` | 通知を出した、後で、スキップ、開いた、開始したのどれか |
+| `settings_open` | `source`、`tab`、`update_available` | 初回起動でフォルダ設定が開いたか、利用者が開いたか |
+| `about` | `action`、`link` | 公開情報のどのリンクを開いたか |
+| `settings` | `folder_mode`、`folder_path_count`、`folder_setup_done` | 全フォルダか選択したフォルダか、設定を終えたか |
+| `archive_collect` | `done`、`stored`、`scanned`、`folders`、`partial`、`folder_index`、`item_offset`、`total_folders`、`cycle`、`duration_ms` | 保管がどこまで進み、次にどこから読むか |
+
+`update_notice.action` は `prompted`、`snoozed`、`skipped`、`opened`、`apply_clicked` のどれか。
+`settings_open.source` は `first_run`、`user`、`update`、`about` のどれか。
+`about.link` は `home`、`releases`、`issues`、`license` のどれか。
+`archive_collect` は、フォルダ設定が終わるまで待つ間だけ `waiting: true` と `reason: folder_setup_pending` を持つ。
 
 ## 5. 理由コード
 
@@ -91,7 +120,10 @@ P6.5 の個別操作（`open_mail`、`open_event`、`settings_apply`、`classify
 - 起動: `port_in_use`、`bind_failed`、`second_instance`、`startup_timeout`
 - メール: `outlook_not_running`、`com_timeout`、`com_guard`、`com_permission`、`outlook_profile_missing`、`folder_missing`、`cache_used`
 - AI: `ai_disabled`、`endpoint_unreachable`、`timeout`、`invalid_json`、`fallback_rule`
-- 更新: `manifest_missing`、`manifest_unreachable`、`manifest_invalid`、`manifest_schema`、`manifest_package`、`manifest_version`、`profile_missing`、`profile_invalid`、`archive_missing`、`archive_size`、`archive_hash`、`manifest_changed`、`version_invalid`、`downgrade`、`unsafe_path`、`unsafe_zip`、`zip_too_large`、`archive_invalid`、`inner_manifest_missing`、`inner_manifest_hash`、`inner_manifest_invalid`、`inner_manifest_version`、`inner_manifest_profile`、`install_failed`、`current_not_switched`、`same_version`、`cancelled`、`installed`
+- 更新: `manifest_missing`、`manifest_unreachable`、`manifest_invalid`、`manifest_schema`、`manifest_package`、`manifest_version`、`profile_missing`、`profile_invalid`、`archive_missing`、`archive_size`、`archive_hash`、`manifest_changed`、`version_invalid`、`downgrade`、`unsafe_path`、`unsafe_zip`、`zip_too_large`、`archive_invalid`、`inner_manifest_missing`、`inner_manifest_hash`、`inner_manifest_invalid`、`inner_manifest_version`、`inner_manifest_profile`、`install_failed`、`current_not_switched`、`same_version`、`cancelled`、`installed`、`site_manifest_empty`、`site_manifest_multiple`、`site_manifest_invalid`、`site_manifest_too_long`、`site_manifest_encoding`、`site_manifest_unreadable`
+
+`site_manifest_*` は、配布先設定 `update-manifest.txt` を読めない場合に使う。
+値、UNC、ホスト名はログに書かない。残すのは理由コードと SHA-256 の先頭だけとする。
 
 `manifest_missing` は `update.manifest` が未設定か、指したファイルが無い場合に使う。
 `manifest_unreachable` は権限や共有に届かず読めない場合に使う。

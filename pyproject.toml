@@ -1,6 +1,6 @@
 [project]
 name = "situation-board"
-version = "0.1.72"
+version = "0.1.78"
 description = "Local situation dashboard for airgapped Windows clients"
 license = "Apache-2.0 OR MIT"
 requires-python = ">=3.10"

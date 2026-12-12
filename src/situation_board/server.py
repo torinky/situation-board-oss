@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
 
-from . import __version__, airgap_log, ai_tune, calendar_cache, change_baseline, config_defaults, doctor, mail_archive, maintenance, outlook_diag, schedule, search as search_store, settings, triage
+from . import __version__, airgap_log, ai_tune, calendar_cache, change_baseline, config_defaults, doctor, mail_archive, maintenance, outlook_diag, schedule, search as search_store, settings, triage, update_check
 from .browser import open_window
 from .build import build_view, load_view, write_view
 from .config import app_data_dir, is_windows, load_config
@@ -55,6 +55,11 @@ from .logging_util import (
 def _script_json(value: Any) -> str:
     text = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
     return text.replace("</", "<\\/").replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
+
+
+def _can_apply_update() -> bool:
+    """画面からの更新は Windows だけで扱う。"""
+    return os.name == "nt"
 
 
 def _classification_signature(config: dict[str, Any]) -> str:
@@ -177,6 +182,43 @@ def _safe_int(value: Any, *, maximum: int = 600_000) -> int | None:
 def _safe_choice(value: Any, allowed: frozenset[str]) -> str | None:
     text = str(value or "")
     return text if text in allowed else None
+
+
+def _safe_version(value: Any) -> str | None:
+    """ログに残す版数を、数字と点だけに絞る。"""
+    text = str(value or "").strip()
+    parts = text.split(".")
+    if not 1 <= len(parts) <= 4 or len(text) > 24:
+        return None
+    if not all(part.isascii() and part.isdigit() and part for part in parts):
+        return None
+    return text
+
+
+SETTINGS_TABS = frozenset(
+    {
+        "prompt",
+        "identity",
+        "category",
+        "connection",
+        "effort",
+        "workday",
+        "ai",
+        "log",
+        "about",
+        "update",
+    }
+)
+UPDATE_REASONS = frozenset(update_check.REASON_TEXT) | {"check_failed"}
+OS_ERROR_NAMES = frozenset(
+    {
+        "OSError",
+        "PermissionError",
+        "FileNotFoundError",
+        "NotADirectoryError",
+        "TimeoutError",
+    }
+)
 
 
 def _safe_attempt(value: Any) -> dict[str, Any] | None:
@@ -351,6 +393,29 @@ def _display_days(config: dict[str, Any]) -> int:
         return 7
 
 
+def _view_message_thread_keys(view: dict[str, Any] | None) -> dict[str, str]:
+    """表示用の各メッセージ ID から、検索結果のスレッドキーを引く。"""
+    mapping: dict[str, str] = {}
+    if not isinstance(view, dict):
+        return mapping
+    threads = view.get("threads")
+    for thread in threads if isinstance(threads, list) else []:
+        if not isinstance(thread, dict):
+            continue
+        thread_id = str(thread.get("id") or "").strip()
+        if not thread_id:
+            continue
+        key = "mail:" + thread_id
+        messages = thread.get("messages")
+        for message in messages if isinstance(messages, list) else []:
+            if not isinstance(message, dict):
+                continue
+            message_id = str(message.get("id") or "").strip()
+            if message_id:
+                mapping[message_id] = key
+    return mapping
+
+
 def _record_airgap_view(config: dict[str, Any], view: dict[str, Any] | None) -> None:
     """画面の組み立て結果から、メールと AI の最後の状態を残す。"""
     if not isinstance(view, dict):
@@ -402,6 +467,56 @@ def _record_airgap_view(config: dict[str, Any], view: dict[str, Any] | None) -> 
                     if key in totals
                 },
             }
+            collect = audit.get("collect")
+            if isinstance(collect, dict):
+                details["audit"]["collect"] = {
+                    key: collect.get(key)
+                    for key in (
+                        "offset",
+                        "next_offset",
+                        "total_folders",
+                        "processed",
+                        "deferred",
+                        "partial",
+                    )
+                    if key in collect
+                }
+            scope = audit.get("scope")
+            if isinstance(scope, dict):
+                details["audit"]["scope"] = {
+                    key: scope.get(key)
+                    for key in ("declared", "read", "unsupported")
+                    if key in scope
+                }
+            cap_reasons: dict[str, int] = {}
+            time_capped = 0
+            for folder in folders:
+                if not isinstance(folder, dict):
+                    continue
+                if folder.get("time_capped"):
+                    time_capped += 1
+                cap = str(folder.get("cap_reason") or "").strip()
+                if cap:
+                    cap_reasons[cap] = cap_reasons.get(cap, 0) + 1
+            details["audit"]["folder_flags"] = {
+                "time_capped": time_capped,
+                "cap_reasons": cap_reasons,
+            }
+            sources_config = (
+                config.get("sources") if isinstance(config.get("sources"), dict) else {}
+            )
+            outlook = (
+                sources_config.get("outlook")
+                if isinstance(sources_config.get("outlook"), dict)
+                else {}
+            )
+            selected = outlook.get("folder_paths")
+            selected_count = len(selected) if isinstance(selected, list) else 0
+            details["audit"]["folder_mode"] = "selected" if selected_count else "all"
+            details["audit"]["folder_selected_count"] = selected_count
+            details["audit"]["folder_setup_done"] = bool(
+                outlook.get("folder_setup_done", True)
+            )
         airgap_log.record(
             config,
             "airgap.mail",
@@ -486,6 +601,9 @@ class ViewState:
         }
         self.refresh_lock = threading.Lock()
         self.refresh_seq = 0
+        # 画面からの更新は、二重に起動しない。実行の受付だけを覚える。
+        self.update_apply_lock = threading.Lock()
+        self.update_apply_started_at: float | None = None
         self.refresh_job: dict[str, Any] = {
             "status": "idle",
             "job_id": 0,
@@ -502,6 +620,7 @@ class ViewState:
         self.change_baseline: dict[str, Any] | None = change_baseline.load(config) or cached_view
         self.changes_seen = False
         self._manual_undo: dict[str, Any] | None = None
+        self._triage_bulk_undo: dict[str, Any] | None = None
         self.ai_cache = load_classification_cache(cached_view, config)
         self.organize_stop = threading.Event()
         self.organize_thread: threading.Thread | None = None
@@ -596,7 +715,7 @@ class ViewState:
                         preserve_summaries_on_failure=preserve_summaries_on_failure,
                     )
                 # ビルド中に利用者が完了・スパム・工数を変えている可能性がある。
-                # 最新の triage.json を反映してから画面の view を差し替える。
+                # 最新の triage.sqlite3 を反映してから画面の view を差し替える。
                 latest_state = triage.load(self.config)
                 triage.apply_state(view, latest_state, reset_summaries=False)
                 triage.apply_effort(view, latest_state, self.config)
@@ -765,6 +884,145 @@ class ViewState:
             "ok": True,
             "thread_id": thread_id,
             "status": status,
+            "hidden": view.get("hidden"),
+            "view": view,
+        }
+
+    def _visible_case_counts(self) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        for thread in self.view.get("threads") or []:
+            if not isinstance(thread, dict) or thread.get("hidden") is True:
+                continue
+            for case_id in thread.get("case_ids") or []:
+                if isinstance(case_id, str) and case_id:
+                    counts[case_id] = counts.get(case_id, 0) + 1
+        return counts
+
+    def set_threads_status(
+        self,
+        thread_ids: list[Any],
+        status: str = "done",
+        reason: str = "",
+        days: int | None = None,
+    ) -> dict[str, Any]:
+        """複数スレッドをまとめて完了にする。1回の保存で終える。"""
+        if status != "done":
+            raise ValueError("status")
+        raw_ids = [str(value or "") for value in thread_ids or [] if str(value or "")]
+        if not raw_ids or len(raw_ids) > 200:
+            raise ValueError("thread_ids")
+        started = time.monotonic()
+        state = triage.load(self.config)
+        unique: list[str] = []
+        seen: set[str] = set()
+        for raw in raw_ids:
+            resolved = triage.resolve_thread_id(state, raw)
+            if resolved and resolved not in seen:
+                seen.add(resolved)
+                unique.append(resolved)
+        all_threads = {
+            str(item.get("id")): item
+            for item in self.view.get("threads") or []
+            if isinstance(item, dict) and item.get("id")
+        }
+        skipped = {"already_done": 0, "missing": 0, "hidden": 0}
+        targets: list[str] = []
+        for thread_id in unique:
+            thread = all_threads.get(thread_id)
+            if thread is None:
+                skipped["missing"] += 1
+                continue
+            current = triage.thread_status_of(state, thread_id)
+            if thread.get("hidden") is True and current == "done":
+                skipped["already_done"] += 1
+                continue
+            if current == "done":
+                skipped["already_done"] += 1
+                continue
+            if current == "spam" or thread.get("rule_status") == "spam":
+                skipped["hidden"] += 1
+                continue
+            targets.append(thread_id)
+        before = self._visible_case_counts()
+        completed_cases = 0
+        undo_token = None
+        if targets:
+            previous: dict[str, dict[str, str]] = {}
+            stored = state.get("threads") if isinstance(state.get("threads"), dict) else {}
+            for thread_id in targets:
+                item = stored.get(thread_id) if isinstance(stored, dict) else None
+                previous[thread_id] = {
+                    "status": triage.thread_status_of(state, thread_id),
+                    "reason": str(item.get("reason") or "") if isinstance(item, dict) else "",
+                }
+            state = triage.set_thread_statuses(self.config, targets, "done", reason=reason)
+            with self._state_lock("triage"):
+                triage.apply_state(self.view, state)
+                write_view(self.config, self.view)
+                increment_usage(self.config, "triage")
+                view = self.view_for(days)
+            after = self._visible_case_counts()
+            touched: set[str] = set()
+            for thread_id in targets:
+                for case_id in (all_threads.get(thread_id) or {}).get("case_ids") or []:
+                    if isinstance(case_id, str) and case_id:
+                        touched.add(case_id)
+            completed_cases = sum(
+                1 for case_id in touched if before.get(case_id, 0) > 0 and after.get(case_id, 0) == 0
+            )
+            undo_token = secrets.token_urlsafe(16)
+            self._triage_bulk_undo = {
+                "token": undo_token,
+                "records": previous,
+                "expires": time.monotonic() + 60,
+            }
+            self._wake_summary()
+        else:
+            view = self.view_for(days)
+        self.events.event(
+            "triage_bulk",
+            requested=len(unique),
+            applied=len(targets),
+            skipped=sum(skipped.values()),
+            completed_cases=completed_cases,
+            duration_ms=int((time.monotonic() - started) * 1000),
+        )
+        return {
+            "ok": True,
+            "applied": len(targets),
+            "skipped": skipped,
+            "completed_cases": completed_cases,
+            "undo_token": undo_token,
+            "hidden": view.get("hidden"),
+            "view": view,
+        }
+
+    def undo_triage_bulk(self, token: str, days: int | None = None) -> dict[str, Any]:
+        """直前の一括完了だけを取り消す。"""
+        snapshot = self._triage_bulk_undo
+        if (
+            not isinstance(snapshot, dict)
+            or not token
+            or snapshot.get("token") != token
+            or time.monotonic() > float(snapshot.get("expires") or 0)
+        ):
+            raise ValueError("undo_unavailable")
+        records = snapshot.get("records")
+        if not isinstance(records, dict) or not records:
+            self._triage_bulk_undo = None
+            raise ValueError("undo_unavailable")
+        state = triage.restore_thread_statuses(self.config, records)
+        self._triage_bulk_undo = None
+        with self._state_lock("triage"):
+            triage.apply_state(self.view, state)
+            write_view(self.config, self.view)
+            self.events.event("triage_bulk_undo", restored=len(records))
+            increment_usage(self.config, "triage")
+            view = self.view_for(days)
+        self._wake_summary()
+        return {
+            "ok": True,
+            "restored": len(records),
             "hidden": view.get("hidden"),
             "view": view,
         }
@@ -1206,6 +1464,8 @@ class ViewState:
         workday = result.get("workday") if isinstance(result.get("workday"), dict) else {}
         connection = result.get("connection") if isinstance(result.get("connection"), dict) else {}
         restart_required = int(connection.get("port") or old_port) != old_port
+        folder_paths = connection.get("folder_paths")
+        folder_paths = folder_paths if isinstance(folder_paths, list) else []
         self.events.event(
             "settings",
             categories=len(result.get("categories") or []),
@@ -1214,6 +1474,9 @@ class ViewState:
             workday_end=workday.get("end"),
             connection_port=connection.get("port"),
             restart_required=restart_required,
+            folder_mode="selected" if folder_paths else "all",
+            folder_path_count=len(folder_paths),
+            folder_setup_done=bool(connection.get("folder_setup_done", True)),
             effort_models=len(result.get("effort_models") or []),
             organize_enabled=bool(organize.get("enabled", True)),
             organize_days=organize.get("days"),
@@ -1264,6 +1527,63 @@ class ViewState:
             "folder": target.name if target else None,
             "refresh_started": started,
         }
+
+    def start_update(self) -> dict[str, Any]:
+        """画面から更新を始める。更新そのものは update.cmd に任せる。
+
+        アプリ自身が入れ替わるため、ここでは検証も入れ替えもしない。
+        `update.cmd --yes` を別プロセスで起動し、受付だけを返す。
+        """
+        started_at = time.monotonic()
+        status: dict[str, Any] = {}
+
+        def finish(result: dict[str, Any], error: str | None = None) -> dict[str, Any]:
+            self.events.event(
+                "update_apply",
+                ok=bool(result.get("ok")),
+                error=error,
+                reason=_safe_choice(status.get("reason"), UPDATE_REASONS),
+                version=_safe_version(result.get("version") or status.get("latest")),
+                current=_safe_version(status.get("current") or __version__),
+                trigger="ui",
+                duration_ms=int((time.monotonic() - started_at) * 1000),
+            )
+            return result
+
+        if not _can_apply_update():
+            return finish({"ok": False, "error": "unsupported_platform"}, "unsupported_platform")
+        status = update_check.status(self.config)
+        if not status.get("available"):
+            return finish(
+                {"ok": False, "error": "not_available", "reason": status.get("reason")},
+                "not_available",
+            )
+        home = update_check.home_dir(self.config)
+        cmd = home / "update.cmd"
+        if not cmd.is_file():
+            return finish({"ok": False, "error": "update_cmd_missing"}, "update_cmd_missing")
+        with self.update_apply_lock:
+            if self.update_apply_started_at is not None:
+                return finish({"ok": False, "error": "already_started"}, "already_started")
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
+                subprocess, "DETACHED_PROCESS", 0
+            )
+            try:
+                subprocess.Popen(
+                    ["cmd", "/c", str(cmd), "--yes"],
+                    cwd=str(home),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=flags,
+                    close_fds=True,
+                )
+            except OSError as exc:
+                error = _safe_choice(type(exc).__name__, OS_ERROR_NAMES) or "os_error"
+                return finish({"ok": False, "error": error}, error)
+            self.update_apply_started_at = time.time()
+        increment_usage(self.config, "update_apply")
+        return finish({"ok": True, "started": True, "version": status.get("latest")})
 
     def detect_outlook_account(self) -> dict[str, Any]:
         """Outlook の自分のアカウントを、読み取り専用の別プロセスで調べる。"""
@@ -1764,7 +2084,7 @@ class Handler(BaseHTTPRequestHandler):
         if path in {"/", "/index.html"} and self._exchange_token():
             return
         # 死活確認とアイコンだけは、Cookie を配る前でも読めるようにする。
-        if path not in {"/healthz", "/favicon.ico"} and not self._token_ok():
+        if path not in {"/healthz", "/versionz", "/favicon.ico"} and not self._token_ok():
             self._reject_unauthenticated()
             return
         if path in {"/", "/index.html"}:
@@ -1786,10 +2106,18 @@ class Handler(BaseHTTPRequestHandler):
             view = self.state.view_for()
             # 画面が実際に読んだ時点を、次の「前回」にする。
             self.state.mark_changes_seen()
+            update_cfg = self.state.config.get("update")
+            update_cfg = update_cfg if isinstance(update_cfg, dict) else {}
+            try:
+                interval_hours = int(update_cfg.get("check_interval_hours", 24))
+            except (TypeError, ValueError):
+                interval_hours = 24
             meta = {
                 "version": __version__,
                 "mode": "dummy" if view.get("meta", {}).get("source") == "dummy" else "live",
                 "generated_at": view.get("generated_at"),
+                "update_enabled": bool(update_cfg.get("enabled", False)),
+                "update_interval_hours": max(1, min(720, interval_hours)),
             }
             body = (
                 "window.SB_DATA = " + _script_json(view) + ";\n"
@@ -1878,44 +2206,59 @@ class Handler(BaseHTTPRequestHandler):
                     sort=sort,
                 )
                 # 表示窓の外は、検索用の保管庫から足す。
-                if text.strip() and (scopes is None or "mail" in scopes):
+                # 索引の一致を先に、保管の一致を後に続け、索引の一致に出た
+                # メッセージは保管側から除いて、件数とページを合わせる。
+                if (
+                    text.strip()
+                    and result.get("state") != "error"
+                    and (scopes is None or "mail" in scopes)
+                ):
+                    index_total = int(result.get("total") or 0)
+                    page = list(result.get("results") or [])
+                    archive_offset = max(0, offset - index_total)
+                    archive_limit = max(0, limit - len(page))
+                    message_threads = _view_message_thread_keys(view)
+                    matched_keys = {
+                        str(key) for key in (result.get("keys") or []) if key
+                    }
+                    matched_keys.update(
+                        str(hit.get("key"))
+                        for hit in page
+                        if hit.get("kind") == "mail" and hit.get("key")
+                    )
+                    exclude_ids = [
+                        message_id
+                        for message_id, key in message_threads.items()
+                        if key in matched_keys
+                    ]
                     try:
                         archive = mail_archive.search(
                             self.state.config,
                             text,
-                            limit=limit,
-                            offset=offset,
+                            limit=max(1, archive_limit),
+                            offset=archive_offset,
                             sort=sort,
+                            exclude_ids=exclude_ids,
                         )
                     except Exception:  # noqa: BLE001 - 保管の失敗で検索を止めない
                         archive = {}
-                    archive_hits = archive.get("hits") or []
-                    if archive_hits:
-                        merged = list(result.get("hits") or [])
-                        seen = {
-                            (str(hit.get("title") or ""), str(hit.get("at") or ""))
-                            for hit in merged
-                        }
-                        for hit in archive_hits:
-                            key = (
-                                str(hit.get("title") or ""),
-                                str(hit.get("at") or ""),
-                            )
-                            if key in seen:
-                                continue
-                            seen.add(key)
-                            if hit.get("entry_id"):
-                                hit["local_action"] = {
-                                    "kind": "open_mail",
-                                    "entry_id": str(hit.get("entry_id")),
-                                    "store_id": str(hit.get("store_id") or ""),
-                                }
-                            merged.append(hit)
-                        result["hits"] = merged[:limit]
-                        result["total"] = int(result.get("total") or 0) + int(
-                            archive.get("total") or 0
-                        )
-                        result["archive_total"] = int(archive.get("total") or 0)
+                    archive_total = int(archive.get("total") or 0)
+                    archive_hits = list(archive.get("hits") or [])[:archive_limit]
+                    for hit in archive_hits:
+                        if hit.get("entry_id"):
+                            hit["local_action"] = {
+                                "kind": "open_mail",
+                                "entry_id": str(hit.get("entry_id")),
+                                "store_id": str(hit.get("store_id") or ""),
+                            }
+                        page.append(hit)
+                    combined = index_total + archive_total
+                    result["results"] = page
+                    result["total"] = combined
+                    result["count"] = combined
+                    result["archive_total"] = archive_total
+                    if archive_total and result.get("state") == "empty":
+                        result["state"] = "ready"
             except Exception as exc:  # noqa: BLE001 - 画面には JSON だけを返す
                 self.state.events.event(
                     "search",
@@ -1966,11 +2309,44 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/settings":
             self._json(HTTPStatus.OK, settings.settings_view(self.state.config))
             return
+        if path == "/api/update/status":
+            query = parse_qs(urlparse(self.path).query)
+            force = (query.get("force") or ["0"])[0] in {"1", "true", "yes"}
+            started = time.monotonic()
+            try:
+                result = update_check.status(self.state.config, force=force)
+            except Exception as exc:  # noqa: BLE001 - 画面には理由だけを返す
+                result = {
+                    "ok": False,
+                    "available": False,
+                    "reason": "check_failed",
+                    "error": type(exc).__name__,
+                }
+            # 画面からの確認と実行を、持ち帰りの events.jsonl だけで追えるようにする。
+            # 版数と理由コードだけを残し、共有パスや URL は残さない。
+            self.state.events.event(
+                "update_check",
+                force=force,
+                ok=bool(result.get("ok")),
+                available=bool(result.get("available")),
+                configured=bool(result.get("configured")),
+                current=_safe_version(result.get("current")),
+                latest=_safe_version(result.get("latest")),
+                reason=_safe_choice(result.get("reason"), UPDATE_REASONS),
+                duration_ms=int((time.monotonic() - started) * 1000),
+            )
+            self._json(HTTPStatus.OK, result)
+            return
         if path == "/api/first-run":
             self._json(HTTPStatus.OK, first_run_info(self.state.config) or {})
             return
         if path == "/healthz":
             self._send(HTTPStatus.OK, b"ok", "text/plain; charset=utf-8")
+            return
+        if path == "/versionz":
+            # 画面が更新後に版を確かめるためだけに使う。認証は要らないが、
+            # 127.0.0.1 の Host だけを受け付け、返すのは版数だけにする。
+            self._json(HTTPStatus.OK, {"version": __version__})
             return
         self._json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
 
@@ -2079,6 +2455,46 @@ class Handler(BaseHTTPRequestHandler):
                     composition_guard=bool(payload.get("composition_guard")),
                     search_deferred=max(0, int(payload.get("search_deferred") or 0)),
                 )
+            elif name == "update_notice":
+                action = _safe_choice(
+                    payload.get("action"),
+                    frozenset({"prompted", "snoozed", "skipped", "opened", "apply_clicked"}),
+                )
+                if action is None:
+                    self._json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid_action"})
+                    return
+                self.state.events.event(
+                    "update_notice",
+                    action=action,
+                    version=_safe_version(payload.get("version")),
+                    critical=bool(payload.get("critical")),
+                    source=_safe_choice(
+                        payload.get("source"), frozenset({"card", "settings", "about"})
+                    ),
+                )
+            elif name == "settings_open":
+                source = _safe_choice(
+                    payload.get("source"), frozenset({"first_run", "user", "update", "about"})
+                )
+                tab = _safe_choice(payload.get("tab"), SETTINGS_TABS)
+                if source is None or tab is None:
+                    self._json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid_payload"})
+                    return
+                self.state.events.event(
+                    "settings_open",
+                    source=source,
+                    tab=tab,
+                    update_available=bool(payload.get("update_available")),
+                )
+            elif name == "about":
+                action = _safe_choice(payload.get("action"), frozenset({"link"}))
+                link = _safe_choice(
+                    payload.get("link"), frozenset({"home", "releases", "issues", "license"})
+                )
+                if action is None or link is None:
+                    self._json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid_payload"})
+                    return
+                self.state.events.event("about", action=action, link=link)
             else:
                 self._json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "unknown_event"})
                 return
@@ -2146,6 +2562,45 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 result = self.state.set_thread_status(
                     thread_id, status, reason, days=self._payload_days(payload)
+                )
+            except ValueError as exc:
+                self._json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                return
+            except OSError as exc:
+                self._json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": type(exc).__name__})
+                return
+            self._json(HTTPStatus.OK, result)
+            return
+        if path == "/api/triage/threads":
+            payload = self._read_json()
+            if payload is None:
+                self._json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "bad_request"})
+                return
+            raw_ids = payload.get("thread_ids")
+            thread_ids = [str(value) for value in raw_ids] if isinstance(raw_ids, list) else []
+            status = str(payload.get("status") or "done")
+            reason = str(payload.get("reason") or "")
+            try:
+                result = self.state.set_threads_status(
+                    thread_ids, status, reason, days=self._payload_days(payload)
+                )
+            except ValueError as exc:
+                self._json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                return
+            except OSError as exc:
+                self._json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": type(exc).__name__})
+                return
+            self._json(HTTPStatus.OK, result)
+            return
+        if path == "/api/triage/threads/undo":
+            payload = self._read_json()
+            if payload is None:
+                self._json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "bad_request"})
+                return
+            token = str(payload.get("token") or "")
+            try:
+                result = self.state.undo_triage_bulk(
+                    token, days=self._payload_days(payload)
                 )
             except ValueError as exc:
                 self._json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
@@ -2239,6 +2694,15 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": type(exc).__name__})
                 return
             self._json(HTTPStatus.OK, result)
+            return
+        if path == "/api/update/apply":
+            payload = self._read_json()
+            if payload is None or not payload.get("confirm"):
+                self._json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "confirm_required"})
+                return
+            result = self.state.start_update()
+            status = HTTPStatus.OK if result.get("ok") else HTTPStatus.CONFLICT
+            self._json(status, result)
             return
         if path == "/api/effort":
             payload = self._read_json()

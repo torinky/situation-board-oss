@@ -135,12 +135,15 @@ AI と分類キャッシュの後にも `enforce_direction_guard` が同じ事�
 
 `view.json` は `%LOCALAPPDATA%\SituationBoard\data\view.json`、
 Linux では `~/.local/share/situation-board/view.json` に保存する。日次要約は同じ `data` の `digests.json` に保存する。
-完了とスパムの状態は同じ `data` の `triage.json` に保存する。
-`triage.json` は案件 ID のハッシュ、スレッド ID、状態、理由、日時だけを持ち、件名と本文を持たない。
-送信者ごとのスパムとパートナー指定も `triage.json` の `senders` に保存する。
+完了とスパムの状態は `data/triage.sqlite3` に保存する。
+`triage.sqlite3` は案件 ID のハッシュ、スレッド ID、状態、理由、日時だけを持ち、件名と本文を持たない。
+送信者ごとのスパムとパートナー指定も `triage.sqlite3` の `triage_sender` に保存する。
 キーはメールアドレスのハッシュで、アドレスそのものは残さない。
-人が直した工数は `triage.json` の `effort` に保存する。キーはスレッド ID。
+人が直した工数は `triage.sqlite3` の `triage_effort` に保存する。キーはスレッド ID。
 値は型の id、分、日時、最初の修正前の値だけを持つ。
+一括完了は `POST /api/triage/threads` に200件まで渡し、1回の保存で適用する。
+取り消しは `POST /api/triage/threads/undo` にトークンを渡し、直前の1回だけ60秒間使える。
+どちらの応答も、更新後の `view` と `hidden` を返す。
 新着と更新の基準は同じ `data` の `changes-baseline.json` に保存する。
 持つのはスレッド ID、最終日時、メッセージ数だけである。
 起動時は AI を呼ばない。保存済みの `view.json` を `previous_view` として渡し、前回の AI 要約を残す。

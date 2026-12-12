@@ -2,7 +2,7 @@
 status: active
 type: guide
 owner: torinky
-updated: 2026-12-09
+updated: 2026-12-11
 applies_to: v0.1.72
 supersedes: []
 superseded_by: null
@@ -91,7 +91,41 @@ dist/
 ```
 
 `latest.json` は `profiles` に両方の zip、SHA-256、サイズ、manifest の SHA-256 を持つ。
+`notes` には変更点を最大5件、`critical: true` は必須の更新を持つ。どちらも任意である。
+変更点は `-NotesFile`、必須の更新は `-Critical` で指定する。
+
+```bat
+rem notes.txt は1行1項目。空行と # 行は無視する。1件200文字まで。
+scripts\build.cmd -NotesFile notes.txt -Critical
+```
+
+変更点には、利用者が次にすることだけを書く。会社名、件名、本文、共有パスは書かない。
+同じ版を作り直したとき、前回の `notes` と `critical` は残さない。
+`latest.json` は zip の中には入らない。zip と並べて共有フォルダに置く。
+`dist/` は `.gitignore` の対象で、Git と GitHub には入らない。
+別の作業フォルダや clone では、ビルドするまで `latest.json` は無い。
 `--version` を省略すると `src/situation_board/__init__.py` の `__version__` を使う。
+
+### 配布前の zip 検査
+
+ビルドした後に `packaging/install.py` や `packaging/update.py` を変えた場合、
+`dist/` の zip は古いままである。版数だけで最新と判断しない。
+
+配る前に、zip の中の `install.py` と `update.py` の SHA-256 が、
+`packaging/` 側と一致するか確認する。一致しなければ再ビルドする。
+
+```powershell
+$zip = "dist\situation-board-<版数>-standalone.zip"
+$tmp = Join-Path $env:TEMP "sb-package-check"
+Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
+Expand-Archive $zip $tmp
+Get-FileHash (Join-Path $tmp "install.py") -Algorithm SHA256
+Get-FileHash "packaging\install.py" -Algorithm SHA256
+Get-FileHash (Join-Path $tmp "update.py") -Algorithm SHA256
+Get-FileHash "packaging\update.py" -Algorithm SHA256
+```
+
+`client-setup` と `standalone` の両方を配るなら、両方で確認する。
 同じ版数で作り直すと、同じ名前の zip を置き換える。
 出荷済みの版数を再利用しない。
 修正版は `<版数>` の値を上げる。日付運用なら `20261118` のようにする。
@@ -240,6 +274,13 @@ UI テキストの検査は `--skip-tests` でも省略しない。
 同じ版をもう一度実行したときは複写を飛ばし、設定案内も開かない。
 設定案内を開くときは `setup.cmd --configure`、複写し直すときは `setup.cmd --force` を使う。
 
+配布先の更新先を変えるときは、パッケージ直下の `update-manifest.txt` に1行書く。
+配布する zip の中に入れて再圧縮すれば、配るのは zip 1つでよい。
+既存のファイルは書き換えず、公式 zip と別名にして新しい SHA-256 を記録する。
+初回導入と版が上がるときだけ `update.manifest` へ反映する。
+同じ版で反映し直すときは `--apply-site` を使い、前の版へ戻すときは反映しない。
+`latest.json` と同じフォルダの `update-manifest.txt` は、`update.cmd` でパッケージ側より優先される。
+
 ## 8. 導入スクリプトの責務
 
 `install.py` は次を行う。
@@ -252,6 +293,9 @@ UI テキストの検査は `--skip-tests` でも省略しない。
 4. standalone は `runtime/bin/python` を `%EDGEAI_HOME%\bin\python` へ複写する。
    既存の `python.exe` があれば再利用し、`--force` のときだけ置き換える。
 5. `site/config.json` が無ければ作り、`app.data_dir` と `logging.dir` を導入先に固定する。
+   `update-manifest.txt` があれば `update.manifest` を入れる。
+   既存の設定は、初回導入と版が上がるときだけ `update.manifest` を変え、
+   変更前に `config.json.bak-<日時>` へ退避する。
    `environment.edgeai_home` と `environment.python` は実際に選んだ共有 Python を指す。
 6. `runtime.json` に Python の出所、版、絶対パス、`edgeai_home` を書き、
    `launcher.cmd`、`rollback.cmd`、`verify.cmd`、`configure.cmd`、`update.cmd` と

@@ -2,8 +2,8 @@
 status: active
 type: reference
 owner: torinky
-updated: 2026-12-09
-applies_to: v0.1.72
+updated: 2026-12-11
+applies_to: v0.1.74
 supersedes: []
 superseded_by: null
 ---
@@ -12,10 +12,11 @@ superseded_by: null
 
 > 状態: この文書は SQLite を正本にする方針に沿う。
 > v0.1.54 の実装は JSON で保存しており、移行は段階的に行う。
+> 保存先の分割は ADR-0153 に従う。
 
 ## 1. 方針
 
-- SQLite を1ファイルで使う。
+- 利用者の判断は1つの SQLite にまとめる。再作成できるキャッシュは、寿命と大きさに応じて別ファイルに分ける（ADR-0153）。
 - ソース固有のテーブルと、描画用の共通 `record` を分ける。
 - `record` は `build` が作る素材化ビューである。元データではない。
 - `data.json` は描画の契約。`record`、`work_item`、`digest` から作る。
@@ -192,7 +193,7 @@ StoreID、チケット番号、`List-Id`、転送を検査する。
 
 ### 3.5.1 手動の分割・統合と別アドレス
 
-`triage.json` の `thread_override` は、利用者が確定した分割・統合だけを持つ。
+`triage.sqlite3` の `triage_message_thread` と `triage_thread_alias` は、利用者が確定した分割・統合だけを持つ。
 
 ```json
 {
@@ -212,10 +213,24 @@ StoreID、チケット番号、`List-Id`、転送を検査する。
 - トリアージ、工数、ベースラインの参照は別名をたどる。下書きは未実装であり、実装時に同じ規則を使う。
 - 両方に判断があり、内容が食い違うときは新しい判断を残さず、そのスレッドを未判定に戻す。
   画面には「判断が競合したため、未判定に戻しました」と出す。
-- 分割・統合の直後だけ、直前の `triage.json` とベースラインをメモリに保持し、取り消しに使う。
+- 分割・統合の直後だけ、直前の `triage.sqlite3` の状態とベースラインをメモリに保持し、取り消しに使う。
   再起動をまたぐ取り消し履歴は保存しない。
 - 別アドレスは `site/config.json` の `identity.address_aliases` に `{別アドレス: 代表アドレス}` で置く。
   相手分類とスレッド統合だけに使い、`view.json` とログには出さない。
+
+### 3.5.2 案件管理の SQLite
+案件、スレッド、送信者、工数、分割・統合の状態は `data/triage.sqlite3` に置く。
+`triage.json` は初回の読み取りにだけ使い、移行が終わったら `triage.json.migrated` へ改名する。
+- `triage_case`: 案件 ID のハッシュ、状態、理由、更新日時。
+- `triage_thread`: スレッド ID、状態、理由、更新日時。
+- `triage_manual`: スレッドを案件へ手動で割り当てた記録。
+- `triage_sender`: 送信者アドレスのハッシュ、スパムかパートナーかの別。
+- `triage_effort`: スレッド ID、工数モデル、分、修正前の値、更新日時。
+- `triage_message_thread`: メール ID からスレッド ID への手動の割り当て。
+- `triage_thread_alias`: 統合前のスレッド ID から統合後の ID への別名。
+- `triage_meta`: schema_version と更新日時。
+件名、本文、宛先、生の EntryID、StoreID、Message-ID は保存しない。
+書き込みは1つのトランザクションで行い、途中の状態を残さない。
 
 ### 3.6 `external_issue`
 
@@ -353,7 +368,7 @@ SQLite を入れるときは、このファイルから `digest` テーブルへ
 表示期間を広げるときは、このキャッシュから `view.json` を作り直さずに絞る。
 SQLite を入れるときは、`mail_item` と `mail_thread` へ移す。
 
-人の工数は、`work_item` の SQLite ができるまで `data/triage.json` の `effort` に置く。
+人の工数は、`data/triage.sqlite3` の `triage_effort` に置く。
 キーはスレッドのハッシュ ID。値は `model_id`、`minutes`、`updated_at`、最初の修正前の値 `base` だけを持つ。
 件名、本文、宛先は持たない。`work_item` を作ったとき、この記録を移す。
 
@@ -391,7 +406,8 @@ SQLite を入れるときは、`calendar_event` へ移す。
 - 索引に入れるのはメタデータと抜粋だけ。メール本文の全体と添付は保存しない。
 - FTS5 の `search_fts` は `subject`、`excerpt`、`sender`、`folder`、`category`、`ticket`、`due` を索引する。`trigram`、`unicode61` の順に試し、使えなければ `LIKE` だけにする。2文字以下の語と、項目を絞った検索は `LIKE` で補い、対象は指定された項目だけにする。
 - `content_hash` が変わった行だけを更新し、`view.json` から消えた id は索引から消す。`schema_version` が変わった DB は索引だけを作り直す。
-- `GET /api/search` は `q`、`limit`、`scopes`、`fields`、`sort` を受ける。`scopes` は `mail`、`brief`、`weekly`、`split`、`schedule`、`hidden` のカンマ区切りで、`hidden` は種類ではなく完了・非表示を含める指定である。`fields` は `subject`、`excerpt`、`sender`、`folder`、`category`、`ticket`、`due` のカンマ区切りで、指定が無ければすべて、未知の値は無視する。`sort` は `relevance`、`newest`、`due` のいずれかで、省略時と未知の値は `relevance` にする。
+- `GET /api/search` は `q`、`limit`、`offset`、`scopes`、`fields`、`sort` を受ける。`scopes` は `mail`、`brief`、`weekly`、`split`、`schedule`、`hidden` のカンマ区切りで、`hidden` は種類ではなく完了・非表示を含める指定である。`fields` は `subject`、`excerpt`、`sender`、`folder`、`category`、`ticket`、`due` のカンマ区切りで、指定が無ければすべて、未知の値は無視する。`sort` は `relevance`、`newest`、`due` のいずれかで、省略時と未知の値は `relevance` にする。
+- `mail` を含む検索では、索引の一致の後に、検索用の保管にしか無いメールの一致を続ける。索引の一致に出たメッセージは保管側から除く。`total` と `count` は両方の一致の合計にし、`offset` と `limit` はその合計に対して切り出す。
 - `relevance` は FTS5 の `bm25`、`LIKE` では更新の新しい順にする。`newest` は `at` の新しい順、`due` は `due` の近い順にし、空の値は最後へ置く。並び順が同じ行は関連度で決める。
 - 応答は `schema_version` 3 の独立した契約を返す。`results[]` は `id`、`key`、`kind`、`title`、`subject`、`excerpt`、`sender`、`folder`、`category`、`ticket`、`due`、`at`、`hidden`、`unread`、`message_count`、`matched` を持ち、`sort` に実際に使った並び順を返す。
 - `state` は索引が空なら `empty`、DB の失敗なら `error` とし、0件と混同しない。0件は `ready` と `count: 0` で返す。

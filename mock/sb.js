@@ -75,9 +75,14 @@
   var WHO = { me: '自分', other: '相手', unknown: '不明' };
   var CONF = { high: '高い', mid: 'ふつう', low: '低い' };
   var DECIDED = {
+    rule: 'ルール',
+    knn: '類似',
+    llm: 'AI'
+  };
+  var DECIDED_TITLE = {
     rule: '本文の語句で判定',
     knn: '似たメールで判定',
-    llm: 'AI の見立て'
+    llm: 'AI による判定'
   };
   var SOURCE_LABEL = { mail: 'MAIL', ai: 'AI', embed: 'EMBED', ticket: 'TICKET' };
   var STATUS_LABEL = { go: 'GO', nogo: 'NO-GO', na: DASH };
@@ -167,6 +172,49 @@
     return s;
   }
 
+  window.SB_CONFIRM = function (options) {
+    var opts = options || {};
+    return new Promise(function (resolve) {
+      var back = el('div', 'sb-confirm-back');
+      var box = el('section', 'sb-confirm' + (opts.danger ? ' is-danger' : ''));
+      box.setAttribute('role', 'dialog');
+      box.setAttribute('aria-modal', 'true');
+      var head = el('div', 'sb-confirm-head');
+      head.appendChild(el('span', 'sb-confirm-icon', opts.danger ? '!' : '?'));
+      head.appendChild(el('h2', null, opts.title || '確認'));
+      box.appendChild(head);
+      box.appendChild(el('p', 'sb-confirm-message', opts.message || ''));
+      var foot = el('div', 'sb-confirm-actions');
+      var cancel = el('button', 'sb-live-btn', 'キャンセル');
+      cancel.type = 'button';
+      var ok = el('button', 'sb-live-btn ' + (opts.danger ? 'is-danger' : 'is-primary'), opts.confirm || '実行');
+      ok.type = 'button';
+      function close(value) {
+        document.removeEventListener('keydown', onKey);
+        back.remove();
+        resolve(value);
+      }
+      function onKey(e) {
+        if (e.key === 'Escape') { close(false); }
+        if (e.key === 'Enter') { close(true); }
+      }
+      cancel.addEventListener('click', function () { close(false); });
+      ok.addEventListener('click', function () { close(true); });
+      back.addEventListener('click', function (e) { if (e.target === back) { close(false); } });
+      document.addEventListener('keydown', onKey);
+      foot.appendChild(cancel);
+      foot.appendChild(ok);
+      box.appendChild(foot);
+      back.appendChild(box);
+      document.body.appendChild(back);
+      ok.focus();
+    });
+  };
+  function confirmThen(options, action) {
+    window.SB_CONFIRM(options).then(function (ok) {
+      if (ok && typeof action === 'function') { action(); }
+    });
+  }
   // アイコンと文字を必ず組にする。文字だけに戻さないための入口。
   function labelledChip(name, text, cls, title) {
     var c = el('span', 'sb-chip' + (cls ? ' ' + cls : ''));
@@ -177,6 +225,517 @@
 
   function eventSubject(e) {
     return e.private === true ? '予定あり' : show(e.subject);
+  }
+
+  // ---- モック用の状態 ----
+
+  var RESULT_TIMER = null;
+
+  function prefersReducedMotion() {
+    return !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+  }
+
+  function loadPageSizes() {
+    var base = { act: 5, wait: 5, read: 5, unknown: 5, split: 5, search: 10 };
+    try {
+      var raw = window.localStorage.getItem('sb-mock-page-size');
+      var saved = raw ? JSON.parse(raw) : null;
+      if (isObj(saved)) {
+        Object.keys(base).forEach(function (key) {
+          var n = num(saved[key]);
+          if (n === 5 || n === 10 || n === 25 || n === 50) { base[key] = n; }
+        });
+      }
+    } catch (e) { /* 保存できない環境では既定値を使う。 */ }
+    return base;
+  }
+
+  function savePageSizes() {
+    try {
+      window.localStorage.setItem('sb-mock-page-size', JSON.stringify(PAGE_SIZES));
+    } catch (e) { /* 保存できなくても表示は続ける。 */ }
+  }
+
+  function pageSizeFor(key) {
+    return PAGE_SIZES[key] || 5;
+  }
+
+  function setPageSize(key, value) {
+    var old = pageSizeFor(key);
+    var first = (PAGE_INDEX[key] || 0) * old;
+    PAGE_SIZES[key] = value;
+    PAGE_INDEX[key] = Math.floor(first / value);
+    savePageSizes();
+    render(activeData);
+  }
+
+  function visibleThreads(threads) {
+    return threads.filter(function (t) { return t.mock_hidden !== true; });
+  }
+
+  function markExit(ids, kind) {
+    var ms = prefersReducedMotion() ? 120 : 320;
+    var nodes = [];
+    (ids || []).forEach(function (id) {
+      if (!str(id)) { return; }
+      var found = document.querySelectorAll('[data-thread-id="' + String(id).replace(/"/g, '') + '"]');
+      Array.prototype.forEach.call(found, function (node) {
+        if (nodes.indexOf(node) < 0) { nodes.push(node); }
+      });
+    });
+    nodes.forEach(function (node) { node.classList.add('is-leaving-' + kind); });
+    return new Promise(function (resolve) { setTimeout(resolve, ms); });
+  }
+  function cancelExit(ids, kind) {
+    (ids || []).forEach(function (id) {
+      if (!str(id)) { return; }
+      var found = document.querySelectorAll('[data-thread-id="' + String(id).replace(/"/g, '') + '"]');
+      Array.prototype.forEach.call(found, function (node) {
+        node.classList.remove('is-leaving-' + kind);
+      });
+    });
+  }
+  function threadById(id) {
+    var found = null;
+    objects(activeData.threads).forEach(function (t) {
+      if (str(t.id) === str(id)) { found = t; }
+    });
+    return found;
+  }
+
+  function caseKeyOf(t) {
+    var ids = strings(t.case_ids);
+    if (ids.length) { return ids[0]; }
+    var m = /^([A-Z]案件)/.exec(str(t.subject) || '');
+    return m ? m[1] : null;
+  }
+
+  function groupThreads(d, threads) {
+    var by = {};
+    categoryDefs(d).forEach(function (item) { by[item.id] = []; });
+    threads.forEach(function (t) {
+      var key = by.hasOwnProperty(t.category) ? t.category : 'unknown';
+      by[key].push(t);
+    });
+    return by;
+  }
+
+  function listMeta(d, key) {
+    if (key === 'act') { return { code: 'ACT', question: '自分が止めている' }; }
+    if (key === 'wait') { return { code: 'WAIT', question: '相手を待っている' }; }
+    if (key === 'read') { return { code: 'READ', question: '読むだけ' }; }
+    if (key === 'unknown') { return { code: 'UNKNOWN', question: '判断できない' }; }
+    if (key === 'split') { return { code: 'SPLIT', question: '長いスレッドに何が混ざっているか' }; }
+    var cat = categoryById(d, key);
+    return { code: key.toUpperCase(), question: cat ? cat.label : key };
+  }
+
+  var FOCUS_ICON = { act: 'bolt', wait: 'waiting', read: 'mail', split: 'layers' };
+
+  function focusItems(d) {
+    var items = categoryDefs(d).filter(function (item) { return item.id !== 'unknown'; });
+    items.push({ id: 'split', label: '分割候補', role: 'split' });
+    return items;
+  }
+
+  function focusPageSize() {
+    var h = window.innerHeight || 900;
+    var rows = Math.floor((h - 250) / 56);
+    return Math.max(4, Math.min(24, rows || 8));
+  }
+
+  function pageState(key, total, size, pageOverride) {
+    var count = Math.max(1, Math.ceil(total / size));
+    var current = num(pageOverride) === null ? (PAGE_INDEX[key] || 0) : pageOverride;
+    var page = Math.min(Math.max(current, 0), count - 1);
+    PAGE_INDEX[key] = page;
+    return {
+      page: page,
+      count: count,
+      start: page * size,
+      end: Math.min(total, (page + 1) * size)
+    };
+  }
+
+  function focusStateRank(t) {
+    if (t.unread === true) { return 0; }
+    if (t.answered_by_reply === true) { return 1; }
+    if (t.closed_by_reply === true && t.last_from !== '自分') { return 2; }
+    if (t.returned_from_hidden === 'new_inbound') { return 3; }
+    return 4;
+  }
+
+  function focusSortValue(t, key) {
+    if (key === 'who') {
+      return (COUNTERPART[t.counterpart] || COUNTERPART.unknown).label;
+    }
+    if (key === 'subject') { return show(t.subject); }
+    if (key === 'due') {
+      var p = parts(t.due);
+      if (!p) { return null; }
+      var hm = p.hm ? p.hm.split(':') : ['0', '0'];
+      return Date.UTC(p.y, p.mo - 1, p.d, Number(hm[0]) || 0, Number(hm[1]) || 0);
+    }
+    if (key === 'elapsed') { return num(t.elapsed_days); }
+    if (key === 'ticket') {
+      var refs = strings(t.ticket_refs);
+      return refs.length ? refs[0] : null;
+    }
+    if (key === 'state') { return focusStateRank(t); }
+    return null;
+  }
+
+  function sortFocusList(list) {
+    if (!FOCUS_SORT) { return list; }
+    var key = FOCUS_SORT.key;
+    var dir = FOCUS_SORT.dir === 'desc' ? -1 : 1;
+    return list.slice().sort(function (a, b) {
+      var va = focusSortValue(a, key);
+      var vb = focusSortValue(b, key);
+      if (va === null && vb === null) { return 0; }
+      if (va === null) { return 1; }
+      if (vb === null) { return -1; }
+      if (typeof va === 'number' && typeof vb === 'number') { return (va - vb) * dir; }
+      return String(va).localeCompare(String(vb), 'ja') * dir;
+    });
+  }
+
+  function setFocusSort(key) {
+    if (FOCUS_SORT && FOCUS_SORT.key === key) {
+      FOCUS_SORT = FOCUS_SORT.dir === 'asc' ? { key: key, dir: 'desc' } : null;
+    } else {
+      FOCUS_SORT = { key: key, dir: 'asc' };
+    }
+    FOCUS_PAGE = 0;
+    render(activeData);
+  }
+
+  function focusSortText() {
+    if (!FOCUS_SORT) { return ''; }
+    var labels = { who: '相手', subject: '件名', due: '期限', elapsed: '経過', ticket: 'チケット', state: '状態' };
+    return '並び: ' + (labels[FOCUS_SORT.key] || '') + (FOCUS_SORT.dir === 'desc' ? ' 降順' : ' 昇順');
+  }
+
+  function focusList() {
+    var by = groupThreads(activeData, visibleThreads(objects(activeData.threads)));
+    var list = FOCUS_PANEL === 'read' ? by.read.concat(by.unknown) : (by[FOCUS_PANEL] || []);
+    return sortFocusList(list);
+  }
+
+  function focusPageState() {
+    var list = focusList();
+    var size = focusPageSize();
+    var st = pageState('focus:' + FOCUS_PANEL, list.length, size, FOCUS_PAGE);
+    FOCUS_PAGE = st.page;
+    st.size = size;
+    st.list = list;
+    return st;
+  }
+
+  function enterFocus(key) {
+    FOCUS_PANEL = key;
+    FOCUS_PAGE = 0;
+    FOCUS_DIR = 'next';
+    FOCUS_SORT = null;
+    settingsOpen = false;
+    try {
+      if (window.history && window.history.pushState) {
+        window.history.pushState({ sbFocus: key }, '', window.location.href);
+      }
+    } catch (e) { /* 履歴を使えない環境でも表示は変える。 */ }
+    render(activeData);
+  }
+
+  function exitFocus() {
+    FOCUS_PANEL = null;
+    FOCUS_SORT = null;
+    try {
+      if (window.history && window.history.state && window.history.state.sbFocus) {
+        window.history.replaceState(null, '', window.location.href);
+      }
+    } catch (e) { /* 履歴を使えない環境でも表示は戻す。 */ }
+    render(activeData);
+  }
+
+  function switchFocus(key) {
+    if (FOCUS_PANEL === key) { return; }
+    FOCUS_PANEL = key;
+    FOCUS_PAGE = 0;
+    FOCUS_DIR = 'next';
+    FOCUS_SORT = null;
+    try {
+      if (window.history && window.history.replaceState) {
+        window.history.replaceState({ sbFocus: key }, '', window.location.href);
+      }
+    } catch (e) { /* 履歴を使えない環境でも表示は変える。 */ }
+    render(activeData);
+  }
+
+  function changeFocusPage(delta) {
+    if (!FOCUS_PANEL) { return; }
+    var st = focusPageState();
+    var next = Math.min(Math.max(st.page + delta, 0), st.count - 1);
+    if (next === st.page) { return; }
+    FOCUS_PAGE = next;
+    FOCUS_DIR = delta > 0 ? 'next' : 'prev';
+    if (typeof document.startViewTransition === 'function' && !prefersReducedMotion()) {
+      document.startViewTransition(function () { render(activeData); });
+    } else {
+      render(activeData);
+      var panel = document.querySelector('.sb-focus-panel');
+      if (panel) {
+        panel.classList.add(FOCUS_DIR === 'prev' ? 'is-page-in-prev' : 'is-page-in');
+        setTimeout(function () {
+          panel.classList.remove('is-page-in', 'is-page-in-prev');
+        }, prefersReducedMotion() ? 120 : 240);
+      }
+    }
+  }
+
+  function swapBoardPage(key, delta, after) {
+    if (PAGE_ANIM) { return; }
+    PAGE_ANIM = key;
+    PAGE_DIR = delta > 0 ? 'next' : 'prev';
+    var token = ++PAGE_ANIM_TOKEN;
+    var old = document.querySelector('.sb-col-' + key + ' .sb-cards');
+    if (old) { old.classList.add('is-page-anim'); }
+    document.documentElement.setAttribute('data-page-dir', PAGE_DIR);
+    var finish = function () {
+      if (token !== PAGE_ANIM_TOKEN) { return; }
+      PAGE_ANIM = null;
+      document.documentElement.removeAttribute('data-page-dir');
+      var now = document.querySelector('.sb-col-' + key + ' .sb-cards');
+      if (now) {
+        now.classList.remove('is-page-anim');
+        now.classList.remove('is-page-in');
+      }
+      if (after) { after(); }
+    };
+    var run = function () { render(activeData); };
+    if (typeof document.startViewTransition === 'function' && !prefersReducedMotion()) {
+      var vt = document.startViewTransition(run);
+      if (vt && vt.finished) { vt.finished.then(finish, finish); }
+      else { setTimeout(finish, 300); }
+      return;
+    }
+    run();
+    var now = document.querySelector('.sb-col-' + key + ' .sb-cards');
+    if (now) {
+      now.classList.add('is-page-in');
+      setTimeout(finish, prefersReducedMotion() ? 120 : 260);
+    } else {
+      finish();
+    }
+  }
+
+  function toggleSelectMode(key) {
+    SELECT_MODE[key] = !SELECT_MODE[key];
+    render(activeData);
+  }
+
+  function toggleSelected(id, checked) {
+    if (!str(id)) { return; }
+    if (checked) { SELECTED[id] = true; } else { delete SELECTED[id]; }
+    refreshAfterSelect(id);
+  }
+
+  function refreshAfterSelect(id) {
+    render(activeData);
+    if (!str(id)) { return; }
+    var box = document.querySelector('[data-select-id="' + id + '"]');
+    if (box && typeof box.focus === 'function') { box.focus({ preventScroll: true }); }
+  }
+
+  function selectedIds() {
+    var out = [];
+    Object.keys(SELECTED).forEach(function (id) {
+      var t = threadById(id);
+      if (SELECTED[id] && t && t.mock_hidden !== true) { out.push(id); }
+    });
+    return out;
+  }
+
+  function selectedBreakdown() {
+    var parts = [];
+    var by = groupThreads(activeData, objects(activeData.threads));
+    categoryDefs(activeData).forEach(function (item) {
+      var n = 0;
+      (by[item.id] || []).forEach(function (t) {
+        if (SELECTED[t.id] && t.mock_hidden !== true) { n += 1; }
+      });
+      if (n) { parts.push(listMeta(activeData, item.id).code + ' ' + n); }
+    });
+    return parts;
+  }
+
+  function clearSelection() {
+    SELECTED = {};
+    render(activeData);
+  }
+
+  function selectAllVisible() {
+    var list = visibleThreads(objects(activeData.threads));
+    if (list.length > 200) { return; }
+    SELECTED = {};
+    list.forEach(function (t) { if (str(t.id)) { SELECTED[t.id] = true; } });
+    render(activeData);
+  }
+
+  function showResult(result) {
+    if (RESULT_TIMER) { clearTimeout(RESULT_TIMER); RESULT_TIMER = null; }
+    RESULT = result;
+    render(activeData);
+    if (result && result.ttl) {
+      RESULT_TIMER = setTimeout(function () {
+        if (RESULT === result) {
+          RESULT = null;
+          RESULT_TIMER = null;
+          render(activeData);
+        }
+      }, result.ttl);
+    }
+  }
+
+  function completeSelected() {
+    var ids = selectedIds();
+    if (!ids.length) { return; }
+    var byId = {};
+    objects(activeData.threads).forEach(function (t) { byId[t.id] = t; });
+    var cases = {};
+    ids.forEach(function (id) {
+      var t = byId[id];
+      if (!t) { return; }
+      var c = caseKeyOf(t);
+      if (c) { cases[c] = true; }
+    });
+    var remain = visibleThreads(objects(activeData.threads)).filter(function (t) {
+      return ids.indexOf(t.id) < 0;
+    });
+    var completed = Object.keys(cases).filter(function (c) {
+      return remain.filter(function (t) { return caseKeyOf(t) === c; }).length === 0;
+    });
+    var exit = markExit(ids, 'done');
+    if (completed.length) {
+      var closed = completed.length === 1 ? '案件を完了しました。' : completed.length + '件の案件を完了しました。';
+      playMoment('case', completed.length, ids.length + '件を完了し、' + closed);
+    } else {
+      playMoment('seal', ids.length);
+    }
+    exit.then(function () {
+      ids.forEach(function (id) {
+        var t = byId[id];
+        if (t) { t.mock_hidden = true; }
+        delete SELECTED[id];
+      });
+      LAST_BATCH = { ids: ids, cases: completed };
+      var text = ids.length + '件を完了にしました。';
+      var sub = completed.length
+        ? (completed.length === 1 ? '案件を完了しました。' : completed.length + '件の案件を完了しました。')
+        : '表示中は' + remain.length + '件になりました。完了・非表示から戻せます。';
+      showResult({ kind: 'done', text: text, sub: sub, undo: true, ttl: 10000 });
+    });
+  }
+
+  function completeThread(t) {
+    if (!t || !str(t.id) || t.mock_hidden === true) { return; }
+    SELECTED[t.id] = true;
+    completeSelected();
+  }
+
+  function spamSender(t) {
+    if (!t || !str(t.id)) { return; }
+    var email = str(t.sender_email) ? t.sender_email.toLowerCase() : '';
+    var ids = visibleThreads(objects(activeData.threads)).filter(function (item) {
+      return item.id === t.id || (email && str(item.sender_email) && item.sender_email.toLowerCase() === email);
+    }).map(function (item) { return item.id; });
+    var exit = markExit(ids, 'spam');
+    exit.then(function () {
+      ids.forEach(function (id) {
+        var item = threadById(id);
+        if (!item) { return; }
+        item.rule_status = 'spam';
+        item.mock_hidden = true;
+      });
+      render(activeData);
+    });
+  }
+  function spamConfirm(t) {
+    if (!t || !str(t.id)) { return; }
+    var email = str(t.sender_email) ? t.sender_email.toLowerCase() : '';
+    var count = visibleThreads(objects(activeData.threads)).filter(function (item) {
+      return item.id === t.id || (email && str(item.sender_email) && item.sender_email.toLowerCase() === email);
+    }).length;
+    confirmThen({
+      title: 'この送信者をスパムにしますか',
+      message: '表示中の' + count + '件を、すべてのパネルと要約から外します。非表示から戻せます。',
+      confirm: 'スパムにする',
+      danger: true
+    }, function () { spamSender(t); });
+  }
+  function undoLastBatch() {
+    if (!LAST_BATCH) { return; }
+    LAST_BATCH.ids.forEach(function (id) {
+      var t = threadById(id);
+      if (t) { t.mock_hidden = false; }
+    });
+    LAST_BATCH = null;
+    showResult({ kind: 'undo', text: '完了を取り消しました。', ttl: 5000 });
+  }
+
+  function momentText(layer, count) {
+    if (layer === 'case') { return count > 1 ? count + '件の案件を完了しました。' : '案件を完了しました。'; }
+    if (layer === 'milestone') { return '今日は3件の案件を完了しました。'; }
+    return count + '件を完了にしました。';
+  }
+
+  function playMoment(layer, count, message) {
+    var text = message || momentText(layer, count || 0);
+    var base = layer === 'milestone' ? 2800 : layer === 'case' ? 2600 : 1800;
+    var duration = Math.min(3600, Math.max(base, text.length * 140 + 600));
+    var o = el('div', 'sb-moment is-' + layer);
+    o.setAttribute('aria-hidden', 'true');
+    var rings = svg('svg', { 'class': 'sb-moment-rings', viewBox: '0 0 200 200', 'aria-hidden': 'true' });
+    [58, 76, 94].forEach(function (r, index) {
+      rings.appendChild(svg('circle', {
+        cx: 100, cy: 100, r: r, pathLength: 100,
+        'class': 'sb-ring sb-ring-' + (index + 1)
+      }));
+    });
+    o.appendChild(rings);
+    if (layer !== 'seal') {
+      var particles = el('div', 'sb-moment-particles');
+      for (var i = 0; i < 12; i += 1) {
+        var p = el('i', 'sb-particle');
+        p.style.setProperty('--a', (i * 30) + 'deg');
+        p.style.setProperty('--d', (54 + (i % 3) * 13) + 'px');
+        particles.appendChild(p);
+      }
+      o.appendChild(particles);
+      o.appendChild(el('div', 'sb-moment-grid'));
+    }
+    var body = el('div', 'sb-moment-body');
+    body.appendChild(el('p', 'sb-moment-kicker', layer === 'milestone' ? 'MILESTONE' : layer === 'case' ? 'CASE CLOSED' : 'DONE'));
+    body.appendChild(el('p', 'sb-moment-text', text));
+    if (layer !== 'seal') {
+      body.appendChild(el('p', 'sb-moment-mono', '表示中 ' + visibleThreads(objects(activeData.threads)).length + '件'));
+    }
+    o.appendChild(body);
+    document.body.appendChild(o);
+    setTimeout(function () { if (o.parentNode) { o.parentNode.removeChild(o); } }, duration);
+  }
+
+  function momentDemoPanel() {
+    var box = el('details', 'sb-moment-demo');
+    box.appendChild(el('summary', null, 'モック: 演出'));
+    var row = el('div', 'sb-moment-demo-row');
+    [['印', 'seal'], ['案件', 'case'], ['節目', 'milestone']].forEach(function (pair) {
+      var b = el('button', 'sb-moment-demo-btn', pair[0]);
+      b.type = 'button';
+      b.addEventListener('click', function () { playMoment(pair[1], 3); });
+      row.appendChild(b);
+    });
+    box.appendChild(row);
+    document.body.appendChild(box);
   }
 
   // 表示側でも URL を確かめる。サーバ側の許可リストと同じ考え方。
@@ -253,12 +812,14 @@
     return add(t, icon(c.icon), el('span', null, c.label));
   }
 
-  function conf(level) {
+  function conf(level, decidedBy) {
     if (!CONF[level]) { return null; }
     var c = el('span', 'sb-conf is-' + level);
-    c.title = 'AI の確信度: ' + CONF[level];
+    var label = (decidedBy === 'llm' ? 'AI の確信度: ' : '確信度: ') + CONF[level];
+    c.title = label;
+    c.setAttribute('role', 'img');
+    c.setAttribute('aria-label', label);
     add(c, el('i'), el('i'), el('i'));
-    c.appendChild(el('span', null, 'AI 確信度 ' + CONF[level]));
     return c;
   }
 
@@ -303,13 +864,44 @@
   }
 
   function kv(dl, key, value) {
-    add(dl, el('dt', null, key), el('dd', null, value));
+    var dd = el('dd');
+    if (value && value.nodeType === 1) {
+      dd.appendChild(value);
+    } else if (value !== undefined && value !== null) {
+      dd.textContent = String(value);
+    }
+    add(dl, el('dt', null, key), dd);
+  }
+
+  function decisionText(t) {
+    var d = el('span', 'sb-decision');
+    var label = el('span', null, DECIDED[t.decided_by] || '不明');
+    label.title = DECIDED_TITLE[t.decided_by] || '判定方法は不明';
+    d.appendChild(label);
+    var meter = conf(t.confidence, t.decided_by);
+    if (meter) { d.appendChild(meter); }
+    return d;
   }
 
   // ---- 上部 ----
 
   var activeData = {};
   var READ_PAGE = 0;
+  // 一覧ごとのページ。READ_PAGE は既存の呼び出しとの互換のために残す。
+  var PAGE_INDEX = { act: 0, wait: 0, read: 0, unknown: 0 };
+  var PAGE_SIZES = loadPageSizes();
+  var SELECT_MODE = {};
+  var SELECTED = {};
+  var FOCUS_PANEL = null;
+  var FOCUS_PAGE = 0;
+  var FOCUS_DIR = 'next';
+  var FOCUS_SORT = null;
+  var PAGE_ANIM = null;
+  var PAGE_DIR = 'next';
+  var PAGE_ANIM_TOKEN = 0;
+  var LAST_BATCH = null;
+  var RESULT = null;
+  var MOMENT_DEMO = null;
   var settingsOpen = false;
   var settingsDraft = null;
   var settingsTab = 'prompt';
@@ -513,11 +1105,97 @@
     if (button) { button.focus(); }
   }
 
+  // 更新の見本。?update=available|current|critical|error|unset|applying|dialog で状態を切り替える。
+  var UPDATE_MOCK_STATES = ['available', 'current', 'critical', 'error', 'unset', 'applying', 'dialog'];
+  var UPDATE_MOCK_LOOP = /(?:^|[?&])pulse=loop(?:&|$)/.test(String(window.location.search || ''));
+  var UPDATE_MOCK = (function () {
+    var match = /(?:^|[?&])update=([a-z-]+)(?:&|$)/.exec(String(window.location.search || ''));
+    var state = match && UPDATE_MOCK_STATES.indexOf(match[1]) >= 0 ? match[1] : 'available';
+    if (!state) { return null; }
+    var base = {
+      state: state,
+      current: '0.1.77',
+      latest: '0.1.78',
+      configured: true,
+      profile: 'client-setup',
+      sha256: '3f9c1d2a7b40',
+      checked: '今日 8:12',
+      available: true,
+      critical: false,
+      applying: false,
+      dialog: false,
+      reason: '',
+      notes: [
+        '設定の「更新」から新しいバージョンに更新できるようになりました。',
+        '更新に失敗したときは、前のバージョンで起動し直します。',
+        '配布先の更新先を、配布する zip の中で指定できます。',
+        '一覧のページ送りを直しました。'
+      ]
+    };
+    if (state === 'current') {
+      base.latest = base.current;
+      base.available = false;
+      base.notes = [];
+    }
+    if (state === 'critical') {
+      base.critical = true;
+      base.notes = ['このバージョンは必ず入れてください。'].concat(base.notes);
+    }
+    if (state === 'unset') {
+      base.configured = false;
+      base.available = false;
+      base.reason = 'manifest_missing';
+      base.checked = '—';
+      base.notes = [];
+    }
+    if (state === 'error') {
+      base.available = false;
+      base.reason = 'manifest_unreachable';
+      base.notes = [];
+    }
+    if (state === 'applying') { base.applying = true; }
+    if (state === 'dialog') { base.dialog = true; }
+    return base;
+  })();
+
+  var UPDATE_REASONS = {
+    manifest_missing: '更新先が設定されていないか、ファイルがありません。配布担当に連絡してください。',
+    manifest_unreachable: '更新先に接続できません。共有フォルダに接続できるか確認してください。',
+    manifest_invalid: '更新先の内容が読めません。配布担当に連絡してください。',
+    profile_missing: 'この端末の構成に合う配布物がありません。配布担当に連絡してください。',
+    same_version: '最新のバージョンを使っています。',
+    version_older: '更新先のバージョンが、この端末より古いです。配布担当に連絡してください。',
+    version_invalid: 'バージョンを読めません。配布担当に連絡してください。',
+    busy: '更新の確認が混み合っています。少し待ってから確認してください。',
+    not_available: '新しいバージョンはありません。',
+    update_cmd_missing: '更新の入口が見つかりません。配布担当に連絡してください。',
+    unsupported_platform: 'この環境では画面から更新できません。管理者に連絡してください。',
+    already_started: '更新はすでに始まっています。',
+    confirm_required: '確認の操作が足りません。もう一度試してください。'
+  };
+
+  function updateMockHasNotice() {
+    return !!(UPDATE_MOCK && UPDATE_MOCK.available);
+  }
+
+  var mockPulseDone = false;
+
+  function updateMockReasonText(reason) {
+    return UPDATE_REASONS[reason] || '更新を確認できませんでした。配布担当に連絡してください。';
+  }
+
   function settingsButton() {
-    var b = el('button', 'sb-live-btn sb-settings-open');
+    var notice = updateMockHasNotice();
+    var classes = 'sb-live-btn sb-settings-open' + (notice ? ' is-update-alert is-pulsing' : '');
+    var b = el('button', classes);
     b.type = 'button';
-    b.title = '設定';
-    b.setAttribute('aria-label', '設定');
+    if (notice) {
+      b.title = '設定（新しいバージョン ' + UPDATE_MOCK.latest + ' があります）';
+      b.setAttribute('aria-label', '設定（新しいバージョン ' + UPDATE_MOCK.latest + ' があります）');
+    } else {
+      b.title = '設定';
+      b.setAttribute('aria-label', '設定');
+    }
     b.appendChild(icon('gear'));
     b.addEventListener('click', openSettings);
     return b;
@@ -604,7 +1282,8 @@
       var key = 'mail:' + str(t.id);
       docs.push({
         type: 'mail', key: key, id: str(t.id), title: str(t.subject) || '(件名なし)',
-        excerpt: str(t.excerpt), at: searchMailTime(t, d.as_of), fields: {
+        excerpt: str(t.excerpt), at: searchMailTime(t, d.as_of),
+        hidden: t.hidden === true, local_action: t.local_action, fields: {
           subject: searchValue(t, 'subject'), excerpt: searchValue(t, 'excerpt'),
           sender: searchValue(t, 'sender_email') + ' ' + searchValue(t, 'last_from'),
           folder: searchValue(t, 'folder_path'), category: searchValue(t, 'category'),
@@ -618,7 +1297,8 @@
         docs.push({
           type: pair[0], key: pair[0] + ':' + index,
           id: pair[0] + ':' + index, at: 0,
-          title: KIND[b.kind] || '要約', excerpt: str(b.text),
+          title: str(b.text) || KIND[b.kind] || '要約', excerpt: str(b.evidence),
+          done: b.kind === 'done', thread_id: str(b.thread_id),
           fields: {
             subject: KIND[b.kind] || '', excerpt: searchValue(b, 'text'),
             sender: '', folder: '', category: KIND[b.kind] || '',
@@ -633,7 +1313,7 @@
         docs.push({
           type: 'split', key: key, id: key,
           title: str(t.title) || '分割候補', excerpt: str(t.excerpt),
-          at: searchTime(t.received_at), fields: {
+          at: searchTime(t.received_at), thread_id: str(s.thread_id), fields: {
             subject: searchValue(t, 'title'), excerpt: searchValue(t, 'excerpt'),
             sender: '', folder: '', category: KIND[t.kind] || '',
             ticket: objects(t.ticket_candidates).join(' '), due: searchValue(t, 'due_hint')
@@ -942,11 +1622,181 @@
     updateSearchAlert(0);
   }
 
+  function searchActionButton(name, label, title, onClick, options) {
+    var opts = isObj(options) ? options : {};
+    var button = el('button', 'sb-btn is-compact');
+    button.type = 'button';
+    add(button, icon(name), el('span', 'sb-search-hit-action-label', label));
+    button.setAttribute('aria-label', opts.ariaLabel || label);
+    button.title = title || label;
+    if (opts.disabled) {
+      button.disabled = true;
+    } else {
+      button.addEventListener('click', onClick);
+    }
+    return button;
+  }
+
+  function searchOutlookButton() {
+    return searchActionButton(
+      'external', 'Outlook で開く',
+      'モックアップでは開けません。実装では Outlook のメールを開きます。',
+      function () {
+        toast('Outlook で開く', 'モックアップでは Outlook を開けません。実装では Outlook のメールを開きます。');
+      }
+    );
+  }
+
+  function revealSearchTarget(key) {
+    var target = null;
+    Array.prototype.forEach.call(document.querySelectorAll('[data-search-key]'), function (node) {
+      if (!target && node.getAttribute('data-search-key') === str(key)) { target = node; }
+    });
+    if (!target) { return false; }
+    var parent = target;
+    while (parent && parent !== document.body) {
+      if (parent.tagName === 'DETAILS') { parent.open = true; }
+      parent = parent.parentElement;
+    }
+    if (target.getAttribute('role') === 'button' && typeof target.click === 'function') {
+      target.click();
+    }
+    if (typeof target.scrollIntoView === 'function') {
+      target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+    var focusTarget = target;
+    if (focusTarget.tagName !== 'SUMMARY' && !focusTarget.querySelector('summary') &&
+        !focusTarget.hasAttribute('tabindex')) {
+      focusTarget.setAttribute('tabindex', '-1');
+    } else if (focusTarget.querySelector('summary')) {
+      focusTarget = focusTarget.querySelector('summary');
+    }
+    if (typeof focusTarget.focus === 'function') { focusTarget.focus({ preventScroll: true }); }
+    return true;
+  }
+
+  function searchKeyIndex(key) {
+    var n = parseInt(str(key) ? key.slice(key.lastIndexOf(':') + 1) : '', 10);
+    return isFinite(n) ? n : null;
+  }
+
+  function searchTopicIndex(doc) {
+    return searchKeyIndex(str(doc.key) || str(doc.id));
+  }
+
+  function searchSplitAvailability(doc) {
+    var thread = searchThreadById(doc.thread_id);
+    if (!thread) {
+      return { ok: false, reason: 'この分割候補の元のメールは一覧にありません。一覧を更新してください。' };
+    }
+    if (thread.hidden === true) {
+      return { ok: false, reason: 'このメールは完了または非表示のため、分割候補を表示できません。' };
+    }
+    var split = null;
+    objects(activeData && activeData.splits).forEach(function (s) {
+      if (!split && str(s.thread_id) === str(doc.thread_id)) { split = s; }
+    });
+    var index = searchTopicIndex(doc);
+    if (!split || index === null || !objects(split.topics)[index]) {
+      return { ok: false, reason: 'この話題は今の分割候補にありません。メールを開いて確認してください。' };
+    }
+    return { ok: true, reason: '' };
+  }
+
+  function searchSummaryAvailability(doc) {
+    var section = doc.type === 'weekly'
+      ? (activeData && activeData.weekly)
+      : (activeData && activeData.brief);
+    var index = searchKeyIndex(str(doc.key) || str(doc.id));
+    if (index === null || !objects(section && section.bullets)[index]) {
+      return { ok: false, reason: 'この要約は今の画面にありません。一覧を更新してください。' };
+    }
+    return { ok: true, reason: '' };
+  }
+
+  function searchScheduleAvailability(doc) {
+    var sched = activeData && activeData.schedule;
+    var found = false;
+    function scan(list) {
+      objects(list).forEach(function (e) {
+        if (str('schedule:' + searchEventKey(e)) === str(doc.key)) { found = true; }
+      });
+    }
+    scan(sched && sched.today && sched.today.events);
+    objects(sched && sched.week).forEach(function (day) { scan(day && day.events); });
+    if (!found) {
+      return { ok: false, reason: 'この予定は今の画面にありません。予定を更新してください。' };
+    }
+    return { ok: true, reason: '' };
+  }
+
+  // ダッシュボード内に移動できるか。移動先が消えていれば理由を返す。
+  function searchDocAvailability(doc) {
+    if (doc.type === 'split') { return searchSplitAvailability(doc); }
+    if (doc.type === 'brief' || doc.type === 'weekly') { return searchSummaryAvailability(doc); }
+    if (doc.type === 'schedule') { return searchScheduleAvailability(doc); }
+    return { ok: true, reason: '' };
+  }
+
+  function searchMailActions(actions, threadId) {
+    var thread = searchThreadById(threadId);
+    var availability = threadAvailability(activeData, threadId);
+    actions.appendChild(searchActionButton(
+      'mail', 'メールを開く',
+      availability.ok ? 'メールのカードを開く' : availability.reason,
+      function () {
+        if (!availability.ok) {
+          toast('メールを開く', availability.reason, { tone: 'error' });
+          return;
+        }
+        clearSearchFilter();
+        if (!jumpToThread(threadId)) {
+          toast('メールを開く', 'カードを表示できませんでした。一覧を更新してください。', { tone: 'error' });
+        }
+      },
+      { disabled: !availability.ok, ariaLabel: 'メールを開く' + (thread ? ': ' + thread.subject : '') }
+    ));
+    if (thread) { actions.appendChild(searchOutlookButton()); }
+  }
+
+  function searchLocalActions(actions, doc, label, iconName, availability) {
+    var state = isObj(availability) ? availability : { ok: true, reason: '' };
+    actions.appendChild(searchActionButton(
+      iconName, label,
+      state.ok ? '検索結果の元の場所を開く' : state.reason,
+      function () {
+        if (!revealSearchTarget(doc.key)) {
+          toast(label, '元の場所を表示できませんでした。一覧を更新してください。', { tone: 'error' });
+        }
+      },
+      {
+        disabled: !state.ok,
+        ariaLabel: label + (state.ok ? '' : ': ' + state.reason)
+      }
+    ));
+    if (str(doc.thread_id)) { searchMailActions(actions, doc.thread_id); }
+  }
+
   function searchResultCard(doc, matched) {
-    var card = el('article', 'sb-search-hit');
+    var availability = searchDocAvailability(doc);
+    var card = el('article', 'sb-search-hit' + (doc.done === true || doc.hidden === true ? ' is-done' : ''));
     var head = el('div', 'sb-search-hit-head');
     var meta = SEARCH_TYPE[doc.type] || SEARCH_TYPE.mail;
     add(head, icon(meta.icon), el('span', 'sb-search-hit-type', meta.label));
+    if (doc.hidden === true) {
+      head.appendChild(labelledChip(
+        'done', '完了・非表示', 'is-done',
+        '完了または非表示にしたメールです。HIDDEN で戻せます。'
+      ));
+    } else if (doc.done === true) {
+      head.appendChild(labelledChip(
+        'done', '完了', 'is-done',
+        '完了として記録された要約です。'
+      ));
+    }
+    if (!availability.ok) {
+      head.appendChild(labelledChip('lock', '開けません', 'is-na', availability.reason));
+    }
     matched.slice(0, 3).forEach(function (field) {
       var chip = el('span', 'sb-search-field');
       add(chip, icon(SEARCH_FIELD_ICON[field] || 'file'), el('span', null, SEARCH_FIELD_LABEL[field]));
@@ -961,29 +1811,33 @@
     var titleRow = el('div', 'sb-search-hit-title-row');
     titleRow.appendChild(el('h3', 'sb-search-hit-title', doc.title));
     if (doc.type === 'mail') {
-      var thread = searchThreadById(doc.id);
-      var hidden = !!(thread && thread.hidden === true);
       var actions = el('div', 'sb-search-hit-actions');
-      var detail = el('button', 'sb-btn is-compact');
-      detail.type = 'button';
-      add(detail, icon('file'), el('span', 'sb-search-hit-action-label', '詳細を開く'));
-      detail.setAttribute('aria-label', '詳細を開く');
-      detail.title = hidden ? '非表示のメールです。HIDDEN で戻すとカードを開けます。' : 'このメールのカードを開く';
-      if (hidden) {
-        detail.disabled = true;
-      } else {
-        detail.addEventListener('click', function () { jumpToThread(doc.id); });
-      }
-      var open = el('button', 'sb-btn is-compact');
-      open.type = 'button';
-      add(open, icon('external'), el('span', 'sb-search-hit-action-label', 'Outlook で開く'));
-      open.setAttribute('aria-label', 'Outlook で開く');
-      open.title = 'モックアップでは開けません。実装では Outlook のメールを開きます。';
-      open.addEventListener('click', function () {
-        toast('Outlook で開く', 'モックアップでは Outlook を開けません。実装では Outlook のメールを開きます。');
-      });
-      add(actions, detail, open);
+      searchMailActions(actions, doc.id);
       titleRow.appendChild(actions);
+    } else if (doc.type === 'split') {
+      var splitActions = el('div', 'sb-search-hit-actions');
+      searchLocalActions(splitActions, doc, '分割候補を開く', 'layers', availability);
+      titleRow.appendChild(splitActions);
+    } else if (doc.type === 'brief' || doc.type === 'weekly') {
+      var summaryActions = el('div', 'sb-search-hit-actions');
+      searchLocalActions(summaryActions, doc, '要約を開く', 'report', availability);
+      titleRow.appendChild(summaryActions);
+    } else if (doc.type === 'schedule') {
+      var scheduleActions = el('div', 'sb-search-hit-actions');
+      scheduleActions.appendChild(searchActionButton(
+        'calendar', '予定を開く',
+        availability.ok ? '予定の詳細を開く' : availability.reason,
+        function () {
+          if (!revealSearchTarget(doc.key)) {
+            toast('予定を開く', '予定を表示できませんでした。一覧を更新してください。', { tone: 'error' });
+          }
+        },
+        {
+          disabled: !availability.ok,
+          ariaLabel: '予定を開く' + (availability.ok ? '' : ': ' + availability.reason)
+        }
+      ));
+      titleRow.appendChild(scheduleActions);
     }
     card.appendChild(titleRow);
     if (doc.excerpt) { card.appendChild(el('p', 'sb-search-hit-excerpt', doc.excerpt)); }
@@ -1625,7 +2479,7 @@
       if (item.implemented === false) { meta.appendChild(el('span', 'sb-chip', '未実装')); }
       else if (item.in_use === false) { meta.appendChild(el('span', 'sb-chip', '未使用')); }
       if (row && row.base_stale && item.implemented !== false) {
-        meta.appendChild(el('span', 'sb-chip is-late', '古い版'));
+        meta.appendChild(el('span', 'sb-chip is-late', '古いプロンプト'));
       } else if (changed && item.implemented !== false) {
         meta.appendChild(el('span', 'sb-chip is-tag', '変更あり'));
       }
@@ -1665,7 +2519,7 @@
       el('span', 'sb-chip', def.base_version || '—'));
     if (current.base_override) { baseHead.appendChild(el('span', 'sb-chip is-tag', '変更あり')); }
     if (current.base_stale) {
-      var staleChip = el('span', 'sb-chip is-late', '古い版');
+      var staleChip = el('span', 'sb-chip is-late', '古いプロンプト');
       staleChip.id = 'sb-prompt-stale-chip';
       baseHead.appendChild(staleChip);
     }
@@ -1920,6 +2774,23 @@
     return section;
   }
 
+  var APP_HOME_URL = 'https://github.com/torinky/situation-board-oss';
+  var APP_HOME_LABEL = 'github.com/torinky/situation-board-oss';
+
+  function settingsAboutItem(label, path, note) {
+    var item = el('div', 'sb-about-item');
+    var link = el('a', 'sb-about-link');
+    link.href = APP_HOME_URL + path;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    link.appendChild(icon('external'));
+    link.appendChild(el('span', null, label));
+    item.appendChild(link);
+    item.appendChild(el('code', 'sb-about-url', APP_HOME_LABEL + path));
+    if (note) { item.appendChild(el('p', 'sb-settings-note', note)); }
+    return item;
+  }
+
   function settingsAboutSection() {
     var section = el('div', 'sb-settings-section');
     section.id = 'sb-about-section';
@@ -1929,6 +2800,9 @@
     title.appendChild(icon('info'));
     title.appendChild(el('span', null, 'このアプリについて'));
     section.appendChild(title);
+    section.appendChild(el('p', 'sb-settings-note',
+      'メールを読み取り、3つの分類と1日の要約を1枚で見せます。メールの送信、削除、移動はしません。'));
+
     var meta = isObj(window.SB_META) ? window.SB_META : {};
     var version = str(meta.version) || '不明';
     var row = el('div', 'sb-settings-operation');
@@ -1937,7 +2811,200 @@
     row.appendChild(el('p', 'sb-settings-note',
       '不具合を連絡するときは、このバージョンを伝えてください。'));
     section.appendChild(row);
+
+    var info = el('div', 'sb-about-group');
+    info.appendChild(el('h4', null, '公開情報'));
+    info.appendChild(settingsAboutItem('使い方と仕様', '',
+      'README に、導入と使い方を書いています。'));
+    info.appendChild(settingsAboutItem('変更点', '/releases',
+      'バージョンごとの変更点を並べています。'));
+    info.appendChild(settingsAboutItem('不具合の報告', '/issues',
+      '再現する操作と、この画面のバージョンを添えてください。'));
+    info.appendChild(settingsAboutItem('ライセンスと同梱物',
+      '/blob/main/THIRD_PARTY_NOTICES.md',
+      'MIT または Apache-2.0 で公開しています。同梱するソフトウェアの著作権表示もここにあります。'));
+    section.appendChild(info);
+    section.appendChild(el('p', 'sb-settings-note',
+      'インターネットに接続していない端末では開けません。URL を控えて、接続できる端末で開いてください。'));
+
+    var updateGroup = el('div', 'sb-about-group');
+    updateGroup.appendChild(el('h4', null, '更新'));
+    updateGroup.appendChild(el('p', 'sb-settings-note',
+      '新しいバージョンを確認し、この画面から更新できます。'));
+    var check = el('button', 'sb-live-btn sb-about-check', '更新を確認');
+    check.type = 'button';
+    check.addEventListener('click', function () { openSettings('update'); });
+    updateGroup.appendChild(check);
+    section.appendChild(updateGroup);
     return section;
+  }
+
+  function settingsUpdateSection() {
+    var section = el('div', 'sb-settings-section');
+    section.id = 'sb-update-section';
+    section.setAttribute('role', 'tabpanel');
+    section.tabIndex = -1;
+    var title = el('h3', 'sb-settings-h');
+    title.appendChild(icon('download'));
+    title.appendChild(el('span', null, '更新'));
+    section.appendChild(title);
+
+    if (!UPDATE_MOCK) {
+      section.appendChild(el('p', 'sb-settings-note',
+        '配布先を設定すると、新しいバージョンがあるかを確認できます。'
+        + 'この見本では、住所の末尾に ?update=current を付けると最新の状態になります。'));
+      return section;
+    }
+
+    section.appendChild(el('p', 'sb-settings-note',
+      '新しいバージョンがあるかを確認し、画面から更新できます。更新の間は画面が一度閉じます。'));
+
+    var rows = el('div', 'sb-update-rows');
+    var latestText = '最新です';
+    if (UPDATE_MOCK.available) { latestText = UPDATE_MOCK.latest; }
+    else if (UPDATE_MOCK.reason) { latestText = '—'; }
+    [
+      ['現在のバージョン', UPDATE_MOCK.current],
+      ['新しいバージョン', latestText],
+      ['配布先', UPDATE_MOCK.configured ? '設定済み' : '未設定'],
+      ['最終確認', UPDATE_MOCK.checked],
+      ['構成', UPDATE_MOCK.profile],
+      ['SHA-256', UPDATE_MOCK.available ? UPDATE_MOCK.sha256 + '…' : '—']
+    ].forEach(function (pair) {
+      var row = el('div', 'sb-update-row');
+      row.appendChild(el('span', 'sb-update-label', pair[0]));
+      row.appendChild(el('span', 'sb-update-value', pair[1]));
+      rows.appendChild(row);
+    });
+    section.appendChild(rows);
+
+    if (UPDATE_MOCK.reason) {
+      var reason = el('div', 'sb-settings-error', updateMockReasonText(UPDATE_MOCK.reason));
+      reason.setAttribute('role', 'alert');
+      section.appendChild(reason);
+    }
+
+    if (UPDATE_MOCK.notes.length) {
+      var notes = el('div', 'sb-update-notes');
+      notes.appendChild(el('b', null, '変更点'));
+      var list = el('ul', 'sb-update-note-list');
+      UPDATE_MOCK.notes.slice(0, 3).forEach(function (note) {
+        list.appendChild(el('li', null, note));
+      });
+      notes.appendChild(list);
+      section.appendChild(notes);
+      if (UPDATE_MOCK.notes.length > 3) {
+        section.appendChild(el('p', 'sb-settings-note',
+          'ほか ' + (UPDATE_MOCK.notes.length - 3) + ' 件あります。'));
+      }
+    }
+
+    if (UPDATE_MOCK.critical) {
+      var critical = el('p', 'sb-update-dialog-warn',
+        'このバージョンは必ず入れてください。「後で」と「このバージョンをスキップ」は選べません。');
+      section.appendChild(critical);
+    }
+
+    if (UPDATE_MOCK.available) {
+      section.appendChild(el('p', 'sb-update-dialog-warn',
+        '署名のない配布物です。配布元が正しいことを確認してから更新してください。'));
+    }
+
+    var actions = el('div', 'sb-update-actions');
+    var check = el('button', 'sb-live-btn', '更新を確認');
+    iconize(check, 'rotate');
+    check.type = 'button';
+    actions.appendChild(check);
+    if (UPDATE_MOCK.available) {
+      var apply = el('button', 'sb-live-btn is-primary', '更新して再起動');
+      iconize(apply, 'download');
+      apply.type = 'button';
+      actions.appendChild(apply);
+      if (!UPDATE_MOCK.critical) {
+        var later = el('button', 'sb-live-btn', '後で');
+        later.type = 'button';
+        actions.appendChild(later);
+        var skip = el('button', 'sb-live-btn', 'このバージョンをスキップ');
+        skip.type = 'button';
+        actions.appendChild(skip);
+      }
+    }
+    section.appendChild(actions);
+    return section;
+  }
+
+  function updateCardMock() {
+    if (!updateMockHasNotice()) { return null; }
+    var card = el('div', 'sb-update-card');
+    card.setAttribute('role', 'status');
+    var head = el('div', 'sb-update-card-head');
+    var mark = el('span', 'sb-update-card-icon');
+    mark.appendChild(icon('download'));
+    head.appendChild(mark);
+    head.appendChild(el('b', null, '新しいバージョン ' + UPDATE_MOCK.latest + ' があります'));
+    card.appendChild(head);
+    card.appendChild(el('p', 'sb-update-card-note', '現在 ' + UPDATE_MOCK.current));
+    var actions = el('div', 'sb-update-card-actions');
+    var open = el('button', 'sb-live-btn is-primary', '変更点を見る');
+    open.type = 'button';
+    var later = el('button', 'sb-live-btn', '後で');
+    later.type = 'button';
+    add(actions, open, later);
+    card.appendChild(actions);
+    return card;
+  }
+
+  function updateDialogMock() {
+    if (!UPDATE_MOCK || !(UPDATE_MOCK.dialog || UPDATE_MOCK.applying)) { return null; }
+    var backdrop = el('div', 'sb-update-dialog-backdrop');
+    var dialog = el('div', 'sb-update-dialog');
+    dialog.setAttribute('role', 'dialog');
+    dialog.setAttribute('aria-modal', 'true');
+    dialog.setAttribute('aria-label', '更新の確認');
+    var head = el('div', 'sb-update-dialog-head');
+    head.appendChild(el('h2', 'sb-update-dialog-title', '更新の確認'));
+    var close = el('button', 'sb-live-btn sb-update-dialog-close');
+    close.type = 'button';
+    close.title = '閉じる';
+    close.setAttribute('aria-label', '閉じる');
+    close.appendChild(icon('close'));
+    head.appendChild(close);
+    dialog.appendChild(head);
+
+    if (UPDATE_MOCK.applying) {
+      dialog.appendChild(el('p', 'sb-update-dialog-note',
+        '更新しています。画面が一度閉じます。そのままお待ちください。'));
+      backdrop.appendChild(dialog);
+      return backdrop;
+    }
+
+    var rows = el('div', 'sb-update-rows');
+    [
+      ['現在のバージョン', UPDATE_MOCK.current],
+      ['新しいバージョン', UPDATE_MOCK.latest],
+      ['構成', UPDATE_MOCK.profile],
+      ['SHA-256', UPDATE_MOCK.sha256 + '…']
+    ].forEach(function (pair) {
+      var row = el('div', 'sb-update-row');
+      row.appendChild(el('span', 'sb-update-label', pair[0]));
+      row.appendChild(el('span', 'sb-update-value', pair[1]));
+      rows.appendChild(row);
+    });
+    dialog.appendChild(rows);
+    dialog.appendChild(el('p', 'sb-update-dialog-warn',
+      '署名のない配布物です。配布元が正しいことを確認してください。'));
+    dialog.appendChild(el('p', 'sb-update-dialog-note',
+      '更新に失敗したときは、前のバージョンで起動し直します。'));
+    var actions = el('div', 'sb-update-dialog-actions');
+    var cancel = el('button', 'sb-live-btn', 'やめる');
+    cancel.type = 'button';
+    var apply = el('button', 'sb-live-btn is-primary', '更新して再起動');
+    iconize(apply, 'download');
+    apply.type = 'button';
+    add(actions, cancel, apply);
+    dialog.appendChild(actions);
+    backdrop.appendChild(dialog);
+    return backdrop;
   }
 
   function settingsCategorySection(draft) {
@@ -2933,7 +4000,8 @@
       { key: 'workday', label: '勤務時間', icon: 'calendar', id: 'sb-workday-section', render: settingsWorkdaySection },
       { key: 'ai', label: 'AI 接続', icon: 'plug', id: 'sb-ai-section', render: settingsAISection },
       { key: 'log', label: 'ログと環境', icon: 'file', id: 'sb-log-section', render: settingsLogSection },
-      { key: 'about', label: 'このアプリについて', icon: 'info', id: 'sb-about-section', render: settingsAboutSection }
+      { key: 'about', label: 'このアプリについて', icon: 'info', id: 'sb-about-section', render: settingsAboutSection },
+      { key: 'update', label: '更新', icon: 'download', id: 'sb-update-section', render: settingsUpdateSection }
     ];
     if (!tabs.some(function (tab) { return tab.key === settingsTab; })) { settingsTab = 'prompt'; }
 
@@ -2963,14 +4031,18 @@
     var panels = el('div', 'sb-settings-panels');
     tabs.forEach(function (tab, tabIndex) {
       var selected = settingsTab === tab.key;
-      var button = el('button', 'sb-settings-nav-btn' + (selected ? ' is-selected' : ''));
+      var alert = tab.key === 'update' && updateMockHasNotice();
+      var classes = 'sb-settings-nav-btn' + (selected ? ' is-selected' : '') + (alert ? ' is-update-alert is-pulsing' : '');
+      var button = el('button', classes);
       button.type = 'button';
       button.id = 'sb-settings-tab-' + tab.key;
       button.setAttribute('role', 'tab');
       button.setAttribute('aria-selected', selected ? 'true' : 'false');
       button.setAttribute('aria-controls', tab.id);
-      button.setAttribute('aria-label', tab.label);
-      button.title = tab.label;
+      var accessibleLabel = tab.label;
+      if (alert) { accessibleLabel = tab.label + '（新しいバージョン ' + UPDATE_MOCK.latest + ' があります）'; }
+      button.setAttribute('aria-label', accessibleLabel);
+      button.title = accessibleLabel;
       button.tabIndex = selected ? 0 : -1;
       add(button, icon(tab.icon), el('span', null, tab.label));
       button.addEventListener('click', function () {
@@ -3208,7 +4280,7 @@
         var cur = promptTaskDraft(draft.prompts, def.id) || {};
         var base = null;
         if (cur.base_stale) {
-          settingsFail('prompt', def.label + 'の基本プロンプトが古い版のままです。新しい標準文に置き換えるか、今の文を残してください。');
+          settingsFail('prompt', def.label + 'の基本プロンプトが古いままです。新しい標準文に置き換えるか、今の文を残してください。');
         return;
         }
         if (cur.base_override) {
@@ -5019,9 +6091,29 @@
 
   // ---- BRIEF ----
 
-  function panelHead(code, question) {
+  function panelAction(label, iconName, onClick, pressed, title) {
+    var b = el('button', 'sb-live-btn sb-panel-action' + (pressed ? ' is-active' : ''));
+    b.type = 'button';
+    if (title) { b.title = title; }
+    if (pressed !== undefined) { b.setAttribute('aria-pressed', pressed ? 'true' : 'false'); }
+    add(b, icon(iconName), el('span', null, label));
+    b.addEventListener('click', onClick);
+    return b;
+  }
+
+  function panelHead(code, question, key, focused, selectable) {
     var h = el('div', 'sb-panel-head');
     add(h, el('span', 'sb-panel-code', code), el('span', 'sb-panel-q', question));
+    if (key && !focused) {
+      h.appendChild(panelAction('拡大', 'monitor', function () { enterFocus(key); }, undefined,
+        'この一覧を画面いっぱいに広げる'));
+    }
+    if (key && selectable !== false && !focused) {
+      var on = SELECT_MODE[key] === true;
+      h.appendChild(panelAction(on ? '選択を終了' : '選択', on ? 'close' : 'check', function () {
+        toggleSelectMode(key);
+      }, on, on ? '選択を終了する' : 'まとめて完了にするスレッドを選ぶ'));
+    }
     return h;
   }
 
@@ -5216,7 +6308,7 @@
     var sum = el('summary');
     var k = el('span', 'sb-kind is-' + kind);
     add(k, icon(kind), el('span', null, KIND[kind]));
-    add(sum, k, el('span', 'sb-bullet-text', show(x.text)), conf(x.confidence), hasBody ? caret() : null);
+    add(sum, k, el('span', 'sb-bullet-text', show(x.text)), conf(x.confidence, 'llm'), hasBody ? caret() : null);
     item.appendChild(sum);
     if (hasBody) {
       var body = el('div', 'sb-bullet-body');
@@ -5683,9 +6775,9 @@
     return box;
   }
 
-  function card(t, asOf) {
+  function card(t, asOf, key) {
     var c = COUNTERPART[t.counterpart] || COUNTERPART.unknown;
-    var item = el('details', 'sb-card ' + c.cls);
+    var item = el('details', 'sb-card ' + c.cls + (SELECTED[t.id] ? ' is-selected' : ''));
     if (str(t.id)) {
       item.setAttribute('data-thread-id', t.id);
       item.setAttribute('data-search-key', 'mail:' + t.id);
@@ -5693,6 +6785,21 @@
     var sum = el('summary');
 
     var top = el('div', 'sb-card-top');
+    if (SELECT_MODE[key] && str(t.id)) {
+      var select = el('input', 'sb-select-box');
+      select.type = 'checkbox';
+      select.checked = SELECTED[t.id] === true;
+      select.setAttribute('data-select-id', t.id);
+      select.setAttribute('aria-label', 'このスレッドを選択');
+      select.title = 'このスレッドを選択';
+      select.addEventListener('click', function (ev) { ev.stopPropagation(); });
+      select.addEventListener('mousedown', function (ev) { ev.stopPropagation(); });
+      select.addEventListener('change', function (ev) {
+        ev.stopPropagation();
+        toggleSelected(t.id, select.checked);
+      });
+      top.appendChild(select);
+    }
     add(top, tag(t.counterpart), el('span', 'sb-subject', show(t.subject)));
     var days = num(t.elapsed_days);
     if (days !== null && (categoryRole(activeData, t.category) === 'act' || categoryRole(activeData, t.category) === 'wait')) {
@@ -5770,7 +6877,7 @@
     var latest = latestReceived(t);
     if (latest) { body.appendChild(latest); }
     var dl = el('dl', 'sb-kv');
-    kv(dl, '決め方', (DECIDED[t.decided_by] || '判定方法は不明') + (CONF[t.confidence] ? '（AI の確信度: ' + CONF[t.confidence] + '）' : ''));
+    kv(dl, '決め方', decisionText(t));
     if (fromMe) {
       // 送信メールの詳細は送信先だけを出す。カードのヘッダーと同じ
       // 「自分宛（TO/CC）」は、送信メールでは意味がなく重複する。
@@ -5798,10 +6905,17 @@
           render(activeData);
           return;
         }
-        if (!window.confirm('このメールを完了にしますか。このメールだけを非表示にします。')) { return; }
-        t.mock_done = true;
-        t.mock_notice = '完了にしました（モック）。実装では、このメールだけを表示から外します。';
-        render(activeData);
+        confirmThen({
+          title: 'このメールを完了にしますか',
+          message: 'このメールだけを非表示にします。同じ案件の他のメールは残ります。非表示から戻せます。',
+          confirm: '完了にする'
+        }, function () {
+          markExit([t.id], 'done').then(function () {
+            t.mock_done = true;
+            t.mock_notice = '完了にしました（モック）。実装では、このメールだけを表示から外します。';
+            render(activeData);
+          });
+        });
       });
       quick.appendChild(doneButton);
       var isPartner = t.counterpart_rule === 'partner';
@@ -5828,12 +6942,7 @@
             render(activeData);
             return;
           }
-          if (!window.confirm('スパムとして非表示にしますか。この送信者からのメールを、すべてのパネルと要約から外します。')) {
-            return;
-          }
-          t.rule_status = 'spam';
-          t.mock_notice = 'スパムとして学習しました（モック）。実装では、同じ送信者のメールを以後の表示から外します。';
-          render(activeData);
+          spamConfirm(t);
         });
         quick.appendChild(spamButton);
       }
@@ -5928,15 +7037,183 @@
     return item;
   }
 
-  function cards(list, asOf) {
+  function cards(list, asOf, key) {
     var box = el('div', 'sb-cards');
-    list.forEach(function (t) { box.appendChild(card(t, asOf)); });
+    list.forEach(function (t) { box.appendChild(card(t, asOf, key)); });
     return box;
   }
 
-  function pager(page, pageCount, total, pageSize) {
+  function focusDueCell(t, asOf) {
+    var cell = el('span', 'sb-ft-cell sb-ft-due');
+    if (!parts(t.due)) { cell.textContent = DASH; return cell; }
+    var left = dayDiff(asOf, t.due);
+    if (left !== null && left < 0) { cell.classList.add('is-late'); }
+    else if (left !== null && left <= 2) { cell.classList.add('is-warn'); }
+    add(cell, icon('calendar'), el('span', null, md(t.due)));
+    return cell;
+  }
+
+  function focusElapsedCell(t) {
+    var cell = el('span', 'sb-ft-cell sb-ft-elapsed');
+    var days = num(t.elapsed_days);
+    var role = categoryRole(activeData, t.category);
+    if (days === null || (role !== 'act' && role !== 'wait')) { cell.textContent = DASH; return cell; }
+    if (days >= 3) { cell.classList.add('is-late'); }
+    else if (days >= 1) { cell.classList.add('is-warn'); }
+    add(cell, icon('clock'), el('span', null, elapsedText(days)));
+    return cell;
+  }
+
+  function focusStateCell(t) {
+    var cell = el('span', 'sb-ft-cell sb-ft-state');
+    var any = false;
+    if (t.unread === true) { cell.appendChild(el('span', 'sb-chip is-unread', '未読')); any = true; }
+    if (t.closed_by_reply === true && t.last_from !== '自分') {
+      cell.appendChild(labelledChip('done', '完了候補', 'is-completion-chip'));
+      any = true;
+    }
+    if (t.answered_by_reply === true) { cell.appendChild(labelledChip('decision', '回答あり', 'is-answer-chip')); any = true; }
+    if (t.returned_from_hidden === 'new_inbound') { cell.appendChild(el('span', 'sb-chip is-warn', '新着')); any = true; }
+    if (!any) { cell.textContent = DASH; }
+    return cell;
+  }
+
+  function focusSelectBox(t, key) {
+    var select = el('input', 'sb-select-box');
+    select.type = 'checkbox';
+    select.checked = SELECTED[t.id] === true;
+    select.setAttribute('data-select-id', t.id);
+    select.setAttribute('aria-label', 'このスレッドを選択');
+    select.title = 'このスレッドを選択';
+    select.addEventListener('click', function (ev) { ev.stopPropagation(); });
+    select.addEventListener('mousedown', function (ev) { ev.stopPropagation(); });
+    select.addEventListener('change', function (ev) {
+      ev.stopPropagation();
+      toggleSelected(t.id, select.checked);
+    });
+    return select;
+  }
+
+  function focusTableHead(key) {
+    var head = el('div', 'sb-focus-table-head');
+    head.appendChild(el('span', 'sb-ft-check'));
+    var cols = [
+      ['who', '相手'],
+      ['subject', '件名'],
+      ['due', '期限'],
+      ['elapsed', '経過'],
+      ['ticket', 'チケット'],
+      ['state', '状態']
+    ];
+    cols.forEach(function (col) {
+      var active = FOCUS_SORT && FOCUS_SORT.key === col[0];
+      var btn = el('button', 'sb-ft-sort' + (active ? ' is-active' : ''));
+      btn.type = 'button';
+      btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+      btn.setAttribute('aria-label', col[1] + 'で並べ替える');
+      var indicator = el('span', 'sb-ft-ind', active ? (FOCUS_SORT.dir === 'desc' ? '↓' : '↑') : '');
+      add(btn, el('span', null, col[1]), indicator);
+      btn.addEventListener('click', function () { setFocusSort(col[0]); });
+      head.appendChild(btn);
+    });
+    return head;
+  }
+
+  function focusRow(t, asOf, key) {
+    var item = el('details', 'sb-focus-row' + (SELECTED[t.id] ? ' is-selected' : ''));
+    item.setAttribute('data-thread-id', t.id);
+    item.setAttribute('data-search-key', 'mail:' + t.id);
+    item.setAttribute('aria-label', show(t.subject));
+    var sum = el('summary', 'sb-focus-row-sum');
+    var checkCell = el('span', 'sb-ft-cell sb-ft-check');
+    checkCell.appendChild(focusSelectBox(t, key));
+    sum.appendChild(checkCell);
+    var who = el('span', 'sb-ft-cell sb-ft-who');
+    who.appendChild(tag(t.counterpart));
+    sum.appendChild(who);
+
+    var subject = el('span', 'sb-ft-cell sb-ft-subject');
+    add(subject, el('span', 'sb-subject', show(t.subject)), chevron());
+    sum.appendChild(subject);
+    sum.appendChild(focusDueCell(t, asOf));
+    sum.appendChild(focusElapsedCell(t));
+
+    var ticket = el('span', 'sb-ft-cell sb-ft-ticket');
+    var refs = strings(t.ticket_refs);
+    if (refs.length) { add(ticket, icon('ticket'), el('span', null, refs.join(', '))); }
+    else { ticket.textContent = DASH; }
+    sum.appendChild(ticket);
+    sum.appendChild(focusStateCell(t));
+    item.appendChild(sum);
+
+    var body = el('div', 'sb-focus-row-body');
+    var rowMeta = el('div', 'sb-focus-row-meta');
+    rowMeta.appendChild(tag(t.counterpart));
+    rowMeta.appendChild(focusElapsedCell(t));
+    rowMeta.appendChild(focusStateCell(t));
+    body.appendChild(rowMeta);
+    if (str(t.reason)) { body.appendChild(el('p', 'sb-reason', '判定の理由: ' + t.reason)); }
+    if (str(t.evidence)) { body.appendChild(el('blockquote', 'sb-quote', '根拠の引用: 「' + t.evidence + '」')); }
+    var latest = latestReceived(t);
+    if (latest) { body.appendChild(latest); }
+    var dl = el('dl', 'sb-kv');
+    kv(dl, '決め方', decisionText(t));
+    kv(dl, '宛先', t.addressed === 'to' ? '自分宛（TO）' : t.addressed === 'cc' ? '自分宛（CC）' : DASH);
+    kv(dl, 'フォルダ', folderPath(t) || DASH);
+    kv(dl, '期限', md(t.due));
+    kv(dl, 'チケット', refs.length ? refs.join(', ') : DASH);
+    if (str(t.sender_email)) { kv(dl, '送信元', t.sender_email); }
+    body.appendChild(dl);
+    var actions = el('div', 'sb-focus-row-actions');
+    var done = el('button', 'sb-live-btn sb-focus-done');
+    done.type = 'button';
+    add(done, icon('done'), el('span', null, '完了にする'));
+    done.addEventListener('click', function () { completeThread(t); });
+    actions.appendChild(done);
+    var sender = str(t.sender_email);
+    if (sender && t.counterpart !== 'team' && t.counterpart !== 'internal') {
+      var spam = el('button', 'sb-live-btn sb-card-quick-btn is-spam');
+      spam.type = 'button';
+      add(spam, icon('spam'), el('span', null, 'スパム'));
+      spam.addEventListener('click', function () { spamConfirm(t); });
+      actions.appendChild(spam);
+    } else if (sender) {
+      actions.appendChild(el('span', 'sb-classify-note', '同チーム・社内はスパムにできません'));
+    }
+    body.appendChild(actions);
+    if (str(t.mock_notice)) { body.appendChild(el('p', 'sb-card-notice', t.mock_notice)); }
+    item.appendChild(body);
+    return item;
+  }
+
+  function focusTable(list, asOf, key) {
+    var box = el('div', 'sb-focus-table has-select');
+    box.setAttribute('aria-label', listMeta(activeData, key).question + 'の表');
+    box.appendChild(focusTableHead(key));
+    list.forEach(function (t) { box.appendChild(focusRow(t, asOf, key)); });
+    return box;
+  }
+
+  function pageSizeControl(key) {
+    var wrap = el('label', 'sb-page-size-wrap');
+    wrap.appendChild(el('span', null, '1ページ'));
+    var sel = el('select', 'sb-page-size');
+    sel.setAttribute('aria-label', '1ページの件数');
+    [5, 10, 25, 50].forEach(function (n) {
+      var o = el('option', null, String(n));
+      o.value = String(n);
+      if (pageSizeFor(key) === n) { o.selected = true; }
+      sel.appendChild(o);
+    });
+    sel.addEventListener('change', function () { setPageSize(key, Number(sel.value)); });
+    wrap.appendChild(sel);
+    wrap.appendChild(el('span', null, '件'));
+    return wrap;
+  }
+
+  function pager(key, page, pageCount, total, pageSize, pageIds, focusMode) {
     var nav = el('nav', 'sb-pager');
-    nav.setAttribute('aria-label', '読む一覧のページ送り');
+    nav.setAttribute('aria-label', (focusMode ? '拡大した一覧' : '一覧') + 'のページ送り');
     var prev = el('button', 'sb-page-btn is-prev');
     prev.type = 'button';
     prev.disabled = page <= 0;
@@ -5944,17 +7221,24 @@
     prev.title = '前のページ';
     add(prev, icon('chevron'));
     prev.addEventListener('click', function () {
-      if (READ_PAGE <= 0) { return; }
-      READ_PAGE -= 1;
-      render(activeData);
-      var focus = document.querySelector('.sb-page-btn.is-prev');
-      if (!focus || focus.disabled) { focus = document.querySelector('.sb-page-btn.is-next'); }
-      if (focus) { focus.focus(); }
+      if (focusMode) {
+        changeFocusPage(-1);
+        var focus = document.querySelector('.sb-focus-panel .sb-page-btn.is-prev');
+        if (focus && !focus.disabled) { focus.focus(); }
+        return;
+      }
+      if ((PAGE_INDEX[key] || 0) <= 0) { return; }
+      PAGE_INDEX[key] = (PAGE_INDEX[key] || 0) - 1;
+      swapBoardPage(key, -1, function () {
+        var focus = document.querySelector('.sb-col-' + key + ' .sb-page-btn.is-prev');
+        if (!focus || focus.disabled) { focus = document.querySelector('.sb-col-' + key + ' .sb-page-btn.is-next'); }
+        if (focus) { focus.focus(); }
+      });
     });
     var start = page * pageSize + 1;
     var end = Math.min((page + 1) * pageSize, total);
     var label = el('span', 'sb-page-label',
-      (page + 1) + ' / ' + pageCount + ' ページ（' + start + '〜' + end + ' / ' + total + '件）');
+      start + '〜' + end + ' / ' + total + '件');
     label.setAttribute('aria-live', 'polite');
     var next = el('button', 'sb-page-btn is-next');
     next.type = 'button';
@@ -5963,39 +7247,72 @@
     next.title = '次のページ';
     add(next, icon('chevron'));
     next.addEventListener('click', function () {
-      if (READ_PAGE >= pageCount - 1) { return; }
-      READ_PAGE += 1;
-      render(activeData);
-      var focus = document.querySelector('.sb-page-btn.is-next');
-      if (!focus || focus.disabled) { focus = document.querySelector('.sb-page-btn.is-prev'); }
-      if (focus) { focus.focus(); }
+      if (focusMode) {
+        changeFocusPage(1);
+        var focus = document.querySelector('.sb-focus-panel .sb-page-btn.is-next');
+        if (focus && !focus.disabled) { focus.focus(); }
+        return;
+      }
+      if ((PAGE_INDEX[key] || 0) >= pageCount - 1) { return; }
+      PAGE_INDEX[key] = (PAGE_INDEX[key] || 0) + 1;
+      swapBoardPage(key, 1, function () {
+        var focus = document.querySelector('.sb-col-' + key + ' .sb-page-btn.is-next');
+        if (!focus || focus.disabled) { focus = document.querySelector('.sb-col-' + key + ' .sb-page-btn.is-prev'); }
+        if (focus) { focus.focus(); }
+      });
     });
     add(nav, prev, label, next);
+    if (SELECT_MODE[key]) {
+      var pageLabel = el('label', 'sb-select-page');
+      var box = el('input');
+      box.type = 'checkbox';
+      box.setAttribute('aria-label', 'このページをすべて選ぶ');
+      var selected = pageIds.filter(function (id) { return SELECTED[id] === true; }).length;
+      box.checked = pageIds.length > 0 && selected === pageIds.length;
+      box.indeterminate = selected > 0 && selected < pageIds.length;
+      box.addEventListener('change', function () {
+        pageIds.forEach(function (id) {
+          if (box.checked) { SELECTED[id] = true; } else { delete SELECTED[id]; }
+        });
+        render(activeData);
+      });
+      add(pageLabel, box, el('span', null, 'このページをすべて選ぶ'));
+      nav.appendChild(pageLabel);
+    }
+    if (!focusMode && total > 5) { nav.appendChild(pageSizeControl(key)); }
     return nav;
   }
 
-  function column(key, code, question, list, count, asOf) {
-    var sec = el('section', 'sb-panel sb-col sb-col-' + key);
+  function column(key, code, question, list, count, asOf, focusMode) {
+    var sec = el('section', 'sb-panel sb-col sb-col-' + key + (focusMode ? ' sb-focus-panel' : ''));
     sec.setAttribute('data-search-panel', key);
-    var head = panelHead(code, question);
-    var countEl = el('span', 'sb-count', count);
-    countEl.setAttribute('data-search-count', '');
-    head.appendChild(countEl);
-    sec.appendChild(head);
+    if (!focusMode) {
+      var head = panelHead(code, question, key, false);
+      var countEl = el('span', 'sb-count', count);
+      countEl.setAttribute('data-search-count', '');
+      head.appendChild(countEl);
+      sec.appendChild(head);
+    }
     var searchEmpty = el('p', 'sb-empty', '一致なし');
     searchEmpty.hidden = true;
     searchEmpty.setAttribute('data-search-empty', '');
     sec.appendChild(searchEmpty);
     if (list.length === 0) { sec.appendChild(el('p', 'sb-empty', 'なし')); return sec; }
-    if (key !== 'read') { sec.appendChild(cards(list, asOf)); return sec; }
 
-    var pageSize = 5;
-    var pageCount = Math.max(1, Math.ceil(list.length / pageSize));
-    var page = Math.min(Math.max(READ_PAGE, 0), pageCount - 1);
-    READ_PAGE = page;
-    var start = page * pageSize;
-    sec.appendChild(cards(list.slice(start, start + pageSize), asOf));
-    if (pageCount > 1) { sec.appendChild(pager(page, pageCount, list.length, pageSize)); }
+    var pageSize = focusMode ? focusPageSize() : pageSizeFor(key);
+    var st = pageState(focusMode ? 'focus:' + key : key, list.length, pageSize, focusMode ? FOCUS_PAGE : undefined);
+    if (focusMode) { FOCUS_PAGE = st.page; }
+    var pageIds = list.slice(st.start, st.end).map(function (t) { return t.id; });
+    if (focusMode) {
+      sec.appendChild(focusTable(list.slice(st.start, st.end), asOf, key));
+    } else {
+      var pageCards = cards(list.slice(st.start, st.end), asOf, key);
+      if (PAGE_ANIM === key) { pageCards.classList.add('is-page-anim'); }
+      sec.appendChild(pageCards);
+    }
+    if (st.count > 1 || SELECT_MODE[key] || (!focusMode && list.length > 5)) {
+      sec.appendChild(pager(key, st.page, st.count, list.length, pageSize, pageIds, focusMode));
+    }
     return sec;
   }
 
@@ -6003,14 +7320,14 @@
     var cats = categoryDefs(d);
     var by = { act: [], wait: [], read: [], unknown: [] };
     cats.forEach(function (item) { by[item.id] = []; });
-    threads.forEach(function (t) { (by[t.category] || by.unknown).push(t); });
+    visibleThreads(threads).forEach(function (t) { (by[t.category] || by.unknown).push(t); });
     var main = el('main', 'sb-columns');
     main.appendChild(column('act', 'ACT', '自分が止めている', by.act, counts.act, asOf));
     main.appendChild(column('wait', 'WAIT', '相手を待っている', by.wait, counts.wait, asOf));
     var read = column('read', 'READ', '読むだけ', by.read, counts.read, asOf);
     if (by.unknown.length) {
       read.appendChild(el('h3', 'sb-subhead', '不明 ' + by.unknown.length + ' 件（分類できなかった）'));
-      read.appendChild(cards(by.unknown, asOf));
+      read.appendChild(cards(by.unknown, asOf, 'read'));
     }
     main.appendChild(read);
     cats.forEach(function (item) {
@@ -6020,19 +7337,228 @@
     return main;
   }
 
+  // ---- 拡大表示 ----
+
+  var FOCUS_SORT_COLS = [
+    ['who', '相手'],
+    ['subject', '件名'],
+    ['due', '期限'],
+    ['elapsed', '経過'],
+    ['ticket', 'チケット'],
+    ['state', '状態']
+  ];
+
+  function focusSortControl() {
+    var det = el('details', 'sb-focus-sort');
+    var sum = el('summary', 'sb-focus-sort-sum');
+    sum.title = FOCUS_SORT ? focusSortText() : '並べ替え';
+    sum.setAttribute('aria-label', FOCUS_SORT ? focusSortText() : '並べ替え');
+    var label = '';
+    FOCUS_SORT_COLS.forEach(function (col) {
+      if (FOCUS_SORT && FOCUS_SORT.key === col[0]) {
+        label = col[1] + (FOCUS_SORT.dir === 'desc' ? '↓' : '↑');
+      }
+    });
+    add(sum, icon('sort'), el('span', 'sb-focus-sort-label', label));
+    det.appendChild(sum);
+    var menu = el('div', 'sb-focus-sort-menu');
+    FOCUS_SORT_COLS.forEach(function (col) {
+      var active = FOCUS_SORT && FOCUS_SORT.key === col[0];
+      var b = el('button', 'sb-focus-sort-item' + (active ? ' is-active' : ''));
+      b.type = 'button';
+      b.setAttribute('aria-pressed', active ? 'true' : 'false');
+      add(b, el('span', null, col[1]), el('span', 'sb-focus-sort-dir', active ? (FOCUS_SORT.dir === 'desc' ? '↓' : '↑') : ''));
+      b.addEventListener('click', function () {
+        det.open = false;
+        setFocusSort(col[0]);
+      });
+      menu.appendChild(b);
+    });
+    var reset = el('button', 'sb-focus-sort-reset', '既定に戻す');
+    reset.type = 'button';
+    reset.disabled = !FOCUS_SORT;
+    reset.addEventListener('click', function () {
+      det.open = false;
+      FOCUS_SORT = null;
+      FOCUS_PAGE = 0;
+      render(activeData);
+    });
+    menu.appendChild(reset);
+    det.appendChild(menu);
+    return det;
+  }
+
+  function focusHeader(d, stale, counts) {
+    var h = el('header', 'sb-header sb-focus-header');
+    var back = el('button', 'sb-live-btn sb-focus-back');
+    back.type = 'button';
+    add(back, icon('chevron'), el('span', null, 'ボードに戻る'));
+    back.addEventListener('click', exitFocus);
+    h.appendChild(back);
+
+    var meta = listMeta(d, FOCUS_PANEL);
+    var title = el('h1', 'sb-focus-title');
+    add(title, el('span', 'sb-focus-code', meta.code), el('span', null, meta.question));
+    h.appendChild(title);
+
+    var total = FOCUS_PANEL === 'split' ? objects(d.splits).length : focusList().length;
+    var count = el('span', 'sb-focus-count', String(total));
+    count.title = total + '件';
+    h.appendChild(count);
+    h.appendChild(focusSortControl());
+
+    var switches = el('div', 'sb-focus-switches');
+    switches.setAttribute('role', 'group');
+    switches.setAttribute('aria-label', '拡大する一覧');
+    focusItems(d).forEach(function (item) {
+      var meta = listMeta(d, item.id);
+      var n = item.id === 'split' ? objects(d.splits).length : (num(counts[item.id]) === null ? 0 : counts[item.id]);
+      var b = el('button', 'sb-focus-switch' + (item.id === FOCUS_PANEL ? ' is-active' : ''));
+      b.type = 'button';
+      b.setAttribute('aria-pressed', item.id === FOCUS_PANEL ? 'true' : 'false');
+      b.setAttribute('aria-label', meta.code + ' ' + n + '件');
+      b.title = meta.code + ' ' + meta.question;
+      var glyph = el('span', 'sb-focus-glyph');
+      add(glyph, icon(FOCUS_ICON[item.id] || 'layers'), el('span', 'sb-focus-badge', String(n)));
+      add(b, glyph, el('span', 'sb-focus-switch-code', meta.code));
+      b.addEventListener('click', function () { switchFocus(item.id); });
+      switches.appendChild(b);
+    });
+    h.appendChild(switches);
+
+    var narrow = el('label', 'sb-focus-select-wrap');
+    narrow.appendChild(el('span', null, '他の一覧'));
+    var sel = el('select', 'sb-focus-select');
+    sel.setAttribute('aria-label', '拡大する一覧');
+    focusItems(d).forEach(function (item) {
+      var meta = listMeta(d, item.id);
+      var o = el('option', null, meta.code + ' ' + meta.question);
+      o.value = item.id;
+      if (item.id === FOCUS_PANEL) { o.selected = true; }
+      sel.appendChild(o);
+    });
+    sel.addEventListener('change', function () { switchFocus(sel.value); });
+    narrow.appendChild(sel);
+    h.appendChild(narrow);
+
+    var period = isObj(d.period) ? d.period : {};
+    var p = el('span', 'sb-period', '対象期間 ');
+    p.appendChild(el('b', null, mdhm(period.start) + ' - ' + mdhm(period.end)));
+    h.appendChild(p);
+    var asof = parts(d.as_of);
+    var a = el('span', 'sb-asof' + (stale ? ' is-stale' : ''), 'as of ');
+    a.appendChild(el('b', null, asof ? (stale ? asof.md + ' ' : '') + (asof.hm || '') : DASH));
+    h.appendChild(a);
+    var refresh = el('button', 'sb-live-btn sb-focus-refresh');
+    refresh.type = 'button';
+    add(refresh, icon('rotate'), el('span', null, '更新'));
+    refresh.addEventListener('click', function () { render(activeData); });
+    h.appendChild(refresh);
+    if (stale) {
+      h.appendChild(el('p', 'sb-notice', '前回の内容を表示しています。メールの取得に失敗しています。'));
+    }
+    return h;
+  }
+
+  function focusPanel(d, counts, asOf) {
+    var main = el('main', 'sb-focus-main');
+    if (FOCUS_PANEL === 'split') {
+      var byId = {};
+      objects(d.threads).forEach(function (t) { if (str(t.id)) { byId[t.id] = t; } });
+      var splitPanel = split(d, byId, asOf, true);
+      splitPanel.classList.add('sb-focus-panel');
+      main.appendChild(splitPanel);
+      return main;
+    }
+    var list = focusList();
+    var meta = listMeta(d, FOCUS_PANEL);
+    var count = list.length;
+    main.appendChild(column(FOCUS_PANEL, meta.code, meta.question, list, count, asOf, true));
+    return main;
+  }
+
+  function bulkBar() {
+    var ids = selectedIds();
+    if (!ids.length) { return null; }
+    var bar = el('div', 'sb-bulk-bar');
+    bar.setAttribute('role', 'region');
+    bar.setAttribute('aria-label', '選択したスレッドの操作');
+    var text = el('div', 'sb-bulk-count');
+    text.appendChild(el('b', null, ids.length + '件を選択中'));
+    var parts = selectedBreakdown();
+    if (parts.length) { text.appendChild(el('span', null, '（' + parts.join(' / ') + '）')); }
+    bar.appendChild(text);
+
+    var all = visibleThreads(objects(activeData.threads)).length;
+    if (all > ids.length) {
+      var allBtn = el('button', 'sb-live-btn sb-bulk-select-all', all + '件すべてを選ぶ');
+      allBtn.type = 'button';
+      allBtn.disabled = all > 200;
+      if (all > 200) {
+        allBtn.title = '一度に選べるのは200件までです。ページを分けて選んでください。';
+      }
+      allBtn.addEventListener('click', selectAllVisible);
+      bar.appendChild(allBtn);
+    }
+    var complete = el('button', 'sb-live-btn sb-bulk-complete');
+    complete.type = 'button';
+    add(complete, icon('done'), el('span', null, '完了にする'));
+    complete.addEventListener('click', completeSelected);
+    bar.appendChild(complete);
+    var clear = el('button', 'sb-live-btn sb-bulk-clear', '選択を解除');
+    clear.type = 'button';
+    clear.addEventListener('click', clearSelection);
+    bar.appendChild(clear);
+    return bar;
+  }
+
+  function resultBar() {
+    if (!RESULT) { return null; }
+    var bar = el('div', 'sb-result-bar' + (RESULT.kind === 'undo' ? ' is-undo' : ''));
+    bar.setAttribute('role', 'status');
+    bar.setAttribute('aria-live', 'polite');
+    var text = el('div', 'sb-result-text');
+    text.appendChild(el('b', null, RESULT.text));
+    if (RESULT.sub) { text.appendChild(el('span', null, RESULT.sub)); }
+    bar.appendChild(text);
+    if (RESULT.undo) {
+      var undo = el('button', 'sb-live-btn sb-result-undo', '取り消す');
+      undo.type = 'button';
+      undo.addEventListener('click', undoLastBatch);
+      bar.appendChild(undo);
+      bar.appendChild(el('span', 'sb-result-progress'));
+    } else {
+      var close = el('button', 'sb-live-btn sb-result-close', '閉じる');
+      close.type = 'button';
+      close.addEventListener('click', function () { RESULT = null; render(activeData); });
+      bar.appendChild(close);
+    }
+    return bar;
+  }
+
+  function actionStack() {
+    var stack = el('div', 'sb-action-stack');
+    var bulk = bulkBar();
+    var result = resultBar();
+    if (bulk) { stack.appendChild(bulk); }
+    if (result) { stack.appendChild(result); }
+    if (!stack.firstChild) { return null; }
+    return stack;
+  }
+
   // ---- SPLIT ----
 
-  function split(d, byId, asOf) {
-    var sec = el('section', 'sb-panel sb-split');
+  function split(d, byId, asOf, focusMode) {
+    var sec = el('section', 'sb-panel sb-split' + (focusMode ? ' sb-focus-panel' : ''));
     sec.setAttribute('data-search-panel', 'split');
     var list = objects(d.splits);
     var totalTopics = 0;
     list.forEach(function (s) { totalTopics += objects(s.topics).length; });
-    var head = panelHead('SPLIT', '長いスレッドに何が混ざっているか');
+    var head = panelHead('SPLIT', '長いスレッドに何が混ざっているか', 'split', focusMode, false);
     var count = el('span', 'sb-count', '話題 ' + totalTopics);
     count.setAttribute('data-search-count', '');
     head.appendChild(count);
-    sec.appendChild(head);
+    if (!focusMode) { sec.appendChild(head); }
     var searchEmpty = el('p', 'sb-empty', '一致なし');
     searchEmpty.hidden = true;
     searchEmpty.setAttribute('data-search-empty', '');
@@ -6069,7 +7595,7 @@
           add(chip, icon('ticket'), el('span', null, r));
           meta.appendChild(chip);
         });
-        add(meta, conf(t.confidence));
+        add(meta, conf(t.confidence, t.decided_by));
         card.appendChild(meta);
         if (str(t.excerpt)) { card.appendChild(el('blockquote', 'sb-quote', '「' + t.excerpt + '」')); }
         box.appendChild(card);
@@ -6096,7 +7622,7 @@
     item('モデル', show(meta.model));
     item('埋め込み', show(meta.embed_model));
     item('プロンプト', show(meta.prompt_version));
-    item('分類', meta.classify_mode === 'rule' ? '本文の語句だけで判定' : meta.classify_mode === 'llm' ? 'AI の見立て' : show(meta.classify_mode));
+    item('分類', DECIDED[meta.classify_mode] || '不明');
     f.appendChild(el('span', 'sb-coverage', show(meta.coverage_note)));
     return f;
   }
@@ -6108,15 +7634,28 @@
     var real = { act: 0, wait: 0, read: 0, unknown: 0, changed: 0 };
     categoryDefs(d).forEach(function (item) { real[item.id] = 0; });
     threads.forEach(function (t) {
+      if (t.mock_hidden === true) { return; }
       real[real.hasOwnProperty(t.category) && t.category !== 'changed' ? t.category : 'unknown'] += 1;
       if (t.changed === true) { real.changed += 1; }
     });
     function pick(key, fallback) { return num(c[key]) === null ? fallback : c[key]; }
     var out = {
-      threads: pick('threads', threads.length),
+      threads: pick('threads', visibleThreads(threads).length),
       'new': pick('new', real.changed)
     };
     categoryDefs(d).forEach(function (item) { out[item.id] = pick(item.id, real[item.id]); });
+    // モックで完了にした分を、fixture の件数からも差し引く。
+    var hiddenBy = { total: 0 };
+    threads.forEach(function (t) {
+      if (t.mock_hidden !== true) { return; }
+      hiddenBy.total += 1;
+      var key = str(t.category) || 'unknown';
+      hiddenBy[key] = (hiddenBy[key] || 0) + 1;
+    });
+    out.threads = Math.max(0, out.threads - hiddenBy.total);
+    categoryDefs(d).forEach(function (item) {
+      out[item.id] = Math.max(0, out[item.id] - (hiddenBy[item.id] || 0));
+    });
     return out;
   }
 
@@ -6202,6 +7741,9 @@
     var viewState = captureViewState(root);
     var d = isObj(data) ? data : {};
     activeData = d;
+    if (FOCUS_PANEL && FOCUS_PANEL !== 'split' && !categoryById(d, FOCUS_PANEL)) {
+      FOCUS_PANEL = null;
+    }
     var focusId = null;
     var settingsScroll = null;
     if (settingsOpen) {
@@ -6220,40 +7762,70 @@
     threads.forEach(function (t) { if (str(t.id)) { byId[t.id] = t; } });
     var counts = countsOf(d, threads);
     var stale = objects(d.sources).some(function (s) { return s.name === 'mail' && s.status === 'nogo'; });
+    var actions = actionStack();
 
     while (root.firstChild) { root.removeChild(root.firstChild); }
-    root.className = 'sb-app' + (stale ? ' is-stale' : '');
-    add(root,
-      header(d, stale),
-      settingsPanel(),
-      searchResultsPanel(),
-      schedulePanel(d),
-      todayPanel(d, threads),
-      telemetry(d, threads, counts),
-      brief(d, byId),
-      weekly(d, byId),
-      columns(d, threads, counts, d.as_of),
-      split(d, byId, d.as_of),
-      footer(d, counts));
+    root.className = 'sb-app' + (stale ? ' is-stale' : '') + (FOCUS_PANEL ? ' is-focus' : '') + (actions ? ' has-actions' : '');
+    if (FOCUS_PANEL) {
+      document.documentElement.setAttribute('data-focus-dir', FOCUS_DIR);
+      add(root,
+        focusHeader(d, stale, counts),
+        focusPanel(d, counts, d.as_of),
+        actions);
+    } else {
+      document.documentElement.removeAttribute('data-focus-dir');
+      add(root,
+        header(d, stale),
+        settingsPanel(),
+        searchResultsPanel(),
+        schedulePanel(d),
+        todayPanel(d, threads),
+        telemetry(d, threads, counts),
+        brief(d, byId),
+        weekly(d, byId),
+        columns(d, threads, counts, d.as_of),
+        split(d, byId, d.as_of),
+        footer(d, counts),
+        updateCardMock(),
+        updateDialogMock(),
+        actions);
+    }
     flush();
-    restoreViewState(root, viewState);
-    if (SEARCH_QUERY) { executeSearch(SEARCH_QUERY, true); }
-    if (settingsOpen) {
-      var nextPanel = document.querySelector('.sb-settings');
-      var nextScroller = nextPanel ? nextPanel.querySelector('.sb-settings-panels') : null;
-      if (nextScroller && settingsScroll !== null) { nextScroller.scrollTop = settingsScroll; }
-      else if (nextPanel && settingsScroll !== null) { nextPanel.scrollTop = settingsScroll; }
-      if (focusId) {
-        var target = document.getElementById(focusId);
-        if (target && typeof target.focus === 'function') {
-          target.focus({preventScroll: true});
+    if (!FOCUS_PANEL) {
+      restoreViewState(root, viewState);
+      if (SEARCH_QUERY) { executeSearch(SEARCH_QUERY, true); }
+      if (settingsOpen) {
+        var nextPanel = document.querySelector('.sb-settings');
+        var nextScroller = nextPanel ? nextPanel.querySelector('.sb-settings-panels') : null;
+        if (nextScroller && settingsScroll !== null) { nextScroller.scrollTop = settingsScroll; }
+        else if (nextPanel && settingsScroll !== null) { nextPanel.scrollTop = settingsScroll; }
+        if (focusId) {
+          var target = document.getElementById(focusId);
+          if (target && typeof target.focus === 'function') {
+            target.focus({preventScroll: true});
+          }
         }
       }
     }
   }
 
-  // Esc で開いている詳細を閉じ、押したボタンへ焦点を戻す。
+  // Esc で拡大表示を戻し、開いている詳細を閉じ、押したボタンへ焦点を戻す。
   document.addEventListener('keydown', function (ev) {
+    if (FOCUS_PANEL) {
+      if (ev.key === 'Escape') {
+        exitFocus();
+        return;
+      }
+      if (ev.key === 'ArrowLeft' || ev.key === 'ArrowRight') {
+        var tag = (ev.target && ev.target.tagName ? ev.target.tagName : '').toLowerCase();
+        if (tag === 'input' || tag === 'textarea' || tag === 'select') { return; }
+        var openDetails = ev.target && ev.target.closest ? ev.target.closest('details[open]') : null;
+        if (openDetails) { return; }
+        ev.preventDefault();
+        changeFocusPage(ev.key === 'ArrowRight' ? 1 : -1);
+        return;
+      }
+    }
     if (ev.key !== 'Escape') { return; }
     if (settingsOpen) {
       closeSettings(false);
@@ -6266,6 +7838,18 @@
     if (trigger) { trigger.focus(); }
   });
 
+  window.addEventListener('popstate', function (ev) {
+    if (ev.state && ev.state.sbFocus) {
+      FOCUS_PANEL = ev.state.sbFocus;
+      FOCUS_PAGE = 0;
+    } else if (FOCUS_PANEL) {
+      FOCUS_PANEL = null;
+    } else {
+      return;
+    }
+    render(activeData);
+  });
+
   window.SB = { render: render };
 
   // 1分ごとに今を反映する。最後に渡されたデータで描き直す。
@@ -6276,12 +7860,13 @@
   function requestedSettingsTab() {
     var match = /(?:^|[?&])panel=([a-z-]+)(?:&|$)/.exec(String(window.location.search || ''));
     if (!match) { return null; }
-    var tabs = ['prompt', 'identity', 'category', 'connection', 'effort', 'workday', 'ai', 'log'];
+    var tabs = ['prompt', 'identity', 'category', 'connection', 'effort', 'workday', 'ai', 'log', 'about', 'update'];
     return tabs.indexOf(match[1]) >= 0 ? match[1] : null;
   }
 
   function start() {
     if (window.SB_DATA) { render(window.SB_DATA); }
+    momentDemoPanel();
     var tabKey = requestedSettingsTab();
     if (tabKey) { openSettings(tabKey); }
     else if (/(?:^|[?&])first-run=1(?:&|$)/.test(String(window.location.search || ''))) {

@@ -111,6 +111,12 @@ RULES: tuple[tuple[str, re.Pattern[str], str, str], ...] = (
         "全角空白を使わない",
         "warning",
     ),
+    (
+        "UI013",
+        re.compile(r"版"),
+        "アプリの版は「バージョン」と書く",
+        "error",
+    ),
 )
 
 RAW_ERROR_RE = re.compile(

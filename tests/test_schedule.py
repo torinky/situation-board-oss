@@ -618,7 +618,7 @@ class WeekTest(unittest.TestCase):
             fallback_cause="unavailable",
         )
         self.assertEqual(brief["status"], "fallback")
-        self.assertEqual(brief["notice"], "AI: unavailable")
+        self.assertEqual(brief["notice"], "AI を利用できないため、ルールで要約した。")
         self.assertEqual(brief["notice_cause"], "unavailable")
         self.assertEqual(brief["unknowns"], [])
         weekly = digest.build_weekly(

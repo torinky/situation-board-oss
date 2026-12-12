@@ -149,6 +149,39 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(log["from_version"], "1.0.0")
         self.assertEqual(log["to_version"], "1.0.1")
 
+    def test_share_sidecar_is_passed_to_installer(self):
+        latest, archive, data = make_package(self.base, "1.0.1")
+        (latest.parent / install.UPDATE_MANIFEST_FILE).write_text(
+            "\\\\new-server\\share\\latest.json\n", encoding="utf-8"
+        )
+        home = make_home(self.base, "1.0.0", manifest=latest)
+        written: list[dict] = []
+        record = update.run(home, yes=True, install_runner=fake_installer(written))
+        self.assertEqual(record["result"], "ok")
+        self.assertEqual(
+            written[0]["update_manifest_override"],
+            "\\\\new-server\\share\\latest.json",
+        )
+        self.assertTrue(record["site_manifest"]["present"])
+        self.assertEqual(len(record["site_manifest"]["sha256"]), update.PREFIX_LEN)
+        logs = list((home / "logs").glob("update-*.json"))
+        log = json.loads(logs[0].read_text(encoding="utf-8"))
+        self.assertTrue(log["site_manifest"]["present"])
+        self.assertNotIn("new-server", json.dumps(log))
+
+    def test_invalid_share_sidecar_stops_update(self):
+        latest, archive, data = make_package(self.base, "1.0.1")
+        (latest.parent / install.UPDATE_MANIFEST_FILE).write_text(
+            "# empty\n", encoding="utf-8"
+        )
+        home = make_home(self.base, "1.0.0", manifest=latest)
+        with self.assertRaises(update.UpdateError) as ctx:
+            update.run(home, yes=True, install_runner=fake_installer())
+        self.assertEqual(ctx.exception.reason, "site_manifest_empty")
+        self.assertEqual(
+            (home / "current.txt").read_text(encoding="utf-8").strip(), "1.0.0"
+        )
+
     def test_airgap_update_log_has_no_paths(self):
         home = make_home(self.base, "1.0.0")
         install.write_airgap_update(

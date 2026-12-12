@@ -95,6 +95,10 @@ PYTHONPATH=src python3 -m situation_board doctor
 - `events.jsonl` の `summary`。要約の様式、理由、AI の可否、フォールバックの理由。本文は出さない。
 - `events.jsonl` の `search_filter`。パネルごとの表示件数と0件のパネル数。検索語は出さない。
 - `events.jsonl` の `search_ime`。変換中に検索を止めたかと、止めた回数。
+- `events.jsonl` の `update_check` と `update_apply`。画面から確認と実行が届いたか、拒否理由は何か。
+- `events.jsonl` の `update_notice`。知らせを出した、後で、スキップ、開いた、開始したのどれか。
+- `events.jsonl` の `settings_open`。初回起動でフォルダ設定が開いたか、利用者が開いたか。
+- `outlook-diagnostics.jsonl` の `archive_collect`。保管の進み方、次に読む位置、フォルダ設定待ち。
 - `outlook-diagnostics.jsonl` の `thread_decision` と `thread_decisions_summary`。分類の判断材料と件数。
 - `outlook-diagnostics.jsonl` の `collect` の `audit`。フォルダごとの件数と `path_hash`。実パスは入らない。
   画面フッターの `LOCK 待ち` と `/api/refresh/status` の `locks` も見る。
@@ -123,7 +127,22 @@ PYTHONPATH=src python3 -m situation_board doctor
 - 持ち帰りは `logs/bundles/*.zip` だけを渡す。`logs/` を丸ごと共有しない。
 - `error.txt` は利用者が確認用に置くもので、アプリのバンドル対象にしない。
 
-## 7. 限界と次の改善
+## 7. 持ち帰り後の issue スイープ
+
+持ち帰り zip を読むたびに、issue の要処置を洗い出す。
+
+```bash
+python3 scripts/log_sweep.py <持ち帰り.zip> --format json --out logs/sweep-YYYYMMDD.json
+```
+
+- 読むのは、`manifest.json`、`events.jsonl`、`airgap-*.json*`、`outlook-diagnostics.jsonl`、`last-run.json`、`run-history.jsonl`、`doctor-latest.json` だけ。
+- 出すのは、件数、真偽値、理由コード、版数、日付だけ。件名、本文、アドレス、URL、実パスは出さない。
+- `candidates` は issue の候補であり、断定ではない。受け入れ条件を `gh issue view` で読み直す。
+- issue の追加とクローズは `.claude/skills/log-issue-sweep/` の手順で行い、書き込みは `issue-sync` に従う。
+- 閉じる前に証拠コメントを付け、利用者の同意を一度得る。テスト通過を実機確認と呼ばない。
+- ダイジェストは `logs/` に置き、zip と一緒にコミットしない。issue には生の行を貼らない。
+
+## 8. 限界と次の改善
 
 - 分類の正解ラベルはまだ取っていない。`unknown_rate` と AI とルールの一致率まで。
 - 画面のパネル単位の閲覧時間は取っていない。操作回数まで。

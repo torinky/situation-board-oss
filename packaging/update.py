@@ -273,6 +273,13 @@ def _fail(home: Path, record: dict[str, Any], reason: str, message: str) -> None
     except OSError:
         pass
     try:
+        releases = home / "releases"
+        rollback_available = releases.is_dir() and sum(
+            1 for item in releases.iterdir() if item.is_dir()
+        ) > 1
+    except OSError:
+        rollback_available = None
+    try:
         install.write_airgap_update(
             home,
             install.installed_app(home),
@@ -286,6 +293,7 @@ def _fail(home: Path, record: dict[str, Any], reason: str, message: str) -> None
             profile=record.get("profile"),
             current_before=record.get("from_version"),
             current_after=_read_current(home),
+            rollback_available=rollback_available or None,
         )
     except Exception:  # noqa: BLE001 - 記録の失敗で更新を止めない
         pass
@@ -416,6 +424,19 @@ def run(
                 out("更新を中止しました。")
                 return record
 
+        try:
+            site_manifest = install.read_update_manifest(latest_path.parent)
+        except install.SiteManifestError as exc:
+            _fail(home, record, exc.reason, str(exc))
+        record["site_manifest"] = {
+            "present": site_manifest is not None,
+            "sha256": (
+                hashlib.sha256(site_manifest.encode("utf-8")).hexdigest()[:PREFIX_LEN]
+                if site_manifest
+                else None
+            ),
+        }
+
         with tempfile.TemporaryDirectory(prefix="sb-update-") as raw_temp:
             temp = Path(raw_temp)
             try:
@@ -431,6 +452,7 @@ def run(
                     python_override=sys.executable,
                     edgeai_home=_edgeai_home(home),
                     force=force,
+                    update_manifest_override=site_manifest,
                     no_restart=no_restart,
                 )
             except install.InstallError as exc:
@@ -480,6 +502,10 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="SituationBoard manual updater")
     parser.add_argument("--home", default=str(install.default_home()), help="導入先")
     parser.add_argument("--manifest", help="latest.json の場所。既定は site/config.json の update.manifest")
+    parser.add_argument(
+        "--set-manifest",
+        help="更新先を変更して保存する。latest.json の場所",
+    )
     parser.add_argument("--yes", action="store_true", help="確認を省略する")
     parser.add_argument("--allow-downgrade", action="store_true", help="前の版への更新を許可する")
     parser.add_argument("--force", action="store_true", help="同じ版をもう一度入れる")
@@ -487,6 +513,19 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     home = Path(install.normalize_path_arg(args.home))
     try:
+        if args.set_manifest:
+            if args.manifest:
+                print(
+                    "--set-manifest と --manifest は同時に使えません。",
+                    file=sys.stderr,
+                )
+                return 2
+            result = install.set_update_manifest(home, args.set_manifest)
+            if result.get("changed"):
+                print("更新先を変更しました。")
+            else:
+                print("更新先は既に設定されています。")
+            return 0
         record = run(
             home,
             manifest=args.manifest,

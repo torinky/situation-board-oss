@@ -119,8 +119,10 @@ MVP は、メールの3分類、チェーンメール分割の候補、1日要�
 
 証拠は `python3 scripts/retro_evidence.py --since <開始点>` で集める。
 5問と AI エージェントの問いに答え、学びを `local`、`reusable`、`retire` に分ける。
-様式は `python3 scripts/check_retrospective.py --latest` で検査する。
-パッケージ前は `python3 scripts/check_retrospective.py --latest --require-covers` を通す。
+ファイル名は `YYYY-MM-DD-<topic>.md` とし、`<topic>` は小文字英数字、ハイフン、ピリオドだけにする。
+並び順を変えるための `z` の連続を名前に使わない。最新は `updated` と `covers_commit` で決まる。
+様式と全ファイル名は `python3 scripts/check_retrospective.py --latest --names` で検査する。
+パッケージ前は `python3 scripts/check_retrospective.py --latest --names --require-covers` を通す。
 `reusable` は AGENTS、ADR、設計文書、スキル、チェックのどれか1か所へ移す。同じ内容を複製しない。
 次の行動は最大3つとし、完了条件と期限を書く。行動が無い場合は理由を書く。
 実データ、件名、本文、宛先、実パスを振り返りに書かない。
@@ -144,6 +146,8 @@ MVP は、メールの3分類、チェーンメール分割の候補、1日要�
   読み取り専用のサブエージェントは `Read`、`Grep`、`Glob` だけを使い、`Bash` を持たせない。差分は親セッションから渡す。
 - 共有スキル: `.claude/skills/`。OpenCode もこのディレクトリを読む。
   `retrospective` の実体は `.opencode/skills/retrospective` に置き、`.claude/skills/retrospective` から symlink する。
+  持ち帰りログからの issue の追加とクローズは `.claude/skills/log-issue-sweep/` で候補を作り、
+  状態の判定と書き込みは `.claude/skills/issue-sync/` に従う。
   Windows とエアギャップの制約を模擬する `windows-airgap-dev` もここに置く。
 - 外部スキル: `.agents/skills/` と `skills-lock.json`。取得元と commit を固定し、プロジェクト内だけで使う。
 - サブエージェント: `.claude/agents/` と `.opencode/agents/` に `docs-auditor`、`privacy-auditor`、`change-critic`、`windows-constraints-auditor` を置く。

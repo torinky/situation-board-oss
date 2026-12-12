@@ -21,7 +21,7 @@ from situation_board.models import MailLoadResult, MailMessage  # noqa: E402
 class BuildViewTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.config = load_config()
+        self.config = load_config(ROOT / "config" / "config.example.json", root=ROOT)
         self.config["app"]["data_dir"] = self.tmp.name
         self.config["sources"]["outlook"]["mode"] = "dummy"
 
@@ -287,7 +287,7 @@ class BuildViewTest(unittest.TestCase):
         self.assertEqual(loaded["schema_version"], 20)
 
     def test_missing_view_returns_none(self):
-        empty = load_config()
+        empty = load_config(ROOT / "config" / "config.example.json", root=ROOT)
         empty["app"]["data_dir"] = str(Path(self.tmp.name) / "empty")
         self.assertIsNone(load_view(empty))
 

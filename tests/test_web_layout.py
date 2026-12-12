@@ -248,9 +248,23 @@ class LayoutTest(unittest.TestCase):
         self.assertIn("AI 要約は後で更新します", app)
         self.assertIn("summary_refresh === 'started'", app)
         text = JS.read_text(encoding="utf-8")
+        self.assertIn("rule: 'ルール'", text)
+        self.assertIn("knn: '類似'", text)
+        self.assertIn("llm: 'AI'", text)
         self.assertIn("本文の語句で判定", text)
-        self.assertIn("AI の見立て", text)
+        self.assertIn("AI による判定", text)
         self.assertIn("判定の理由: ", text)
+
+    def test_confidence_meter_has_no_visible_label(self):
+        for path in (JS, MOCK_JS):
+            text = path.read_text(encoding="utf-8")
+            self.assertIn("rule: 'ルール'", text, str(path))
+            self.assertIn("knn: '類似'", text, str(path))
+            self.assertIn("llm: 'AI'", text, str(path))
+            self.assertNotIn("'AI 確信度 ' + CONF[level]", text, str(path))
+            self.assertNotIn("（AI の確信度: ' + CONF", text, str(path))
+            self.assertIn("c.setAttribute('role', 'img')", text, str(path))
+            self.assertIn("c.setAttribute('aria-label', label)", text, str(path))
 
     def test_removed_ai_less_summary_phrase(self):
         paths = [ROOT / "AGENTS.md", ROOT / "README.md"]
@@ -363,6 +377,36 @@ class LayoutTest(unittest.TestCase):
             defined, used = _icon_names(path)
             missing = sorted(used - defined)
             self.assertEqual(missing, [], f"{path}: ICONS にない名前 {missing}")
+
+    def test_about_links_are_static_public_pages(self):
+        # 社内の URL や利用者の設定を混ぜず、公開リポジトリの固定リンクだけを置く。
+        for path in (JS, MOCK_JS):
+            text = path.read_text(encoding="utf-8")
+            self.assertIn(
+                "var APP_HOME_URL = 'https://github.com/torinky/situation-board-oss';",
+                text,
+            )
+            self.assertIn("link.target = '_blank';", text)
+            self.assertIn("link.rel = 'noopener noreferrer';", text)
+            for label in ('使い方と仕様', '変更点', '不具合の報告', 'ライセンスと同梱物'):
+                self.assertIn(label, text)
+        text = JS.read_text(encoding="utf-8")
+        self.assertIn("openUpdateTab('about');", text)
+
+    def test_about_text_matches_mock(self):
+        src = JS.read_text(encoding="utf-8")
+        mock = MOCK_JS.read_text(encoding="utf-8")
+        for phrase in (
+            'メールを読み取り、3つの分類と1日の要約を1枚で見せます。'
+            'メールの送信、削除、移動はしません。',
+            '不具合を連絡するときは、このバージョンを伝えてください。',
+            'インターネットに接続していない端末では開けません。'
+            'URL を控えて、接続できる端末で開いてください。',
+            'MIT または Apache-2.0 で公開しています。'
+            '同梱するソフトウェアの著作権表示もここにあります。',
+        ):
+            self.assertIn(phrase, src)
+            self.assertIn(phrase, mock)
 
 
 if __name__ == "__main__":

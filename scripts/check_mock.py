@@ -65,6 +65,28 @@ def _allowed_external_host(host: str) -> bool:
     return h in ALLOWED_TEAMS_HOSTS or h == "teams.microsoft.us" or h.endswith(".teams.microsoft.us")
 
 
+# 「このアプリについて」に置く公開情報へのリンク。読み込みではなく、人が開く先である。
+# 画像、スクリプト、スタイルの取得には使わない。
+ALLOWED_DOC_HOSTS = ("github.com",)
+DOC_REPO_MARKER = "torinky/situation-board-oss"
+
+
+def _allowed_doc_link(line: str, url: str) -> bool:
+    """公開情報へのリンクか。URL を定数に置いた行だけを許す。
+
+    `<script src="https://github.com/...">` のような読み込みは許さない。
+    画面のリンクは `link.href = APP_HOME_URL + path` で組み立てる。
+    """
+    m = re.match(r"https?://([^/\s\"'<>)\\]*)", url)
+    if not m:
+        return False
+    return (
+        _clean_host(m.group(1)) in ALLOWED_DOC_HOSTS
+        and DOC_REPO_MARKER in line
+        and "APP_HOME_URL" in line
+    )
+
+
 # ---------------------------------------------------------------- 検査1 外部参照
 
 _ABS_URL = re.compile(r"https?://([^/\s\"'<>)\\]*)", re.IGNORECASE)
@@ -78,9 +100,10 @@ def check_external_refs(text: str) -> list[Violation]:
     out: list[Violation] = []
     for lineno, line in _enumerate_lines(text):
         for m in _ABS_URL.finditer(line):
-            if not _allowed_external_host(m.group(1)):
-                out.append(Violation(lineno, KIND_EXTERNAL,
-                                     f"外部への参照: {m.group(0)[:SHOW_MAX]}"))
+            if _allowed_external_host(m.group(1)) or _allowed_doc_link(line, m.group(0)):
+                continue
+            out.append(Violation(lineno, KIND_EXTERNAL,
+                                 f"外部への参照: {m.group(0)[:SHOW_MAX]}"))
         for m in _PROTO_REL.finditer(line):
             if not _allowed_external_host(m.group(1)):
                 out.append(Violation(lineno, KIND_EXTERNAL,

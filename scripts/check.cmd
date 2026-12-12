@@ -24,7 +24,7 @@ if errorlevel 1 goto :ng
 if errorlevel 1 goto :ng
 "%SB_PY%" scripts\check_release_notes.py
 if errorlevel 1 goto :ng
-"%SB_PY%" scripts\check_retrospective.py --latest
+"%SB_PY%" scripts\check_retrospective.py --latest --names
 if errorlevel 1 goto :ng
 "%SB_PY%" scripts\check_harness.py
 if errorlevel 1 goto :ng

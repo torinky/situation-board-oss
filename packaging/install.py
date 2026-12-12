@@ -38,11 +38,21 @@ MANIFEST_NAME = "manifest.json"
 PROFILE_NAME = "profile.json"
 RUNTIME_DIR = "runtime"
 RUNTIME_META = "runtime-meta.json"
+UPDATE_MANIFEST_FILE = "update-manifest.txt"
+MAX_UPDATE_MANIFEST_CHARS = 1024
 VERSION_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z._-]*$")
 
 
 class InstallError(RuntimeError):
     """導入を続けられない状態。"""
+
+
+class SiteManifestError(InstallError):
+    """配布先設定ファイル (update-manifest.txt) を読めない。"""
+
+    def __init__(self, reason: str, message: str) -> None:
+        super().__init__(message)
+        self.reason = reason
 
 
 class ManifestError(InstallError):
@@ -1084,12 +1094,182 @@ def set_all_mail_folders(data: dict[str, Any]) -> bool:
     return changed
 
 
-def ensure_runtime(home: Path, app: Path) -> bool:
+def normalize_update_manifest(value: str) -> str:
+    """配布先の1行を検証する。値はログにも画面にも出さない。"""
+    text = str(value or "").strip()
+    if not text:
+        raise SiteManifestError(
+            "site_manifest_empty",
+            "配布先設定が空です。latest.json の場所を1行で書いてください。",
+        )
+    if "\x00" in text or "\n" in text or "\r" in text:
+        raise SiteManifestError(
+            "site_manifest_invalid",
+            "配布先設定に改行や NUL を含められません。1行だけにしてください。",
+        )
+    if len(text) > MAX_UPDATE_MANIFEST_CHARS:
+        raise SiteManifestError(
+            "site_manifest_too_long",
+            "配布先設定が長すぎます。latest.json の場所を短くしてください。",
+        )
+    if "://" in text:
+        raise SiteManifestError(
+            "site_manifest_invalid",
+            "配布先設定にはフォルダかファイルのパスを書いてください。",
+        )
+    return text
+
+
+def read_update_manifest(source: Path) -> str | None:
+    """配布パッケージ直下の update-manifest.txt を読む。無ければ None。"""
+    path = source / UPDATE_MANIFEST_FILE
+    if not path.is_file():
+        return None
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise SiteManifestError(
+            "site_manifest_encoding",
+            "配布先設定を読めません。UTF-8 で保存してください。",
+        ) from exc
+    except OSError as exc:
+        raise SiteManifestError(
+            "site_manifest_unreadable",
+            f"配布先設定を読めません（{type(exc).__name__}）。",
+        ) from exc
+    values = [
+        line.strip()
+        for line in text.splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    if not values:
+        raise SiteManifestError(
+            "site_manifest_empty",
+            "配布先設定が空です。latest.json の場所を1行で書いてください。",
+        )
+    if len(values) > 1:
+        raise SiteManifestError(
+            "site_manifest_multiple",
+            "配布先設定に複数の場所が書かれています。1行だけにしてください。",
+        )
+    return normalize_update_manifest(values[0])
+
+
+def update_manifest_action(
+    previous: str | None,
+    chosen: str,
+    *,
+    site_exists: bool,
+    present: bool,
+    apply_site: bool = False,
+) -> tuple[bool, str]:
+    """配布先設定を今回の導入で上書きするか決める。
+
+    初回導入と版の更新では上書きする。同じ版と前の版への切り替えでは、
+    古い配布物を再実行して配布先を戻さないよう、明示指定が要る。
+    """
+    if not present:
+        return False, "missing"
+    if not site_exists:
+        return True, "first_install"
+    if apply_site:
+        return True, "apply_site"
+    if previous is None:
+        return False, "no_current"
+    try:
+        previous_key = _version_tuple(previous)
+        chosen_key = _version_tuple(chosen)
+    except ValueError:
+        return False, "version_invalid"
+    if chosen_key > previous_key:
+        return True, "new_version"
+    if chosen_key == previous_key:
+        return False, "same_version"
+    return False, "downgrade"
+
+
+def set_update_manifest(home: Path, value: str) -> dict[str, Any]:
+    """site/config.json の update.manifest だけを、退避してから変える。"""
+    home = home.resolve()
+    manifest = normalize_update_manifest(value)
+    site = home / "site" / "config.json"
+    if not site.is_file():
+        raise InstallError(
+            "site/config.json がありません。先に setup.cmd を実行してください。"
+        )
+    try:
+        data = json.loads(site.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise InstallError(
+            "site/config.json を読めません。設定を直してから実行してください。"
+        ) from exc
+    if not isinstance(data, dict):
+        raise InstallError("site/config.json の形式が違います。")
+    update_cfg = data.get("update")
+    if update_cfg is None:
+        update_cfg = {}
+        data["update"] = update_cfg
+    if not isinstance(update_cfg, dict):
+        raise InstallError("site/config.json の update が不正です。")
+    current = str(update_cfg.get("manifest") or "").strip()
+    fingerprint = hashlib.sha256(manifest.encode("utf-8")).hexdigest()[:12]
+    if current == manifest:
+        return {"changed": False, "reason": "same", "sha256": fingerprint}
+    backup_site_config(home)
+    update_cfg["manifest"] = manifest
+    try:
+        site.write_text(
+            json.dumps(data, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+    except OSError as exc:
+        raise InstallError(
+            f"site/config.json を書けません（{type(exc).__name__}）。"
+        ) from exc
+    return {"changed": True, "reason": "changed", "sha256": fingerprint}
+
+
+def write_site_manifest_failure_log(
+    home: Path, source: Path, version: str, exc: SiteManifestError
+) -> Path | None:
+    """配布先設定の失敗も logs に残す。値、UNC、ホスト名は書かない。"""
+    record = {
+        "failed_at": now_iso(),
+        "stage": "site_manifest",
+        "version": version,
+        "reason": exc.reason,
+        "message": str(exc),
+        "source": str(source),
+    }
+    record = redact(record, (str(home), str(source)))
+    try:
+        logs = home / "logs"
+        logs.mkdir(parents=True, exist_ok=True)
+        path = logs / f"install-failed-{stamp()}.json"
+        index = 1
+        while path.exists():
+            path = logs / f"install-failed-{stamp()}-{index}.json"
+            index += 1
+        write_text(path, json.dumps(record, ensure_ascii=False, indent=2) + "\n")
+    except OSError:
+        return None
+    return path
+
+
+def ensure_runtime(
+    home: Path,
+    app: Path,
+    *,
+    update_manifest: str | None = None,
+    overwrite_update_manifest: bool = False,
+) -> bool:
     """site と data を作る。site が無ければ example をコピーする。
 
     セットアップと更新のたびに、Outlook の取得対象を全フォルダへそろえる。
     仕分けルールでサブフォルダへ移した返信も読むためである。
     既存の設定は残し、変更前に site/config.json を退避する。
+    update_manifest が渡されたときは、作成時と明示された上書きのときだけ
+    update.manifest を変える。値は画面にもログにも出さない。
     """
     (home / "data").mkdir(parents=True, exist_ok=True)
     (home / "logs").mkdir(parents=True, exist_ok=True)
@@ -1112,6 +1292,12 @@ def ensure_runtime(home: Path, app: Path) -> bool:
         logging_cfg = data.setdefault("logging", {})
         if isinstance(logging_cfg, dict):
             logging_cfg["dir"] = str(home / "logs")
+        if update_manifest:
+            update_cfg = data.setdefault("update", {})
+            if not isinstance(update_cfg, dict):
+                update_cfg = {}
+                data["update"] = update_cfg
+            update_cfg["manifest"] = update_manifest
         set_all_mail_folders(data)
         site.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         created = True
@@ -1126,7 +1312,20 @@ def ensure_runtime(home: Path, app: Path) -> bool:
             raise InstallError(
                 "site/config.json の形式が違います。取得対象を全フォルダにできません。"
             )
-        if set_all_mail_folders(data):
+        changed = set_all_mail_folders(data)
+        if overwrite_update_manifest and update_manifest:
+            update_cfg = data.get("update")
+            if update_cfg is None:
+                update_cfg = {}
+                data["update"] = update_cfg
+            if not isinstance(update_cfg, dict):
+                raise InstallError(
+                    "site/config.json の update が不正です。配布先設定を反映できません。"
+                )
+            if str(update_cfg.get("manifest") or "").strip() != update_manifest:
+                update_cfg["manifest"] = update_manifest
+                changed = True
+        if changed:
             backup_site_config(home)
             site.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return created
@@ -1432,6 +1631,8 @@ def install(
     python_override: str | None = None,
     edgeai_home: Path | None = None,
     configure: bool = False,
+    apply_site: bool = False,
+    update_manifest_override: str | None = None,
     no_restart: bool = False,
     shortcuts: bool = True,
 ) -> dict[str, Any]:
@@ -1479,6 +1680,23 @@ def install(
     target = releases / chosen
     previous = (home / "current.txt").read_text(encoding="utf-8").strip() if (home / "current.txt").is_file() else None
     lifecycle_before = app_control.inspect(home)
+    try:
+        if update_manifest_override is not None:
+            update_manifest = normalize_update_manifest(update_manifest_override)
+        else:
+            update_manifest = read_update_manifest(source)
+    except SiteManifestError as exc:
+        log_path = write_site_manifest_failure_log(home, source, chosen, exc)
+        if log_path is not None:
+            print(f"  ログ: {log_path}", flush=True)
+        raise
+    apply_update_manifest, update_manifest_reason = update_manifest_action(
+        previous,
+        chosen,
+        site_exists=(home / "site" / "config.json").is_file(),
+        present=update_manifest is not None,
+        apply_site=apply_site,
+    )
     print(f"[2/5] アプリとランタイムを複写しています: {target}", flush=True)
     copied = copy_app(
         source,
@@ -1489,7 +1707,21 @@ def install(
     )
     app = target / "app"
     print("[3/5] 設定とデータの場所を用意しています", flush=True)
-    site_created = ensure_runtime(home, app)
+    site_created = ensure_runtime(
+        home,
+        app,
+        update_manifest=update_manifest,
+        overwrite_update_manifest=apply_update_manifest,
+    )
+    if update_manifest is not None:
+        if apply_update_manifest:
+            print("       配布先設定を反映しました", flush=True)
+        elif update_manifest_reason == "same_version":
+            print("       配布先設定は変更しません（同じ版のため）", flush=True)
+        elif update_manifest_reason == "downgrade":
+            print("       配布先設定は変更しません（前の版へ戻すため）", flush=True)
+        else:
+            print("       配布先設定は変更しません", flush=True)
     runtime = prepare_runtime(
         source,
         home,
@@ -1520,80 +1752,98 @@ def install(
             print("       古い画面が残っている場合は stop.cmd を実行してください。", flush=True)
 
     print("[5/5] 起動用ファイルを書いています", flush=True)
-    write_config_defaults(home, app)
-    config_backup = None
-    if previous and previous != chosen:
-        config_backup = backup_site_config(home)
-        if config_backup is not None:
-            print(f"       前の設定を退避しました: {config_backup.name}", flush=True)
-    write_current(home, chosen)
-    write_launcher(home, runtime)
-    write_quiet_launcher(home, runtime)
-    write_stop(home, runtime)
-    write_rollback(home, runtime)
-    write_verify(home, runtime)
-    write_update(home, runtime)
-    write_configure(home, runtime)
-    tools = home / "tools"
-    tools.mkdir(parents=True, exist_ok=True)
-    self_path = Path(__file__).resolve()
-    if self_path != (tools / "install.py").resolve():
-        shutil.copy2(self_path, tools / "install.py")
-    configure_source = self_path.parent / "configure.py"
-    if configure_source.is_file() and configure_source != (tools / "configure.py").resolve():
-        shutil.copy2(configure_source, tools / "configure.py")
-    update_source = self_path.parent / "update.py"
-    if update_source.is_file() and update_source != (tools / "update.py").resolve():
-        shutil.copy2(update_source, tools / "update.py")
-    app_control_source = self_path.parent / "app_control.py"
-    if app_control_source.is_file() and app_control_source != (tools / "app_control.py").resolve():
-        shutil.copy2(app_control_source, tools / "app_control.py")
-    launcher_source = self_path.parent / "launcher.py"
-    if launcher_source.is_file() and launcher_source != (tools / "launcher.py").resolve():
-        shutil.copy2(launcher_source, tools / "launcher.py")
-    splash_source = self_path.parent / "splash.py"
-    if splash_source.is_file() and splash_source != (tools / "splash.py").resolve():
-        shutil.copy2(splash_source, tools / "splash.py")
-    icon_source = self_path.parent / "icon.ico"
-    if icon_source.is_file():
-        shutil.copy2(icon_source, home / "icon.ico")
-
-    shortcut_result: dict[str, Any] | None = None
-    if shortcuts and home == default_home().resolve():
-        shortcut_result = create_shortcuts(home, pythonw_for(runtime))
-        if not shortcut_result.get("ok"):
-            print("       ショートカットを作成できませんでした。SituationBoard.cmd から起動できます。", flush=True)
-    elif not shortcuts:
-        shortcut_result = {"ok": True, "reason": "no_shortcuts", "created": 0}
-
-    configure_reason = "first" if (previous is None or site_created) else "forced" if configure else ""
-    if configure_reason:
-        write_text(needs_configure, configure_reason + "\n")
-
-    mode = "first_install" if previous is None else "same_version" if previous == chosen else "update"
-    write_airgap_setup(
-        home,
-        app,
-        mode=mode,
-        previous=previous,
-        chosen=chosen,
-        configure_reason=configure_reason,
-        test_result=test_result,
-        runtime=runtime,
-    )
-
     lifecycle_restart: dict[str, Any] | None = None
-    if should_restart:
-        if no_restart:
-            lifecycle_restart = {
-                "ok": True,
-                "result": "skip",
-                "reason": "no_restart",
-            }
-        else:
-            lifecycle_restart = app_control.start(home)
-            if not lifecycle_restart.get("ok"):
-                print("       新しい版を起動できませんでした。SituationBoard.cmd から起動してください。", flush=True)
+    switched = False
+    try:
+        write_config_defaults(home, app)
+        config_backup = None
+        if previous and previous != chosen:
+            config_backup = backup_site_config(home)
+            if config_backup is not None:
+                print(f"       前の設定を退避しました: {config_backup.name}", flush=True)
+        write_current(home, chosen)
+        switched = True
+        write_launcher(home, runtime)
+        write_quiet_launcher(home, runtime)
+        write_stop(home, runtime)
+        write_rollback(home, runtime)
+        write_verify(home, runtime)
+        write_update(home, runtime)
+        write_configure(home, runtime)
+        tools = home / "tools"
+        tools.mkdir(parents=True, exist_ok=True)
+        self_path = Path(__file__).resolve()
+        if self_path != (tools / "install.py").resolve():
+            shutil.copy2(self_path, tools / "install.py")
+        configure_source = self_path.parent / "configure.py"
+        if configure_source.is_file() and configure_source != (tools / "configure.py").resolve():
+            shutil.copy2(configure_source, tools / "configure.py")
+        update_source = self_path.parent / "update.py"
+        if update_source.is_file() and update_source != (tools / "update.py").resolve():
+            shutil.copy2(update_source, tools / "update.py")
+        app_control_source = self_path.parent / "app_control.py"
+        if app_control_source.is_file() and app_control_source != (tools / "app_control.py").resolve():
+            shutil.copy2(app_control_source, tools / "app_control.py")
+        launcher_source = self_path.parent / "launcher.py"
+        if launcher_source.is_file() and launcher_source != (tools / "launcher.py").resolve():
+            shutil.copy2(launcher_source, tools / "launcher.py")
+        splash_source = self_path.parent / "splash.py"
+        if splash_source.is_file() and splash_source != (tools / "splash.py").resolve():
+            shutil.copy2(splash_source, tools / "splash.py")
+        icon_source = self_path.parent / "icon.ico"
+        if icon_source.is_file():
+            shutil.copy2(icon_source, home / "icon.ico")
+
+        shortcut_result: dict[str, Any] | None = None
+        if shortcuts and home == default_home().resolve():
+            shortcut_result = create_shortcuts(home, pythonw_for(runtime))
+            if not shortcut_result.get("ok"):
+                print("       ショートカットを作成できませんでした。SituationBoard.cmd から起動できます。", flush=True)
+        elif not shortcuts:
+            shortcut_result = {"ok": True, "reason": "no_shortcuts", "created": 0}
+
+        configure_reason = "first" if (previous is None or site_created) else "forced" if configure else ""
+        if configure_reason:
+            write_text(needs_configure, configure_reason + "\n")
+
+        mode = "first_install" if previous is None else "same_version" if previous == chosen else "update"
+        write_airgap_setup(
+            home,
+            app,
+            mode=mode,
+            previous=previous,
+            chosen=chosen,
+            configure_reason=configure_reason,
+            test_result=test_result,
+            runtime=runtime,
+        )
+
+        if should_restart:
+            if no_restart:
+                lifecycle_restart = {
+                    "ok": True,
+                    "result": "skip",
+                    "reason": "no_restart",
+                }
+            else:
+                lifecycle_restart = app_control.start(home)
+                if not lifecycle_restart.get("ok"):
+                    print("       新しい版を起動できませんでした。SituationBoard.cmd から起動してください。", flush=True)
+    except BaseException:
+        # 切り替えた後に失敗したら、使えていた版へ戻す。画面を開いたままにしない。
+        if switched:
+            restored = restore_after_failed_update(
+                home,
+                previous,
+                chosen,
+                was_running=bool(lifecycle_before.get("running")),
+                no_restart=no_restart,
+            )
+            if restored.get("restored"):
+                print("       更新に失敗したため、前の版に戻しました。", flush=True)
+            if restored.get("restart") and not restored["restart"].get("ok"):
+                print("       SituationBoard.cmd から起動してください。", flush=True)
+        raise
 
     lifecycle = {
         "before": {
@@ -1625,6 +1875,16 @@ def install(
         "runtime_files": runtime_files,
         "reused": not copied,
         "site_config_created": site_created,
+        "site_update_manifest": {
+            "present": update_manifest is not None,
+            "applied": apply_update_manifest,
+            "reason": update_manifest_reason,
+            "sha256": (
+                hashlib.sha256(update_manifest.encode("utf-8")).hexdigest()[:12]
+                if update_manifest
+                else None
+            ),
+        },
         "configure_required": bool(configure_reason),
         "configure_reason": configure_reason or None,
         "config_backup": str(config_backup) if config_backup is not None else None,
@@ -1650,6 +1910,28 @@ def install(
     print(f"  再設定: {home / 'setup.cmd'} --configure", flush=True)
     print(f"  ログ: {log_path.parent}", flush=True)
     return record
+
+
+def restore_after_failed_update(
+    home: Path,
+    previous: str | None,
+    chosen: str,
+    *,
+    was_running: bool,
+    no_restart: bool,
+) -> dict[str, Any]:
+    """切り替えた後に失敗したとき、使えていた版へ戻して起動し直す。"""
+    result: dict[str, Any] = {"restored": False, "restart": None}
+    if not previous or previous == chosen:
+        return result
+    try:
+        write_current(home, previous)
+    except OSError:
+        return result
+    result["restored"] = True
+    if was_running and not no_restart:
+        result["restart"] = app_control.start(home)
+    return result
 
 
 def release_names(home: Path) -> list[str]:
@@ -1717,6 +1999,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--edgeai-home", default="", help="client-setup と共有する Python のルート。既定は %%LOCALAPPDATA%%\\EdgeAI")
     parser.add_argument("--force", action="store_true", help="同じ版を置き換える")
     parser.add_argument("--configure", action="store_true", help="導入後に設定案内を開く")
+    parser.add_argument(
+        "--apply-site",
+        action="store_true",
+        help="同じ版でも update-manifest.txt の配布先設定を反映する",
+    )
+    parser.add_argument(
+        "--set-manifest",
+        help="配布先だけを変更して保存する。latest.json の場所",
+    )
     parser.add_argument("--no-selftest", action="store_true", help="導入後の自己点検を省略する")
     parser.add_argument("--no-restart", action="store_true", help="更新後にアプリを起動し直さない")
     parser.add_argument("--no-shortcuts", action="store_true", help="スタートメニューとデスクトップにショートカットを作らない")
@@ -1727,6 +2018,13 @@ def main(argv: list[str] | None = None) -> int:
 
     home = Path(normalize_path_arg(args.home))
     try:
+        if args.set_manifest:
+            result = set_update_manifest(home, args.set_manifest)
+            if result.get("changed"):
+                print("更新先を変更しました。")
+            else:
+                print("更新先は既に設定されています。")
+            return 0
         if args.list:
             print(json.dumps({"home": str(home), "releases": release_names(home)}, ensure_ascii=False, indent=2))
             return 0
@@ -1747,6 +2045,7 @@ def main(argv: list[str] | None = None) -> int:
             python_override=args.python,
             edgeai_home=Path(normalize_path_arg(args.edgeai_home)) if args.edgeai_home else None,
             configure=args.configure,
+            apply_site=args.apply_site,
             no_restart=args.no_restart,
             shortcuts=not args.no_shortcuts,
         )

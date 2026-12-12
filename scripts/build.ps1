@@ -37,6 +37,10 @@ param(
 
     [string]$StageDir = "",
 
+    [string]$NotesFile = "",
+
+    [switch]$Critical,
+
     [switch]$SkipPrecheck,
 
     [switch]$SkipRetrospective
@@ -235,6 +239,10 @@ try {
         if (-not [string]::IsNullOrWhiteSpace($StageDir)) {
             $packageArgs += @("--stage-dir", $StageDir)
         }
+        if (-not [string]::IsNullOrWhiteSpace($NotesFile)) {
+            $packageArgs += @("--notes-file", $NotesFile)
+        }
+        if ($Critical) { $packageArgs += "--critical" }
         if ($SkipPrecheck) { $packageArgs += "--skip-tests" }
         if ($SkipRetrospective) { $packageArgs += "--skip-retrospective" }
         Invoke-Python -Python $python -Arguments $packageArgs

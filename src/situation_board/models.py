@@ -6,6 +6,8 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from typing import Any
 
+from .display_text import reason_fallback, sanitize_display_text
+
 
 def now_local() -> datetime:
     return datetime.now().astimezone().replace(microsecond=0)
@@ -247,11 +249,19 @@ class Thread:
             "ticket_refs": list(self.ticket_refs),
             "decided_by": self.decided_by,
             "confidence": self.confidence,
-            "reason": self.reason,
+            "reason": sanitize_display_text(
+                self.reason, fallback=reason_fallback(self.category)
+            ),
             "evidence": self.evidence,
             "excerpt": self.excerpt,
             "importance": self.importance,
-            "tags": list(self.tags),
+            "tags": [
+                text
+                for text in (
+                    sanitize_display_text(tag, fallback="") for tag in self.tags
+                )
+                if text
+            ],
             "local_action": self.local_action,
             "last_at": self.last_at,
             "sender_email": self.sender_email or None,

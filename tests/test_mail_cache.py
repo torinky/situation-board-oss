@@ -30,7 +30,7 @@ def message(message_id: str, when: str) -> MailMessage:
 class MailCacheTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.config = load_config()
+        self.config = load_config(ROOT / "config" / "config.example.json", root=ROOT)
         self.config["app"]["data_dir"] = self.tmp.name
 
     def tearDown(self):

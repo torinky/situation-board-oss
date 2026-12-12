@@ -21,6 +21,7 @@ from urllib.parse import quote
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
+from situation_board import mail_archive  # noqa: E402
 from situation_board import search as search_module  # noqa: E402
 from situation_board import server as server_module  # noqa: E402
 from situation_board.config import load_config  # noqa: E402
@@ -188,7 +189,7 @@ def make_full_view() -> dict:
 class SearchIndexTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.config = load_config()
+        self.config = load_config(ROOT / "config" / "config.example.json", root=ROOT)
         self.config["app"]["data_dir"] = self.tmp.name
         self.view = make_full_view()
 
@@ -771,7 +772,7 @@ class SearchIndexTest(unittest.TestCase):
 class SearchApiTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.config = load_config()
+        self.config = load_config(ROOT / "config" / "config.example.json", root=ROOT)
         self.config["app"]["data_dir"] = self.tmp.name
         self.view = make_full_view()
 
@@ -871,6 +872,77 @@ class SearchApiTest(unittest.TestCase):
 
     def test_client_event_rejects_unknown_event(self):
         status, _ = self.post("/api/client-event", {"event": "settings"})
+        self.assertEqual(status, 400)
+
+    def test_client_event_update_notice_keeps_only_enums(self):
+        status, _ = self.post(
+            "/api/client-event",
+            {
+                "event": "update_notice",
+                "action": "snoozed",
+                "version": "0.1.78",
+                "critical": True,
+                "source": "settings",
+                "url": "https://example.invalid/secret",
+            },
+        )
+        self.assertEqual(status, 200)
+        name, fields = self.state.events.records[-1]
+        self.assertEqual(name, "update_notice")
+        self.assertEqual(fields["action"], "snoozed")
+        self.assertEqual(fields["version"], "0.1.78")
+        self.assertTrue(fields["critical"])
+        self.assertEqual(fields["source"], "settings")
+        text = json.dumps(fields, ensure_ascii=False)
+        self.assertNotIn("http", text)
+        self.assertNotIn("secret", text)
+
+    def test_client_event_update_notice_sanitizes_version(self):
+        status, _ = self.post(
+            "/api/client-event",
+            {"event": "update_notice", "action": "prompted", "version": "<script>"},
+        )
+        self.assertEqual(status, 200)
+        _name, fields = self.state.events.records[-1]
+        self.assertIsNone(fields["version"])
+
+    def test_client_event_rejects_unknown_update_action(self):
+        status, _ = self.post(
+            "/api/client-event", {"event": "update_notice", "action": "posted"}
+        )
+        self.assertEqual(status, 400)
+
+    def test_client_event_settings_open_and_about_link(self):
+        status, _ = self.post(
+            "/api/client-event",
+            {
+                "event": "settings_open",
+                "source": "first_run",
+                "tab": "connection",
+                "update_available": False,
+            },
+        )
+        self.assertEqual(status, 200)
+        _name, fields = self.state.events.records[-1]
+        self.assertEqual(fields["source"], "first_run")
+        self.assertEqual(fields["tab"], "connection")
+        self.assertFalse(fields["update_available"])
+        status, _ = self.post(
+            "/api/client-event", {"event": "about", "action": "link", "link": "issues"}
+        )
+        self.assertEqual(status, 200)
+        _name, fields = self.state.events.records[-1]
+        self.assertEqual(fields["link"], "issues")
+
+    def test_client_event_rejects_unknown_settings_and_about_values(self):
+        status, _ = self.post(
+            "/api/client-event",
+            {"event": "settings_open", "source": "first_run", "tab": "secret"},
+        )
+        self.assertEqual(status, 400)
+        status, _ = self.post(
+            "/api/client-event", {"event": "about", "action": "link", "link": "/issues"}
+        )
         self.assertEqual(status, 400)
 
     def test_api_search_returns_json(self):
@@ -1002,6 +1074,115 @@ class SearchApiTest(unittest.TestCase):
         data = json.loads(body)
         self.assertEqual(data["scopes"], ["brief"])
         self.assertEqual(data["fields"], ["subject"])
+
+    def _archive_row(self, index: int, subject: str = "保管検索") -> dict:
+        return {
+            "id": f"archive-{index}",
+            "thread_id": f"archive-thread-{index}",
+            "subject": f"{subject} {index:02d}",
+            "sender_name": "保管先",
+            "sender_email": "archive@example.invalid",
+            "to_text": "me@example.invalid",
+            "cc_text": "",
+            "received_at": f"2026-12-{index + 1:02d}T09:00:00+09:00",
+            "sent_at": None,
+            "folder": "other",
+            "folder_path": "受信トレイ/保管",
+            "body": "匿名の本文。",
+            "entry_id": f"entry-{index}",
+            "store_id": "store-a",
+            "internet_message_id_hash": f"mid-{index}",
+            "in_reply_to_hash": None,
+            "is_from_me": False,
+            "unread": False,
+            "importance": 1,
+        }
+
+    def test_api_search_pages_archive_results(self):
+        self.state.view = make_view()
+        mail_archive.upsert_messages(
+            mail_archive.archive_path(self.config),
+            [self._archive_row(index) for index in range(12)],
+        )
+
+        pages = []
+        for offset in (0, 5, 10):
+            status, _, body = self.get(
+                "/api/search?q="
+                + quote("保管検索")
+                + "&limit=5&offset="
+                + str(offset)
+            )
+            self.assertEqual(status, 200)
+            data = json.loads(body)
+            self.assertEqual(data["state"], "ready")
+            self.assertEqual(data["total"], 12)
+            self.assertEqual(data["count"], 12)
+            self.assertTrue(data["results"])
+            pages.append([item["key"] for item in data["results"]])
+
+        keys = [key for page in pages for key in page]
+        self.assertEqual(len(keys), 12)
+        self.assertEqual(len(set(keys)), 12)
+
+    def test_api_search_merges_index_and_archive_pages(self):
+        self.state.view = make_view(
+            make_thread("mail:thread:101", "検収 索引A", "索引の本文。"),
+            make_thread("mail:thread:102", "検収 索引B", "索引の本文。"),
+        )
+        mail_archive.upsert_messages(
+            mail_archive.archive_path(self.config),
+            [self._archive_row(index, "検収 保管") for index in range(12)],
+        )
+
+        pages = []
+        for offset in (0, 5, 10):
+            status, _, body = self.get(
+                "/api/search?q="
+                + quote("検収")
+                + "&limit=5&offset="
+                + str(offset)
+            )
+            self.assertEqual(status, 200)
+            data = json.loads(body)
+            self.assertEqual(data["total"], 14)
+            self.assertEqual(data["count"], 14)
+            pages.append([item["key"] for item in data["results"]])
+
+        self.assertEqual([len(page) for page in pages], [5, 5, 4])
+        keys = [key for page in pages for key in page]
+        self.assertEqual(len(set(keys)), 14)
+
+    def test_api_search_does_not_repeat_matching_index_threads_from_archive(self):
+        thread = make_thread("mail:thread:103", "検収 重複", "索引の本文。")
+        thread["messages"] = [{"id": "dup-1"}, {"id": "dup-2"}]
+        self.state.view = make_view(thread)
+        mail_archive.upsert_messages(
+            mail_archive.archive_path(self.config),
+            [
+                dict(self._archive_row(0, "検収 重複"), id="dup-1"),
+                dict(self._archive_row(1, "検収 別件"), id="dup-2"),
+                self._archive_row(2, "検収 外部"),
+            ],
+        )
+
+        status, _, body = self.get(
+            "/api/search?q=" + quote("検収") + "&limit=10"
+        )
+        self.assertEqual(status, 200)
+        data = json.loads(body)
+        self.assertEqual(data["total"], 2)
+        self.assertEqual(data["count"], 2)
+        self.assertEqual(len(data["results"]), 2)
+        self.assertNotIn(
+            "archive:dup-1", [item["key"] for item in data["results"]]
+        )
+        self.assertNotIn(
+            "archive:dup-2", [item["key"] for item in data["results"]]
+        )
+        self.assertIn(
+            "archive:archive-2", [item["key"] for item in data["results"]]
+        )
 
     def test_api_search_failure_returns_json_500(self):
         with mock.patch.object(

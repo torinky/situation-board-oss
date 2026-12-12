@@ -21,7 +21,7 @@ superseded_by: null
 3. **AI と SYS を混ぜない。** 取得、保存、順位の決定、外部チケット番号の解析、状態の確定、描画、更新は SYS。AI は分類、分割候補、要約、差分の注釈、返信の下書きだけ。
 4. **COM をサーバに置かない。** Outlook COM は別プロセスに隔離し、タイムアウトで切る。
 5. **最後のスナップショットを出す。** 取得に失敗しても、前回の `view.json` を出す。
-6. **契約は表示データ。** 画面は `view.json`（schema_version 19）だけを読む。契約は [reference/view-schema.md](reference/view-schema.md)。
+6. **契約は表示データ。** 画面は `view.json`（schema_version 20）だけを読む。契約は [reference/view-schema.md](reference/view-schema.md)。
 7. **実行中のリリースを消さない。** 更新は新しいディレクトリに展開し、`current.txt` を切り替える。
 
 ## 2. 全体図
@@ -42,7 +42,7 @@ classify_thread（ルール → 任意で LLM）
         └─ build_splits
         │
         ▼
-build_view（schema_version 19）
+build_view（schema_version 20）
         │
         ├─ view.json（ローカル保存）
         └─ ローカルサーバ（127.0.0.1）

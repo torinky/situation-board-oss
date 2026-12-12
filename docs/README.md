@@ -2,8 +2,8 @@
 status: active
 type: reference
 owner: torinky
-updated: 2026-12-08
-applies_to: v0.1.72
+updated: 2026-12-12
+applies_to: v0.1.78
 supersedes: []
 superseded_by: null
 ---
@@ -114,6 +114,7 @@ superseded_by: null
 
 | 文書 | 内容 |
 |---|---|
+| [releases/v0.1.78.md](releases/v0.1.78.md) | 0.1.78 の変更、添付、導入手順 |
 | [releases/v0.1.72.md](releases/v0.1.72.md) | 0.1.72 の変更、添付、導入手順 |
 | [releases/v0.1.54.md](releases/v0.1.54.md) | 0.1.54 の変更、添付、導入手順 |
 

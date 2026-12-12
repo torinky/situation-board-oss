@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 import tempfile
 import unittest
@@ -53,7 +54,7 @@ def view_of(threads: list[dict]) -> dict:
 class TriageTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.config = load_config()
+        self.config = load_config(ROOT / "config" / "config.example.json", root=ROOT)
         self.config["app"]["data_dir"] = self.tmp.name
 
     def tearDown(self):
@@ -89,8 +90,8 @@ class TriageTest(unittest.TestCase):
         filtered = filter_view(view, 7)
         self.assertEqual([t["id"] for t in filtered["threads"]], ["t2"])
         self.assertEqual(filtered["hidden"]["count"], 1)
-        raw = (Path(self.tmp.name) / "triage.json").read_text(encoding="utf-8")
-        self.assertNotIn("A案件", raw)
+        raw = (Path(self.tmp.name) / "triage.sqlite3").read_bytes()
+        self.assertNotIn("A案件".encode("utf-8"), raw)
 
         triage.set_status(self.config, "name:A案件", "active")
         triage.decorate(view, triage.load(self.config))
@@ -131,6 +132,32 @@ class TriageTest(unittest.TestCase):
         self.assertEqual(view["counts"]["threads"], 2)
         self.assertEqual(view["hidden"]["count"], 0)
 
+    def test_legacy_json_is_migrated_to_sqlite(self):
+        legacy = {
+            "version": 2,
+            "cases": {"case-hash": {"status": "done", "reason": "legacy", "updated_at": "2026-11-01T00:00:00+09:00"}},
+            "threads": {"t1": {"status": "done", "reason": "legacy", "updated_at": "2026-11-01T00:00:00+09:00"}},
+        }
+        (Path(self.tmp.name) / "triage.json").write_text(json.dumps(legacy), encoding="utf-8")
+        state = triage.load(self.config)
+        self.assertEqual(state["cases"]["case-hash"]["status"], "done")
+        self.assertEqual(state["threads"]["t1"]["status"], "done")
+        self.assertTrue((Path(self.tmp.name) / "triage.sqlite3").exists())
+        self.assertFalse((Path(self.tmp.name) / "triage.json").exists())
+        self.assertTrue((Path(self.tmp.name) / "triage.json.migrated").exists())
+
+    def test_bulk_thread_statuses_and_restore(self):
+        state = triage.set_thread_statuses(self.config, ["t1", "t2", "t1"], "done")
+        self.assertEqual(state["threads"]["t1"]["status"], "done")
+        self.assertEqual(state["threads"]["t2"]["status"], "done")
+        self.assertEqual(len(state["threads"]), 2)
+        state = triage.restore_thread_statuses(self.config, {
+            "t1": {"status": "active", "reason": ""},
+            "t2": {"status": "done", "reason": "keep"},
+        })
+        self.assertNotIn("t1", state["threads"])
+        self.assertEqual(state["threads"]["t2"]["reason"], "keep")
+
     def test_thread_done_survives_clear_statuses(self):
         view = view_of([thread("t1", "A案件 見積")])
         triage.set_thread_status(self.config, "t1", "done")
@@ -157,8 +184,8 @@ class TriageTest(unittest.TestCase):
         self.assertTrue(view["threads"][0]["hidden"])
         self.assertTrue(view["threads"][0]["hidden_by_rule"])
         self.assertEqual(view["hidden"]["new_spam"], 1)
-        raw = (Path(self.tmp.name) / "triage.json").read_text(encoding="utf-8")
-        self.assertNotIn("spammer@example.invalid", raw)
+        raw = (Path(self.tmp.name) / "triage.sqlite3").read_bytes()
+        self.assertNotIn("spammer@example.invalid".encode("utf-8"), raw)
 
         triage.set_status(
             self.config, "name:A案件", "active", threads=view["threads"]
@@ -327,7 +354,7 @@ class TriageTest(unittest.TestCase):
 class ThreadEffortTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.config = load_config()
+        self.config = load_config(ROOT / "config" / "config.example.json", root=ROOT)
         self.config["app"]["data_dir"] = self.tmp.name
 
     def tearDown(self):

@@ -2,7 +2,7 @@
 status: active
 type: reference
 owner: torinky
-updated: 2026-12-04
+updated: 2026-12-10
 applies_to: v0.1.50
 supersedes: []
 superseded_by: null
@@ -172,7 +172,8 @@ v0.1 の実装が書き、画面が読む `view.json` の正本である。
 | `importance` | 文字列 | 必須 | `high`、`mid`、`low` |
 
 - `importance` の付け方は [ai/summaries.md](ai/summaries.md) を正本とする。
-- `confidence` は、`high` を `高`、`mid` を `中`、`low` を `低` と出す。`low` には「AI の見立て」を添える。
+- `confidence` は3本のメーターで示す。`high`、`mid`、`low` の文字は画面に出さず、ツールチップと読み上げ名にだけ使う。
+- AI の判定は `AI` と短く表示する。詳しい説明はツールチップに置く。
 - `status` が `fallback` のとき、`kind` は `count` だけを使う。`evidence` と `confidence` は `null` である。
 - `kind` が `count` の bullet は、`thread_id` が `null` でよい。
 

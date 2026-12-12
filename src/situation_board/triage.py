@@ -8,18 +8,16 @@
 from __future__ import annotations
 
 import hashlib
-import json
-import os
 import re
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from .config import app_data_dir
 from .categories import category_defs, category_role
 from .models import parse_dt, to_iso, now_local
+from . import triage_store
 
-STORE_NAME = "triage.json"
+STORE_NAME = triage_store.STORE_NAME
 STORE_VERSION = 2
 STATUSES = {"active", "done", "spam"}
 EFFORT_MIN_MINUTES = 5
@@ -31,7 +29,7 @@ CASE_HEAD_RE = re.compile(r"^\s*([^\s【\[\]（）()]{1,24}案件)(?:[\s　]|$)"
 
 
 def _path(config: dict[str, Any]) -> Path:
-    return app_data_dir(config) / STORE_NAME
+    return triage_store.path(config)
 
 
 def empty() -> dict[str, Any]:
@@ -58,14 +56,7 @@ def _clean_map(value: Any) -> dict[str, str]:
 
 
 def load(config: dict[str, Any]) -> dict[str, Any]:
-    path = _path(config)
-    try:
-        with path.open("r", encoding="utf-8") as f:
-            data = json.load(f)
-    except (OSError, json.JSONDecodeError):
-        return empty()
-    if not isinstance(data, dict):
-        return empty()
+    data = triage_store.load(config)
     out = empty()
     for key in ("cases", "threads", "manual", "senders", "effort"):
         value = data.get(key)
@@ -81,25 +72,13 @@ def load(config: dict[str, Any]) -> dict[str, Any]:
 
 
 def save(config: dict[str, Any], state: dict[str, Any]) -> Path:
-    path = _path(config)
-    path.parent.mkdir(parents=True, exist_ok=True)
     state["version"] = STORE_VERSION
     state["updated_at"] = to_iso(now_local())
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    try:
-        with tmp.open("w", encoding="utf-8") as f:
-            json.dump(state, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, path)
-    finally:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
-    return path
+    return triage_store.save(config, state)
 
 
 def _storage_key(case_id: str) -> str:
-    """triage.json に置くキー。件名由来の案件名を残さない。"""
+    """triage.sqlite3 に置くキー。件名由来の案件名を残さない。"""
     kind, _, value = case_id.partition(":")
     if kind in {"name", "manual"} and value:
         digest = hashlib.sha1(value.encode("utf-8")).hexdigest()[:16]
@@ -328,6 +307,59 @@ def set_thread_status(
             "reason": str(reason or "")[:80],
             "updated_at": to_iso(now_local()),
         }
+    save(config, state)
+    return state
+
+
+def set_thread_statuses(
+    config: dict[str, Any],
+    thread_ids: list[str],
+    status: str,
+    reason: str = "",
+) -> dict[str, Any]:
+    """複数スレッドの状態を1回の保存で変える。"""
+    status = status if status in STATUSES else "active"
+    state = load(config)
+    threads = state.setdefault("threads", {})
+    now = to_iso(now_local())
+    for raw in thread_ids:
+        thread_id = resolve_thread_id(state, str(raw or ""))
+        if not thread_id:
+            continue
+        if status == "active":
+            threads.pop(thread_id, None)
+        else:
+            threads[thread_id] = {
+                "status": status,
+                "reason": str(reason or "")[:80],
+                "updated_at": now,
+            }
+    save(config, state)
+    return state
+
+
+def restore_thread_statuses(
+    config: dict[str, Any], records: dict[str, dict[str, Any]]
+) -> dict[str, Any]:
+    """取り消し用に、記録しておいた状態へ戻す。"""
+    state = load(config)
+    threads = state.setdefault("threads", {})
+    now = to_iso(now_local())
+    for raw, item in records.items():
+        thread_id = resolve_thread_id(state, str(raw or ""))
+        if not thread_id or not isinstance(item, dict):
+            continue
+        status = str(item.get("status") or "active")
+        if status not in STATUSES:
+            status = "active"
+        if status == "active":
+            threads.pop(thread_id, None)
+        else:
+            threads[thread_id] = {
+                "status": status,
+                "reason": str(item.get("reason") or "")[:80],
+                "updated_at": now,
+            }
     save(config, state)
     return state
 
@@ -717,7 +749,7 @@ def _mark_threads(
             status = case.get("status") or "active"
             if status in HIDDEN_STATUSES:
                 hidden_names.append(str(case.get("name") or case_id))
-                hidden_labels.append(STATUS_LABEL.get(status, status))
+                hidden_labels.append(STATUS_LABEL.get(status, "不明"))
                 if status == "spam":
                     spam = True
             else:
@@ -733,7 +765,7 @@ def _mark_threads(
         thread_done = own_status == "done"
         if own_status in HIDDEN_STATUSES:
             hidden_names.append("このメール")
-            hidden_labels.append(STATUS_LABEL.get(own_status, own_status))
+            hidden_labels.append(STATUS_LABEL.get(own_status, "不明"))
             if own_status == "spam":
                 spam = True
         # スパムとスレッド単体の完了は、進行中の案件が混ざっていても表示しない。

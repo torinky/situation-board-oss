@@ -97,5 +97,84 @@ class StopForUpdateTest(unittest.TestCase):
                 )
 
 
+class RestoreAfterFailedUpdateTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="sb-install-restore-")
+        self.home = Path(self.tmp.name) / "home"
+        (self.home / "releases").mkdir(parents=True)
+        (self.home / "current.txt").write_text("0.1.78\n", encoding="utf-8")
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def current(self) -> str:
+        return (self.home / "current.txt").read_text(encoding="utf-8").strip()
+
+    def test_restores_previous_and_restarts_when_running(self):
+        with mock.patch.object(
+            install.app_control, "start", return_value={"ok": True, "pid": 1}
+        ) as start:
+            result = install.restore_after_failed_update(
+                self.home,
+                "0.1.77",
+                "0.1.78",
+                was_running=True,
+                no_restart=False,
+            )
+        self.assertTrue(result["restored"])
+        self.assertEqual(self.current(), "0.1.77")
+        start.assert_called_once_with(self.home)
+
+    def test_restores_without_restart_when_not_running(self):
+        with mock.patch.object(install.app_control, "start") as start:
+            result = install.restore_after_failed_update(
+                self.home,
+                "0.1.77",
+                "0.1.78",
+                was_running=False,
+                no_restart=False,
+            )
+        self.assertTrue(result["restored"])
+        self.assertEqual(self.current(), "0.1.77")
+        start.assert_not_called()
+
+    def test_no_restart_keeps_app_closed(self):
+        with mock.patch.object(install.app_control, "start") as start:
+            result = install.restore_after_failed_update(
+                self.home,
+                "0.1.77",
+                "0.1.78",
+                was_running=True,
+                no_restart=True,
+            )
+        self.assertTrue(result["restored"])
+        start.assert_not_called()
+
+    def test_first_install_has_nothing_to_restore(self):
+        with mock.patch.object(install.app_control, "start") as start:
+            result = install.restore_after_failed_update(
+                self.home,
+                None,
+                "0.1.78",
+                was_running=True,
+                no_restart=False,
+            )
+        self.assertFalse(result["restored"])
+        self.assertEqual(self.current(), "0.1.78")
+        start.assert_not_called()
+
+    def test_same_version_is_not_restored(self):
+        with mock.patch.object(install.app_control, "start") as start:
+            result = install.restore_after_failed_update(
+                self.home,
+                "0.1.78",
+                "0.1.78",
+                was_running=True,
+                no_restart=False,
+            )
+        self.assertFalse(result["restored"])
+        start.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

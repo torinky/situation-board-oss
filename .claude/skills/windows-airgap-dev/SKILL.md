@@ -18,6 +18,12 @@ python3 scripts/check_windows_constraints.py
 `.cmd` の改行と文字、`.ps1` の BOM、`ZoneInfo`、`shell=True`、環境変数の書き込み、実パスを見る。
 NG が出たら、実装より先に直す。
 
+リポジトリの改行は LF、`scripts/*.ps1` だけ UTF-8 BOM 付きとする。
+JS と CSS を一括で書き換えるときは、`edit` ツールで差分を入れるか、
+Python なら `write_text(text, encoding="utf-8", newline="\n")` と明示する。
+`newline` を省くと Windows で LF が CRLF になり、差分がファイル全体に膨らむ。
+書き換えたら `git diff --stat` で行数を見る。
+
 ## 2. Windows 固有の分岐をテストで固定する
 
 - `is_windows()` は `mock.patch.object(sources, "is_windows", return_value=True)` で両側を試す。
@@ -26,7 +32,6 @@ NG が出たら、実装より先に直す。
   実機の `config.example.json` は `auto` なので、明示しないと Windows で COM に進む。
 
 ## 3. ファイルロックを再現する
-
 Windows は開いたままのファイルを消せない。
 テストの `tearDown` で `close_logs()` を呼ぶ。
 SQLite の接続も閉じる。
@@ -46,14 +51,28 @@ SQLite の接続も閉じる。
 - どちらも既存の Python を再利用する。別の場所に Python を置かない。
 - 環境変数は `set` でプロセス内だけに置く。ユーザー環境変数を書かない。
 
-## 6. 模擬できないもの
+## 6. ソケットが尽きるとテストが一斉に落ちる
+
+`OSError: [WinError 10055]`（バッファー領域が不足）が出たら、コードではなく機械の状態を疑う。
+HTTP を使うテストだけが落ち、ファイルだけを見るテストが通るのが目印になる。
+
+```powershell
+Get-NetTCPConnection -State Bound -ErrorAction SilentlyContinue |
+  Group-Object OwningProcess | Sort-Object Count -Descending | Select-Object -First 5
+```
+
+1つのプロセスが数千から数万の `Bound` を持つと、1つの bind も通らない。
+IDE などの場合は、そのプロセスを再起動する。
+自分が起動した `http.server` や demo を先に止め、それでも直らなければ利用者に確認する。
+
+## 7. 模擬できないもの
 
 - Outlook Classic の COM 呼び出しと Object Model Guard。
 - PowerShell の実行ポリシーとアプリ実行制御。
 - 実際の `%LOCALAPPDATA%` の権限とウイルス対策の遅延。
 - これらは `docs/reference/constraints.md` の §6 に残し、Windows 実機で確認する。
 
-## 7. 閉じ方
+## 8. 閉じ方
 
 1. `scripts/check_windows_constraints.py` を OK にする。
 2. `scripts/check.cmd`（Windows）か 3 つのコマンド（macOS）を通す。
