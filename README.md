@@ -18,9 +18,9 @@ Outlook のメールと予定、Redmine と GitLab の課題をまとめて確�
 
 ## モック
 
-[![メールの仕分けから新しいチケットを追加する画面](assets/mock/ticket-integration.png)](mock/index.html)
+[![メールの仕分けから新しいチケットを追加する画面](assets/mock/ticket-integration.png)](https://torinky.github.io/situation-board-oss/mock/index.html)
 
-[mock/index.html](mock/index.html) を開くと、匿名のサンプルデータで、メールの仕分けから Redmine / GitLab の新しいチケットの追加画面を開く流れを確認できる。
+[モックを開く](https://torinky.github.io/situation-board-oss/mock/index.html)と、匿名のサンプルデータで、メールの仕分けから Redmine / GitLab の新しいチケットの追加画面を開く流れを確認できる。
 
 ## 実装状況
 

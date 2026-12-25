@@ -19,9 +19,9 @@ External systems remain the source of truth for tickets; SituationBoard stays a 
 
 ## Mockup
 
-[![Sorting mail and opening a new ticket screen](assets/mock/ticket-integration.png)](mock/index.html)
+[![Sorting mail and opening a new ticket screen](assets/mock/ticket-integration.png)](https://torinky.github.io/situation-board-oss/mock/index.html)
 
-Open [mock/index.html](mock/index.html) to try sorting mail and opening the new-ticket screen for Redmine or GitLab with anonymous sample data.
+Open the [live mockup](https://torinky.github.io/situation-board-oss/mock/index.html) to try sorting mail and opening the new-ticket screen for Redmine or GitLab with anonymous sample data.
 
 ## Status
 
