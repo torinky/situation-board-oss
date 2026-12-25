@@ -14,7 +14,7 @@ outlook = [
 # 髢狗匱讖溘□縺代〒菴ｿ縺・ヶ繝ｩ繧ｦ繧ｶ遒ｺ隱阪る・蟶・黄縺ｫ縺ｯ蜷ｫ繧√↑縺・・
 # 迚医ｒ蝗ｺ螳壹＠縲∵峩譁ｰ譎ゅ・ `python -m playwright install chromium` 繧偵ｄ繧顔峩縺吶・
 e2e = [
-  "playwright==1.65.3",
+  "playwright==1.66.1",
 ]
 
 [tool.pytest.ini_options]
