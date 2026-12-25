@@ -464,9 +464,15 @@ def run(
         if after != version:
             _fail(home, record, "current_not_switched", "導入後に current.txt が切り替わりませんでした。")
         result_data = install_result if isinstance(install_result, dict) else {}
+        lifecycle = result_data.get("app_lifecycle") or {}
+        restart = lifecycle.get("restart") or {}
+        warning = restart.get("ok") is False
+        reason = "installed"
+        if warning:
+            reason = "restart_timeout" if restart.get("reason") == "restart_timeout" else "restart_failed"
         record.update(
-            result="ok",
-            reason="installed",
+            result="warn" if warning else "ok",
+            reason=reason,
             current_unchanged=False,
             app_lifecycle=result_data.get("app_lifecycle"),
         )
@@ -479,8 +485,8 @@ def run(
                 install.installed_app(home),
                 from_version=current,
                 to_version=version,
-                result="ok",
-                reason="installed",
+                result=record["result"],
+                reason=reason,
                 manifest_schema=record.get("manifest_schema"),
                 manifest_sha256=record.get("manifest_sha256"),
                 archive_sha256=record.get("archive_sha256"),

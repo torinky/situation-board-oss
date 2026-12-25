@@ -21,6 +21,22 @@ from situation_board.models import MailLoadResult  # noqa: E402
 
 
 class WorkerTransportTest(unittest.TestCase):
+    def test_archive_yields_without_starting_worker_during_display_read(self):
+        import threading
+        lock = threading.Lock()
+        with lock, mock.patch.object(sources, "_WORKER_LOCK", lock), \
+                mock.patch.object(sources.subprocess, "run") as run:
+            with self.assertRaises(sources.SourceError) as error:
+                sources._run_worker({"mode": "archive"}, command=["unused"])
+            self.assertEqual(error.exception.code, "busy")
+            run.assert_not_called()
+            self.assertTrue(lock.locked())
+
+    def test_worker_cpu_is_an_optional_nonnegative_counter(self):
+        for value in [None, -1, True, "private"]:
+            self.assertEqual(sources.worker_cpu_fields({"worker_cpu_ms": value}), {})
+        self.assertEqual(sources.worker_cpu_fields({"worker_cpu_ms": 0}), {"worker_cpu_ms": 0})
+
     def test_worker_stdout_is_read_from_file(self):
         code = (
             "import json,sys; "
@@ -174,6 +190,11 @@ class WorkerPayloadTest(unittest.TestCase):
                 "identity": {
                     "me_emails": ["Me@Example.Invalid"],
                     "me_names": ["自分"],
+                    "tracker_accounts": {
+                        "redmine": [" Me-Login ", ""],
+                        "gitlab": [],
+                        "github": ["octocat"],
+                    },
                 },
                 "sources": {"outlook": {"folders": ["all"]}},
             }
@@ -181,6 +202,10 @@ class WorkerPayloadTest(unittest.TestCase):
         self.assertEqual(payload["folders"], ["all"])
         self.assertEqual(payload["me_emails"], ["me@example.invalid"])
         self.assertEqual(payload["me_names"], ["自分"])
+        self.assertEqual(
+            payload["tracker_accounts"],
+            {"redmine": ["Me-Login"], "github": ["octocat"]},
+        )
 
 
 class FolderListTest(unittest.TestCase):

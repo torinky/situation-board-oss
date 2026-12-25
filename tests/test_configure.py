@@ -204,7 +204,7 @@ class ConfigureTest(unittest.TestCase):
         self.assertIn("複数の案件を持つ PM", text)
         self.assertIn("パートナー: 社外の協力会社。複数社を登録できます。", text)
         self.assertIn("あとからカードの「パートナー」でも追加できます", text)
-        self.assertIn("Redmine / GitLab は、この版では API を使いません", text)
+        self.assertIn("起動時に自分のユーザー名を自動で取得します", text)
 
     def test_ask_settings_keeps_multiple_partners(self):
         data = {

@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import copy
+import json
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
-from situation_board import change_baseline, mail_cache  # noqa: E402
+from situation_board import change_baseline, mail_cache, sources  # noqa: E402
 from situation_board.build import build_view, load_view, write_view  # noqa: E402
 from situation_board.config import load_config  # noqa: E402
 from situation_board.models import MailLoadResult, MailMessage  # noqa: E402
@@ -24,12 +26,16 @@ class BuildViewTest(unittest.TestCase):
         self.config = load_config(ROOT / "config" / "config.example.json", root=ROOT)
         self.config["app"]["data_dir"] = self.tmp.name
         self.config["sources"]["outlook"]["mode"] = "dummy"
+        # 表示データのテストではホストの AI 接続先を呼ばない。
+        self.config["ai"]["enabled"] = False
 
     def tearDown(self):
         self.tmp.cleanup()
 
     def test_dummy_mail_source_audit_is_null(self):
         view = build_view(self.config, force_dummy=True, skip_ai=True, summaries=False)
+        self.assertGreaterEqual(view["meta"]["metrics"]["stages"]["thread_cpu_ms"], 0)
+        self.assertNotIn("load_wait", view["meta"]["metrics"]["stages"])
         self.assertIsNone(view["sources"][0]["audit"])
         for source in view["sources"][1:]:
             self.assertNotIn("audit", source)
@@ -291,6 +297,37 @@ class BuildViewTest(unittest.TestCase):
         empty["app"]["data_dir"] = str(Path(self.tmp.name) / "empty")
         self.assertIsNone(load_view(empty))
 
+    def test_build_no_write_keeps_existing_view(self):
+        import io
+        from contextlib import redirect_stdout
+
+        from situation_board.__main__ import main as cli_main
+        from situation_board.logging_util import close_logs
+
+        self.config["logging"]["dir"] = str(Path(self.tmp.name) / "logs")
+        view_path = Path(self.tmp.name) / "view.json"
+        view_path.write_text('{"sentinel": true}\n', encoding="utf-8")
+        config_path = Path(self.tmp.name) / "config.json"
+        config_path.write_text(json.dumps(self.config), encoding="utf-8")
+        fake_view = {
+            "counts": {"threads": 0},
+            "meta": {"source": "dummy", "classify_mode": "rule"},
+        }
+        out = io.StringIO()
+        try:
+            with (
+                mock.patch("situation_board.__main__.build_view", return_value=fake_view),
+                mock.patch("situation_board.__main__.write_view") as write,
+                redirect_stdout(out),
+            ):
+                code = cli_main(["build", "--dummy", "--no-write", "--config", str(config_path)])
+        finally:
+            close_logs()
+        self.assertEqual(code, 0)
+        write.assert_not_called()
+        self.assertEqual(view_path.read_text(encoding="utf-8"), '{"sentinel": true}\n')
+        self.assertIsNone(json.loads(out.getvalue())["path"])
+
     def _failed_mail(self) -> MailLoadResult:
         return MailLoadResult(
             messages=[],
@@ -302,6 +339,48 @@ class BuildViewTest(unittest.TestCase):
             is_dummy=False,
             detail="Outlook の取得が60秒を超えた",
         )
+
+    def test_archive_defers_until_both_display_workers_finish(self):
+        self.config["sources"]["outlook"]["mode"] = "live"
+        self.config["sources"]["outlook_calendar"] = {"enabled": True, "mode": "live"}
+        self.config["logging"]["dir"] = str(Path(self.tmp.name) / "logs")
+        order = []
+
+        def worker(command, **kwargs):
+            mode = json.loads(kwargs["input"])["mode"]
+            order.append(mode)
+            # 予定の失敗時にも保管を再開できることを確かめる。
+            response = {"ok": mode != "calendar", "error": "com_timeout", "messages": []}
+            kwargs["stdout"].write(json.dumps(response).encode())
+            return mock.Mock(returncode=0)
+
+        def probe():
+            if not sources._WORKER_LOCK.acquire(blocking=False):
+                return False
+            sources._WORKER_LOCK.release()
+            return True
+
+        def between_workers(*args, **kwargs):
+            self.assertFalse(pool.submit(probe).result(timeout=2))
+            with self.assertRaises(sources.SourceError) as error:
+                pool.submit(sources._run_worker, {"mode": "archive"}).result(timeout=2)
+            self.assertEqual(error.exception.code, "busy")
+            return []
+
+        with (
+            mock.patch.object(sources, "is_windows", return_value=True),
+            mock.patch.object(sources.subprocess, "run", side_effect=worker),
+            mock.patch.object(mail_cache, "update", side_effect=between_workers),
+            ThreadPoolExecutor(max_workers=1) as pool,
+        ):
+            view = build_view(self.config, skip_ai=True, summaries=False)
+            self.assertEqual(order, ["collect", "calendar"])
+            pool.submit(sources._run_worker, {"mode": "archive"}).result(timeout=2)
+        self.assertEqual(order, ["collect", "calendar", "archive"])
+        stages = view["meta"]["metrics"]["stages"]
+        for key in ("load_wait", "load_mail", "load_mail_cache", "load_calendar"):
+            self.assertGreaterEqual(stages[key], 0)
+            self.assertLessEqual(stages[key], stages["load"])
 
     def test_mail_failure_uses_cached_messages(self):
         saved_at = "2026-11-19T10:00:00+09:00"
@@ -317,8 +396,12 @@ class BuildViewTest(unittest.TestCase):
             folder="inbox",
         )
         mail_cache.update(self.config, [cached], as_of=saved_at, days=30)
-        with mock.patch("situation_board.build.load_mail", return_value=self._failed_mail()):
+        with (
+            mock.patch("situation_board.build.load_mail", return_value=self._failed_mail()),
+            mock.patch.object(mail_cache, "_read", wraps=mail_cache._read) as read,
+        ):
             view = build_view(self.config, skip_ai=True, summaries=False)
+        read.assert_called_once()
         self.assertEqual(view["meta"]["source"], "outlook")
         self.assertEqual(view["as_of"], saved_at)
         self.assertEqual(view["counts"]["threads"], 1)

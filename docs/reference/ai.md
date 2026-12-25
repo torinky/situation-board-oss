@@ -2,8 +2,8 @@
 status: active
 type: reference
 owner: torinky
-updated: 2026-12-10
-applies_to: v0.1.50
+updated: 2026-12-19
+applies_to: v0.1.82
 supersedes: []
 superseded_by: null
 ---
@@ -94,7 +94,7 @@ MVP では近傍法を使わず、ルールと LLM だけで動く。
   "evidence": ["本文の1行引用"],
   "suggested_ticket_ref": "REDMINE-12345",
   "model": "local-model",
-  "prompt_version": "classify-v7"
+  "prompt_version": "classify-v8"
 }
 ```
 
@@ -110,9 +110,12 @@ MVP では近傍法を使わず、ルールと LLM だけで動く。
   `blockers` が空でないときも採用しない。AI だけの完了は画面に「AI 推定の完了」と根拠を出す。
 - 回答の返信は完了と別に `answered_by_reply`、`answer_source`、`answer_basis` へ保存する。
   分類は `act` のままとし、自動で完了にしない。
-- `classify-v7` は、最新の受信 `latest_received`、最新の送信 `latest_outbound`、開いた項目 `open_items` を入力に使う。
+- `classify-v8` は、最新の受信 `latest_received`、最新の送信 `latest_outbound`、開いた項目 `open_items` に加えて、チケット通知の `notice` を入力に使う。
   `open_items.owner` が `me` なら `act`、`other` なら `wait`、`none` なら最新の方向と完了で決める。
   最後が自分の送信で完了・締め・返信不要なら `wait` にしない。完了の根拠は受信と送信の両方向から引用する。
+- `notice.role` が `other`（監視）か `own`（自分の操作）で、開いた項目がすべて 0 なら `read` にする。
+  担当が自分（`me`）のときは `open_items` と方向で決める。`unknown` は分類を変えない。
+- `reason` は利用者向けの日本語で書き、`open_items` や `inbound_requests` などの入力キー名を書かない。
 
 ### 3.3 決定的な分類
 
@@ -179,12 +182,18 @@ AI が落ちた場合、または確信度が低い場合の分類は、[ai/rule
 `decided_by=rule` である。自分が送った依頼は相手待ちとし、要処置にしない。
 相手からの依頼・質問・決定・期限は要処置にする。
 
-各話題を1回ずつ `split_action` プロンプトへ送る。
-入力は、thread_id、message_id、from_me、sender、received_at、本文、ルールの判定、チケット候補である。
-出力は `action_needed`、`who_acts`、`kind`、`due_hint`、`reason`、`confidence`、`evidence` を持つ。
+`split_action`（プロンプト `split-action-v2`）は、複数の話題を1回のリクエストにまとめる。
+入力は `items` の配列で、各項目が item_id、thread_id、message_id、from_me、sender、received_at、
+本文、ルールの判定、チケット候補を持つ。
+出力は `results` の配列で、各項目が item_id、`action_needed`、`who_acts`、`kind`、`due_hint`、
+`reason`、`confidence`、`evidence` を持つ。
+まとめる数は `ai.split_action_max_units` と `ai.max_input_tokens_split_action` と
+モデルのコンテキスト窓の範囲で決める。入力を超えるときや、応答が切れた・JSON が壊れた・
+スキーマ違反のときは、まとまりを半分にして再試行する。1件ずつにしても失敗した項目は
+ルールの判定を残す。
 `evidence` は入力本文の部分文字列だけ、`due_hint` はルールの期限か本文に書かれた日付だけを採用する。
-入力にない ID と値は採用しない。AI が失敗したらルールの判定を残し、成功が1件でもあれば
-`decided_by=llm` とする。
+入力にない item_id と値は採用しない。AI が失敗したらルールの判定を残し、成功が1件でもあれば
+`decided_by=llm` とする。旧 `split-action-v1` を明示している設定は、従来どおり1話題ずつ送る。
 
 完了の返信が付いたスレッド（`closed_by_reply=true`）では、引用された相手の単位だけを
 `action_needed=false` にし、理由を「完了の返信済み。引用内の依頼は残っていない。」にする。
@@ -196,6 +205,8 @@ AI が落ちた場合、または確信度が低い場合の分類は、[ai/rule
 入力は、チェーンの先頭本文（800文字まで）、`head_from_me`、`head_sender`、`head_received_at`、
 機械の `completion_rule`、決定的な単位（各300文字まで、`unit_id`、`quoted`、送信者、
 日時、ルールの判定、`due_hint`、チケット候補）だけである。件名、宛先、添付、アドレスは渡さない。
+単位が多いときは `ai.max_input_tokens_split_chain` とコンテキスト窓に収まるように分け、
+入力を超えた・出力が切れたなどの失敗時は半分子にして再試行する。
 
 出力は `chain_completed`、`completion_basis`、`completion_confidence` と、
 各単位の `unit_id`、`state`（done / open / unknown）、`evidence`、`reason`、`confidence` だけである。
@@ -224,12 +235,20 @@ SPLIT パネルに「要処置 / 参考」「AI / ルール」と `action_reason
 - 1回に分類するのは `ai.organize_batch_threads`（既定10件）まで。
   未分類が残っている間は `ai.organize_interval_seconds`（既定60秒）ごとに次を分類する。
   失敗が続くときは待ち時間を倍にする（最大30分）。
+- 起動直後の自動整理と自動 `AI調整` は、`ai.organize_jitter_seconds`（既定60秒）の範囲で
+  開始をばらつかせる。多数の端末が同じ時刻に送らないようにするためである。
+- 429 や 5xx のあと、または共有の待機中は、自動整理を送らずに接続先が落ち着くのを待つ。
 - 自動整理の実行は利用者の操作ではないため、`usage.json` に数えない。
 - 要約は最初の整理で作る。日次が7日分そろうまでは不足する日次を1日補い、週次も更新する。
-  7日分そろった後は `ai.organize_summary_seconds`（既定600秒）ごとに作り直す。
+  メールの動きがない日もルールの日次要約として保存し、同じ不足日を毎回作り直さない。
+  日次を補う範囲は保持日数（14日）までに限り、保持より古い日を作っては削除する繰り返しを避ける。
+  7日分そろった後は `ai.organize_summary_seconds`（既定1800秒）ごとに作り直す。
 - すべて分類できたら、`ai.organize_diff_seconds`（既定300秒）ごとに新着差分を見る。
 - 内容が変わっていないスレッドの AI 分類は `view.json` から再利用する。
   件名、本文、通数が変わったスレッドだけ分類し直す。
+- 分割候補は毎回ルールで組み立てる。AI に渡す内容、モデル、プロンプト、生成条件が
+  同じなら、チェーン判定と要処置判定に[応答キャッシュ](ai/runtime.md#5-キャッシュ)を使う。
+  `ai.cache_days` が 0 のときは応答を保存せず、再利用もしない。
 - 分類が終わるまでは `meta.organized.partial` を `true` にし、画面と CUI に
   「整理 n/N（残りR）」を出す。明示の `更新` は、その場で1回だけ整理を進める。
 - 自動整理の有効、間隔、対象日数、1回の件数、進み具合の表示は、設定画面の
@@ -266,6 +285,8 @@ SPLIT パネルに「要処置 / 参考」「AI / ルール」と `action_reason
 要点は次のとおり。
 
 - 同じ内容なら再生成しない。内容が変わったら、そのレコードを含む要約だけ再生成する。
+  週次に渡す日次要約からは `generated_at` などの生成時刻を除き、作り直した時刻で
+  キャッシュが外れないようにする。
 - AI に届かない、JSON が壊れた、出力が切れた、必須フィールドが無いときは、
   そのタスクだけ決定的なルールへ戻す。
 - fallback は、件数、期限切れ、今日締切、返信待ち、上位5件のアクションを出す。

@@ -428,7 +428,7 @@
       "elapsed_days": 1,
       "due": "2026-11-13",
       "ticket_refs": [
-        "REDMINE-10040"
+        "GITLAB-45"
       ],
       "decided_by": "llm",
       "confidence": "high",

@@ -2,8 +2,8 @@
 status: active
 type: reference
 owner: torinky
-updated: 2026-12-12
-applies_to: v0.1.78
+updated: 2026-12-23
+applies_to: next
 supersedes: []
 superseded_by: null
 ---
@@ -44,7 +44,7 @@ superseded_by: null
 | `run-history.jsonl` | 実行ごとの推移。分類の偏り、AI とルールの一致、失敗の継続 | ○ | ○ |
 | `events.jsonl` | 起動、更新、環境確認、ログ作成、メールを開く操作 | ○ | ○ |
 | `events.jsonl` の `lock_wait` | 状態ロックとビルドロックの待ち時間。1秒以上だけ残す | ○ | ○ |
-| `events.jsonl` の `browser` | 画面を開いたブラウザの UA と、`fetch`、`Promise`、`URLSearchParams` の有無 | ○ | ○ |
+| `events.jsonl` の `browser` | 画面を開いたブラウザの UA と、`fetch`、`Promise`、`URLSearchParams` の有無、端末が動きの抑制を求めているか（`reduced_motion`）、ボードの動きが有効か（`animations_enabled`、旧版では不明） | ○ | ○ |
 | `events.jsonl` の `client_error` | 画面の未捕捉例外。メッセージ、発生元、行、列だけ | ○ | ○ |
 | `events.jsonl` の `thread_effort` | 工数の修正。スレッド ID、型の ID、分、戻したかだけ | ○ | ○ |
 | `events.jsonl` の `settings` | 設定画面の保存。分類の数、勤務時間の開始・終了、接続ポート、再起動が必要な変更か、フォルダの選択方式（`all` / `selected`）と選択数、フォルダ設定を終えたか、工数モデルの数、自動整理の有効・間隔・件数・表示方法 | ○ | ○ |
@@ -60,15 +60,15 @@ superseded_by: null
 | `events.jsonl` の `settings_apply` | 設定保存の適用結果。適用したか、理由、分類が変わったか、要約の再作成（`started`、`unavailable`、`not_needed`）、一致方式の件数（`internal`、`customer`、`partner` の `domain` と `email` の数だけ） | ○ | ○ |
 | `events.jsonl` の `classify` | 分類の結果。チームのメール数・表示名数、チームに分類した件数、分類元（`rule`、`llm`）の件数、SMTP を解決できた送信者数。アドレス、表示名、件名は出さない | ○ | ○ |
 | `events.jsonl` の `summary` | 要約の様式と理由。`status`、`brief_status`、`weekly_status`、`notice_cause`、`ai_available`、`fallback_reasons`。本文、件名、宛先は出さない | ○ | ○ |
-| `events.jsonl` の `search` / `search_filter` / `search_ime` | 検索の件数、索引の状態、並び順、所要時間、パネルごとの表示件数と0件のパネル数、変換中に検索を止めたかと回数。検索語、件名、本文、宛先は出さない | ○ | ○ |
+| `events.jsonl` の `search` / `search_filter` / `search_ime` | 検索の件数、索引の状態と検索方式、段階別の所要時間、保管の検索方式、並び順、パネルごとの表示件数と0件のパネル数、変換中に検索を止めたかと回数。検索語、件名、本文、宛先は出さない | ○ | ○ |
 | `doctor-latest.json` | COM、MCP、AI、共有フォルダ、権限の可否 | ○ | ○ |
 | `usage.json` | 操作回数。試用の継続判断 |  | ○ |
-| `app.log` | 警告とエラー。件名や本文は出ない | ○ | ○ |
+| `app.log` | 警告とエラー。ZIP には重大度ごとの件数だけを含める | ○ | ○ |
 | `outlook-diagnostics.jsonl` | Outlook の取得形式と分類の判断材料。ハッシュ、長さ、件数、理由コードだけ | ○ | ○ |
 | `airgap-setup.json` | 直近のセットアップまたは更新の結果。版、profile、自己テスト、切り替えの有無 | ○ | ○ |
 | `airgap-latest.json` | 直近の起動環境と、画面、メール、AI、設定、更新の最後の結果 | ○ | ○ |
 | `airgap-history.jsonl` | セットアップ、更新、起動、画面、メール、AI、設定、環境確認、終了の時系列 | ○ | ○ |
-| `lifecycle-history.jsonl` | 起動中の版の判定、停止、再起動、画面の開閉。版、理由、方法、待ち時間だけ | ○ | ○ |
+| `lifecycle-history.jsonl` | 起動中の版の判定、停止、再起動、画面の開閉、終了時の後始末。版、理由、方法、待ち時間、真偽値だけ | ○ | ○ |
 | `view-summary.json` | 表示データの件数、メタ情報、取得監査の要約。フォルダ監査は件数と `path_hash` に減らし、実パスと表示名は入れない | ○ | ○ |
 | `manifest.json` | 各ファイルの SHA-256 とサイズ | ○ |  |
 | `README.txt` | このバンドルの説明と注意 |  |  |
@@ -84,6 +84,11 @@ superseded_by: null
 
 - `doctor-latest.json` の `summary` と `checks`。NO-GO が COM、MCP、AI のどこか。
 - `last-run.json` の `stages`。読み込み、分類、要約、分割のどこが遅いか。
+  `load` の内訳は表示用の連続取得に入るまでの待機 `load_wait`、
+  メール取得 `load_mail`、併合または復元 `load_mail_cache`、予定の取得・保存または
+  復元 `load_calendar`。単位はミリ秒。内訳は合計に加算しない。
+  連続取得がないときは `load_wait` を出さず、単独の取得時間に待機を含む。
+  省いた工程と旧ログには内訳がない。
 - `last-run.json` の `quality.unknown_rate`。分類できないものが多すぎないか。
 - `last-run.json` の `ai.agreement_rate`。AI とルールがどの程度一致したか。
 - `last-run.json` の `ai.fallback_reasons`。`reasoning_only`、`truncated`、`prompt_too_long`、`invalid_json`、`timeout`、HTTP エラーを分ける。
@@ -173,8 +178,14 @@ PYTHONPATH=src python3 -m situation_board doctor
 - 予定を読んだときは `calendar` イベントに、`as_of`、`event_count`、`private_count`、
   `all_day_count`、`tentative_count`、`with_location_count` を書く。
   件名、場所、主催者、参加者は書かない。
+- `cpu_sample` は約60秒ごとに `elapsed_ms` と `server_cpu_ms` をミリ秒で記録する。
+  サーバー内の全スレッドを含む。起動管理、子プロセス、Outlook 本体は含まない。
+  `stages` の `thread_cpu_ms` はスレッド組み立ての CPU 時間。
+  `load_wait`、`load_mail`、`load_mail_cache`、`load_calendar` は経過時間。
+- `collect`、`calendar`、`archive_collect` の `worker_cpu_ms` は応答したワーカーの CPU 時間。
+  取得不能なら省く。いずれも単位はミリ秒で、端末全体の使用率ではない。
 - 検索用の保管を進めたときは `archive_collect` に、`ok`、`done`、`stored`、`scanned`、
-  `folders`、`partial`、`folder_index`、`item_offset`、`total_folders`、`cycle`、
+  `folders`、`partial`、`folder_index`、`item_offset`、`total_folders`、`cycle`、保留件数 `pending`、
   `duration_ms`、`error` を書く。フォルダ設定を待つ間は `waiting` と
   `reason: folder_setup_pending` を書く。件名、本文、宛先、実パスは書かない。
 - 取得に失敗したときは、`collect_error` と例外コードだけを書く。
@@ -238,7 +249,7 @@ PYTHONPATH=src python3 -m situation_board doctor
 続けて `thread_decisions_summary` に件数だけを書く。
 
 ```json
-{"ts":"...","event":"thread_decision","thread_id":"<hash>","first_at":"...","last_at":"...","first_age_days":3,"last_age_days":1,"message_count":3,"inbound_count":2,"outbound_count":1,"unread_count":0,"last_direction":"out","last_time_source":"sent_at","latest_inbound_age_days":1,"latest_inbound_present":true,"latest_inbound_index":1,"latest_outbound_age_days":1,"latest_outbound_present":true,"latest_outbound_index":2,"conversation_key_kind":"conversation_id","thread_signal":"conversation_id","reference_depth":0,"has_in_reply_to":false,"has_references":false,"has_conversation_index":false,"headers_used_count":0,"list_id_present":false,"auto_submitted":false,"ticket_conflict":false,"manual_override":false,"conversation_topic_present":true,"merged_by_topic":false,"merge_guard":null,"conversation_id_presence":"all","conversation_id_distinct_count":1,"folders_present":["inbox","sent"],"folder_message_counts":{"inbox":2,"sent":1},"window_days":7,"addressed":"to","me_email_count":1,"me_name_count":1,"reply_raw_len":120,"reply_stripped_len":20,"reply_empty":false,"rule_category":"read","rule_reason_code":"closing_inbound_ack_outbound","rule_closed":true,"rule_answered":false,"request_body":false,"request_subject":false,"sent_last_intent":"informational","open_inbound_requests":0,"open_outbound_promises":0,"open_outbound_requests":0,"unresolved_owner":"none","direction_guard_applied":false,"completion_direction":"inbound","answer_block_reason":null,"latest_inbound_closed":true,"latest_outbound_closed":false,"excerpt_source":"last","excerpt_from_me":true,"excerpt_len":20,"ai_enabled":true,"ai_applied":false,"ai_skip_reason":null,"prompt_version":"classify-v7","cache_hit":true,"final_category":"read","final_source":"llm","ui_completion_candidate":false,"source_status":"go"}
+{"ts":"...","event":"thread_decision","thread_id":"<hash>","first_at":"...","last_at":"...","first_age_days":3,"last_age_days":1,"message_count":3,"inbound_count":2,"outbound_count":1,"unread_count":0,"last_direction":"out","last_time_source":"sent_at","latest_inbound_age_days":1,"latest_inbound_present":true,"latest_inbound_index":1,"latest_outbound_age_days":1,"latest_outbound_present":true,"latest_outbound_index":2,"conversation_key_kind":"conversation_id","thread_signal":"conversation_id","reference_depth":0,"has_in_reply_to":false,"has_references":false,"has_conversation_index":false,"headers_used_count":0,"list_id_present":false,"auto_submitted":false,"ticket_conflict":false,"manual_override":false,"conversation_topic_present":true,"merged_by_topic":false,"merge_guard":null,"conversation_id_presence":"all","conversation_id_distinct_count":1,"folders_present":["inbox","sent"],"folder_message_counts":{"inbox":2,"sent":1},"window_days":7,"addressed":"to","me_email_count":1,"me_name_count":1,"reply_raw_len":120,"reply_stripped_len":20,"reply_empty":false,"rule_category":"read","rule_reason_code":"closing_inbound_ack_outbound","rule_closed":true,"rule_answered":false,"request_body":false,"request_subject":false,"sent_last_intent":"informational","open_inbound_requests":0,"open_outbound_promises":0,"open_outbound_requests":0,"unresolved_owner":"none","notice_source":null,"notice_role":null,"direction_guard_applied":false,"completion_direction":"inbound","answer_block_reason":null,"latest_inbound_closed":true,"latest_outbound_closed":false,"excerpt_source":"last","excerpt_from_me":true,"excerpt_len":20,"ai_enabled":true,"ai_applied":false,"ai_skip_reason":null,"prompt_version":"classify-v8","cache_hit":true,"final_category":"read","final_source":"llm","ui_completion_candidate":false,"source_status":"go"}
 ```
 
 - `ui_completion_candidate` は、UI の完了候補と同じ条件にする。
@@ -247,7 +258,7 @@ PYTHONPATH=src python3 -m situation_board doctor
   最後の送信者が自分なので `ui_completion_candidate` は `false` になる。
 - `answer_block_reason` は、回答候補にしなかった理由コード。
   `outbound_last`、`no_outbound`、`cc`、`not_to_me`、`noise`、`auto_reply`、
-  `empty`、`closing`、`blocker`、`request_body`、`pending`、`unknown` のどれか。
+  `empty`、`closing`、`blocker`、`request_body`、`pending`、`notice`、`unknown` のどれか。
   回答候補になったときは `null`。本文、件名、宛先、引用は書かない。
 
 - スレッド ID は `outlook_diag.diag_hash` と `data/outlook-diagnostics.salt` でハッシュする。
@@ -257,13 +268,17 @@ PYTHONPATH=src python3 -m situation_board doctor
   `sent_informational`、`sent_unknown`、`open_inbound_request`、
   `open_outbound_promise`、`open_commitment`、`open_outbound_request`、
   `to_unanswered`、`to_latest_reply`、`to_no_request`、`cc_action`、`cc_share`、
-  `not_to_me`、`unknown_addressed`、`no_messages` のどれか。
+  `not_to_me`、`unknown_addressed`、`no_messages`、
+  `ticket_notice_watched`、`ticket_notice_own_activity` のどれか。
   日本語の理由文は書かない。
 - `sent_last_intent` は `promise`、`request`、`informational`、`unknown`、
   最後が自分でないときは `null` のどれか。
 - `open_inbound_requests`、`open_outbound_promises`、`open_outbound_requests` は
   スレッド全体で開いた項目の数だけを書く。件名、本文、宛先は書かない。
 - `unresolved_owner` は `me`、`other`、`none` のどれか。
+- `notice_source` は `redmine`、`gitlab`、`github`、通知でなければ `null`。
+  `notice_role` は `me`、`other`、`own`、`unknown` のどれか。
+  ログイン、担当者名、ヘッダの値は書かない。
 - `direction_guard_applied` は、AI とキャッシュの後の向きの補正で分類が変わったときだけ `true`。
   このとき `reason_code` は `ai_direction_promise`、`ai_direction_request`、
   `ai_direction_informational`、`ai_direction_unknown`、`ai_direction_open_item` のどれか。
@@ -333,19 +348,23 @@ SPLIT が最新の受信を材料にしているかを調べるため、`split_d
 
 ## 7.5 起動と更新のログ
 
-`logs/lifecycle-history.jsonl` は、起動中の版の判定、停止、再起動、画面の開閉だけを1行1件で残す。
+`logs/lifecycle-history.jsonl` は、起動中の版の判定、停止、再起動、画面の開閉、終了時の後始末を1行1件で残す。
 
 ```json
 {"ts":"2026-12-07T09:00:00+09:00","event":"startup_prepare","result":"stopped","reason":"version_mismatch","method":"api","from_version":"0.1.51","to_version":"0.1.52","waited_ms":120}
+{"ts":"2026-12-23T09:05:00+09:00","event":"launcher_exit","result":"clean","reason":"window_closed","cleanup_ok":true,"child_exited":true,"orphan_replaced":false,"instance_present":false,"instance_lock_present":false,"shutdown_request_present":false,"launcher_lock_present":false,"from_version":"0.1.90","to_version":"0.1.90"}
 ```
 
-- `event` は `startup_prepare`、`stop`、`start`、`window` のどれか。
-- `result` は `stopped`、`started`、`opened`、`closed`、`skip`、`fail` のどれか。
+- `event` は `startup_prepare`、`stop`、`start`、`window`、`launcher_exit` のどれか。
+- `launcher_exit` は、ランチャーがロックを取ったあとの終了時に、後始末の結果を1件残す。後始末に失敗したときも残す。
+- `result` は `stopped`、`started`、`opened`、`closed`、`skip`、`fail`、`clean`、`leftover` のどれか。
 - `method` は `api`、`pid`、`app`、`browser`、空のどれか。`app` と `browser` は画面を開いた方法を表す。
-- `reason` は `same_version`、`version_mismatch`、`version_unknown`、`not_running`、`stale_instance`、`shutdown_failed`、`restart_failed`、`window_opened`、`window_closed`、`heartbeat_timeout`、`shutdown_requested`、`server_stopped`、`window_failed`、`launcher_busy`、`storage_failed` のどれか。PID の確認に失敗したときは `pid_mismatch` か `pid_terminate_failed` を使う。
+- `reason` は `same_version`、`version_mismatch`、`version_unknown`、`not_running`、`stale_instance`、`shutdown_failed`、`restart_failed`、`window_opened`、`window_closed`、`heartbeat_timeout`、`shutdown_requested`、`server_stopped`、`window_failed`、`launcher_busy`、`storage_failed`、`server_start_failed`、`stop_failed`、`launcher_exception` のどれか。PID の確認に失敗したときは `pid_mismatch` か `pid_terminate_failed` を使う。
+- `launcher_exit` の真偽値は、`child_exited` が子サーバの終了、`orphan_replaced` が管理外の同じ版のサーバを止めて起動し直したこと、`instance_present` が `instance.json`、`instance_lock_present` が `instance.lock`、`shutdown_request_present` が `shutdown.requested`、`launcher_lock_present` が `launcher.lock` の後始末後も残っていることを表す。
+- `cleanup_ok` は、子プロセスが終了し、Windows では上の4つのファイルが残っていないことを表す。POSIX のロックファイルは残る前提なので判定に含めない。
 - `from_version` と `to_version` は版だけを持つ。
 - URL、起動トークン、実パス、件名、本文、宛先は書かない。
-- 同じ内容を `airgap-history.jsonl` に重ねて書かない。
+- 同じ内容を `airgap-history.jsonl` に重ねて書かない。古い記録で `launcher_exit` がない場合は未確認として扱う。
 
 ## 8. 実装
 
@@ -364,9 +383,9 @@ SPLIT が最新の受信を材料にしているかを調べるため、`split_d
   - `open_mail` は `store_id` 付きで解決し、失敗したら `store_id` なしで1回だけ再試行する。
   - 予定も `open_mail` モードで開く。`GetItemFromID` はメールと予定で共通である。
 - `packaging/app_control.py`
-  - 起動中の版の判定、停止、再起動を行い、`lifecycle-history.jsonl` に版と理由だけを書く。
+  - 起動中の版の判定、停止、再起動を行い、`lifecycle-history.jsonl` に版と理由、終了時の後始末の真偽値だけを書く。
 - `packaging/launcher.py`
-  - サーバとアプリウィンドウの寿命を持ち、画面を開いたときと閉じたときを `lifecycle-history.jsonl` に書く。
+  - サーバとアプリウィンドウの寿命を持ち、画面を開いたときと閉じたとき、終了時の後始末の結果を `lifecycle-history.jsonl` に書く。
 - `src/situation_board/__main__.py`
   - `logs`、`logs --bundle`、`doctor`、`build` を提供する。
 - `src/situation_board/web/app.js`
@@ -430,11 +449,11 @@ SPLIT が最新の受信を材料にしているかを調べるため、`split_d
   "started_from": "launcher",
   "config_hash": "<hash>",
   "prompt_versions": {
-    "classify": "classify-v7",
+    "classify": "classify-v8",
     "daily": "daily-v7",
     "weekly": "weekly-v8",
     "split": "split-v1",
-    "split_action": "split-action-v1",
+    "split_action": "split-action-v2",
     "split_chain": "split-chain-v1"
   },
   "stages": {
@@ -455,11 +474,11 @@ SPLIT が最新の受信を材料にしているかを調べるため、`split_d
     "max_tokens_sent": null,
     "prompt_tokens_est_max": null,
     "tasks": {
-      "classify": {"logical_calls": 0, "attempts": 0, "success": 0, "failure": 0},
-      "daily": {"logical_calls": 0, "attempts": 0, "success": 0, "failure": 0},
-      "weekly": {"logical_calls": 0, "attempts": 0, "success": 0, "failure": 0},
-      "split_action": {"logical_calls": 0, "attempts": 0, "success": 0, "failure": 0},
-      "split_chain": {"logical_calls": 0, "attempts": 0, "success": 0, "failure": 0}
+      "classify": {"logical_calls": 0, "attempts": 0, "cache_hits": 0, "success": 0, "failure": 0},
+      "daily": {"logical_calls": 0, "attempts": 0, "cache_hits": 0, "success": 0, "failure": 0},
+      "weekly": {"logical_calls": 0, "attempts": 0, "cache_hits": 0, "success": 0, "failure": 0},
+      "split_action": {"logical_calls": 0, "attempts": 0, "cache_hits": 0, "success": 0, "failure": 0},
+      "split_chain": {"logical_calls": 0, "attempts": 0, "cache_hits": 0, "success": 0, "failure": 0}
     }
   },
   "features": {
@@ -473,11 +492,20 @@ SPLIT が最新の受信を材料にしているかを調べるため、`split_d
 }
 ```
 
-- `calls` は互換のため残す。判断には `logical_calls` と `attempts` を使う。
+- `logical_calls` はタスクを依頼した回数。`calls` と `attempts` はキャッシュの利用を含む。
+  `ai.tasks.<task>.cache_hits` はタスク別の再利用回数。旧ログで項目がない場合は不明。
+  `attempts - cache_hits` で送信処理に進んだ回数が分かる。通信層の再試行は含まない。
 - `truncated_retries` は、`finish_reason=length` で上限を増やして再試行した回数。
 - `max_tokens_sent` は、その実行で送った出力上限の最大値。`prompt_tokens_est_max` は、
   送信前に見積もった入力トークンの最大値。どちらも予算の余りを見るために使う。
   値が無いときは `null` にする。
+- `ai.diagnostics` は、失敗の切り分け用に本文を含めない数値と理由コードだけを直近16件ずつ残す。
+  `rejections` は `task`、`reason`（`input_cap` か `context_overflow`）、`prompt_est`、`input_cap`、
+  `context_window`、`margin`、`max_tokens`、`token_factor` を持つ。
+  `summary_plans` は `task`、`plan_index`、`plan_count`、`thread_count`、`case_count`、`day_count`、
+  `excerpt_chars`、`day_mode`、`days_keep`、`has_schedule`、`estimate`、`target`、`budget`、
+  `max_tokens`、`input_cap`、`context_window`、`margin`、`ok`、`error`、`prompt_tokens`、
+  `completion_tokens` を持つ。プロンプト本文、件名、本文は入らない。
 - `quality` に `act_zero` と `act_candidates` を足す。ACT 0 の候補が何件出たかを見る。
 - `doctor-latest.json` に `quick` と `skipped` を足す。`skipped` は見なかったチェックの ID。
 - `usage.json` の更新に失敗したら、`events.jsonl` に `usage_write_failed` を残す。
@@ -487,3 +515,25 @@ SPLIT が最新の受信を材料にしているかを調べるため、`split_d
 ## 13. エアギャップ検証ログ
 
 エアギャップ先の検証ログの設計は [airgap-log.md](airgap-log.md) に置く。決定は ADR-0116 に記録した。
+
+## 操作の時系列
+
+activity.jsonl は1行1件の JSON とする。
+session は起動ごとの乱数、seq は連番、elapsed_ms は開始からの経過時間とする。
+flag は操作、競合、再確認、希望との一致、完了の状態を残す。
+ref は起動ごとに変わる照合用ハッシュである。
+検索は画面の経路とサーバーの処理を分ける。
+search は実行結果、索引の同期範囲と変更件数、処理時間を記録する。
+処理時間は `lock_wait_ms`（検索の排他待ち）、`prepare_ms`（準備全体）、`index_sync_ms`（索引同期）、`index_search_ms`（索引検索）、`archive_search_ms`（保管検索）、`archive_mode`（保管の方式。`none`、`fts5`、`like`、`skipped`、失敗時は `error`）に分ける。失敗時も、そこまで進んだ段階の値を残す。検索語、件名、本文、宛先は含めない。
+仕事の件数、取得成否、共有、比較、確認と投稿、ヘルプや表示期間の操作も区別する。
+回答の追記 `comment` の `count` は既に記録されたとして除いた文の数、`matches` は近いコメントの件数。
+原文、根拠の文、追記案、送信者名、メールアドレスは含めない。
+
+仕事一覧の `todo_view` は状態、件数、理由コード、所要時間だけを記録する。
+ビューの条件、各行の件名と識別子は記録しない。
+連携設定では `ticket_check` にサーバーの取得結果と所要時間を記録する。
+`project_list` は候補が画面に出た件数、`project_selection` は利用者が選んだ件数、
+`project_probe` は接続確認を始めた件数を表す。プロジェクト名、番号、絞り込みの語は記録しない。
+起動履歴は版数、終了理由と待ち時間を残す。起動要求だけでは再起動の成功としない。
+件名、本文、日時の実値、検索語、外部番号、URL、認証情報は入力に使わない。
+現行ファイルと直前の1世代を集計し、先頭や途中に欠落があれば集計に示す。

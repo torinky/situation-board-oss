@@ -37,7 +37,7 @@ TASKS: list[dict[str, Any]] = [
         "id": "classify",
         "label": "分類",
         "where": "3分類、重要度、期限",
-        "base_default": "classify-v7",
+        "base_default": "classify-v8",
         "in_use": True,
         "persona": True,
     },
@@ -69,7 +69,7 @@ TASKS: list[dict[str, Any]] = [
         "id": "split_action",
         "label": "要処置判定",
         "where": "分割した各メールの要処置",
-        "base_default": "split-action-v1",
+        "base_default": "split-action-v2",
         "in_use": True,
         "persona": False,
     },
@@ -93,8 +93,15 @@ REQUIRED_KEYS: dict[str, set[str]] = {
     "daily": {"headline", "bullets"},
     "weekly": {"headline", "bullets"},
     "split": {"splits"},
-    "split_action": {"action_needed", "who_acts", "kind", "reason"},
+    "split_action": {"results"},
     "split_chain": {"chain_completed", "units"},
+}
+
+# 旧版のプロンプトを固定して使っている設定のために、版ごとの契約を残す。
+LEGACY_REQUIRED_KEYS: dict[str, dict[str, set[str]]] = {
+    "split_action": {
+        "split-action-v1": {"action_needed", "who_acts", "kind", "reason"},
+    },
 }
 
 LIMITS = {
@@ -233,12 +240,15 @@ def aux_continue(config: dict[str, Any]) -> str:
     return DEFAULT_AUX_CONTINUE
 
 
-def required_keys(task: str) -> list[str]:
+def required_keys(task: str, version: str | None = None) -> list[str]:
+    for prefix, keys in LEGACY_REQUIRED_KEYS.get(task, {}).items():
+        if version and str(version).startswith(prefix):
+            return sorted(keys)
     return sorted(REQUIRED_KEYS.get(task, set()))
 
 
-def missing_keys(task: str, text: str) -> list[str]:
-    return [key for key in required_keys(task) if f'"{key}"' not in str(text or "")]
+def missing_keys(task: str, text: str, version: str | None = None) -> list[str]:
+    return [key for key in required_keys(task, version) if f'"{key}"' not in str(text or "")]
 
 
 @dataclass
@@ -323,8 +333,8 @@ def task_view(config: dict[str, Any], task: str) -> dict[str, Any]:
         "extra": extra_text(config, task),
         "aux_default": DEFAULT_AUX_CONTINUE,
         "aux": aux_continue(config),
-        "required_keys": required_keys(task),
-        "missing_keys": missing_keys(task, parts.base_text),
+        "required_keys": required_keys(task, state["version"]),
+        "missing_keys": missing_keys(task, parts.base_text, state["version"]),
         "in_use": bool(definition["in_use"]),
         "implemented": True,
         "effective_version": parts.version,

@@ -2,8 +2,8 @@
 status: active
 type: reference
 owner: torinky
-updated: 2026-12-12
-applies_to: v0.1.78
+updated: 2026-12-23
+applies_to: next
 supersedes: []
 superseded_by: null
 ---
@@ -93,6 +93,11 @@ P6.5 の個別操作（`open_mail`、`open_event`、`settings_apply`、`classify
 
 ### 4.1 画面と更新の確認イベント
 
+配布版の切り替えと再起動は別に判定する。`scripts/log_sweep.py` は更新記録直前の5分以内にある
+最後の `lifecycle-history.jsonl` の `start` を照合する。
+更新先の版と応答した版が同じ場合に `responding` とする。起動要求だけの旧形式は `launch_only`、
+失敗は `failed`、根拠が不足する場合は `unknown` とする。後から画面を開いた事実だけでは自動再起動を確認できない。
+
 画面からの確認と実行は `events.jsonl` に残す。持ち帰り zip に含まれる。
 版数は数字と点だけに絞り、読めない値は `null` にする。
 URL、共有パス、フォルダ名、アドレス、件名は残さない。
@@ -105,12 +110,42 @@ URL、共有パス、フォルダ名、アドレス、件名は残さない。
 | `settings_open` | `source`、`tab`、`update_available` | 初回起動でフォルダ設定が開いたか、利用者が開いたか |
 | `about` | `action`、`link` | 公開情報のどのリンクを開いたか |
 | `settings` | `folder_mode`、`folder_path_count`、`folder_setup_done` | 全フォルダか選択したフォルダか、設定を終えたか |
-| `archive_collect` | `done`、`stored`、`scanned`、`folders`、`partial`、`folder_index`、`item_offset`、`total_folders`、`cycle`、`duration_ms` | 保管がどこまで進み、次にどこから読むか |
+| `archive_collect` | `done`、`stored`、`scanned`、`folders`、`partial`、`folder_index`、`item_offset`、`total_folders`、`pending`、`cycle`、`duration_ms` | 保管がどこまで進み、次にどこから読むか |
 
 `update_notice.action` は `prompted`、`snoozed`、`skipped`、`opened`、`apply_clicked` のどれか。
 `settings_open.source` は `first_run`、`user`、`update`、`about` のどれか。
 `about.link` は `home`、`releases`、`issues`、`license` のどれか。
 `archive_collect` は、フォルダ設定が終わるまで待つ間だけ `waiting: true` と `reason: folder_setup_pending` を持つ。
+`folder_index` は処理済みのフォルダ数。`item_offset` が増えていれば同じフォルダでも進んでいる。
+保留件数 `pending` が正の場合、残りのフォルダを読んだ後で保留分を再試行する。
+一巡の確認は `done` と `cycle` で行う。旧版で記録がない項目は未確認とする。
+
+保管の開始は起動から60秒後。途中で区切ったときは30〜300秒、一巡後は30分休む。
+連続失敗時は60秒から最大15分まで間隔を延ばす。
+
+CPU 負荷は `events.jsonl` の `cpu_sample` で、観測区間とサーバーの CPU 時間を比較する。
+`run-history.jsonl` の `stages.thread_cpu_ms` はスレッド組み立ての実行スレッドだけを測る。
+メール、予定、検索用の保管は `outlook-diagnostics.jsonl` の `worker_cpu_ms` を見る。
+応答が得られなかった分は未確認。時間切れや待機を CPU 消費とみなさない。
+
+### 4.2 終了時の後始末
+
+アプリを閉じたあとにサーバやファイルが残っていないかは、`lifecycle-history.jsonl` の `launcher_exit` で確認する。
+ランチャーがロックを取ったあとの終了時に1件書き、例外で終わったときも残す。
+
+| 項目 | 分かること |
+|---|---|
+| `result` | `clean` なら後始末に成功、`leftover` なら残ったものがある |
+| `reason` | `window_closed`、`shutdown_requested`、`heartbeat_timeout`、`stop_failed`、`server_start_failed`、`launcher_exception` などの終了理由 |
+| `cleanup_ok` | 子プロセスが終わり、Windows では `instance.json`、`instance.lock`、`shutdown.requested`、`launcher.lock` が残っていない |
+| `child_exited` | 子サーバが終了したか |
+| `orphan_replaced` | 管理外の同じ版のサーバを止めて起動し直したか |
+| `instance_present`、`instance_lock_present`、`shutdown_request_present`、`launcher_lock_present` | 後始末のあとにそれぞれのファイルが残っているか |
+
+これらは版、理由コード、真偽値だけを持ち、実パスと URL は持たない。
+古い版のログに `launcher_exit` がない場合は未確認とする。
+`scripts/log_sweep.py` は `signals.lifecycle` に終了回数、`clean_runs`、`leftover_runs`、`orphan_replaced_runs`、`stale_instance_runs`、`stop_failed_runs` と最後の `launcher_exit` を出す。
+後始末に残りがあれば #153 の `verify`、残りがなく古いインスタンスの記録もなければ `close-candidate` を候補にする。
 
 ## 5. 理由コード
 
@@ -196,6 +231,7 @@ URL、共有パス、フォルダ名、アドレス、件名は残さない。
 7. `last_update` の `signature`、`hash`、`current_before`、`current_after` を見る。
    `setup.cmd` 経由の更新では `last_update` は null になる。そのときは `last_setup.details` の `mode`、`from_version`、`to_version`、`current_written`、`launcher_written` を見る。
 8. 失敗があれば `airgap-history.jsonl` の時系列で、最初に止まった場所を確認する。`airgap.doctor` の `details.failed` に、落ちた点検の ID と状態が入る。
+9. `lifecycle-history.jsonl` の最後の `launcher_exit` で、`cleanup_ok` が `true` で残存物の真偽値がすべて `false` か確認する。`scripts/log_sweep.py` の `signals.lifecycle` でも同じ内容を見られる。
 
 ## 9. 実装
 
@@ -210,6 +246,7 @@ URL、共有パス、フォルダ名、アドレス、件名は残さない。
   - 起動、メール取得、AI、設定保存、環境確認、終了の各点で `record` を呼ぶ。
 - `packaging/launcher.py`
   - 画面を開いたときに `airgap.window` を書く。`mode`、`browser`、`browser_version`、`webview2_version`、`reused_process` を残す。
+  - 終了時に `lifecycle-history.jsonl` へ `launcher_exit` を書き、`cleanup_ok` と残存物の真偽値を残す。
 - `src/situation_board/logging_util.py`
   - `bundle_logs` に3ファイルを入れる。`README.txt` に説明を足す。
 - テストは `tests/test_airgap_log.py`、`tests/test_package.py`、`tests/test_update.py`、`tests/test_server.py` に置く。
@@ -222,3 +259,9 @@ URL、共有パス、フォルダ名、アドレス、件名は残さない。
 この実装で行った。
 0.1.55 のログで、client-setup の起動、メール取得、AI、設定、画面、停止を確認した。
 standalone の初回導入と、Edge が無い環境は未確認である。
+
+## 操作の経過
+
+通常の持ち帰り ZIP に activity.txt と activity.jsonl を含める。
+[記録形式](log-schema.md) を参照する。
+検証用の別プログラムやログの手動結合は必要ない。

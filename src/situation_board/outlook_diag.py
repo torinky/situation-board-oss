@@ -390,6 +390,8 @@ def thread_decision_diag(
         "open_outbound_promises": int(getattr(thread, "open_outbound_promises", 0) or 0),
         "open_outbound_requests": int(getattr(thread, "open_outbound_requests", 0) or 0),
         "unresolved_owner": getattr(thread, "unresolved_owner", "none") or "none",
+        "notice_source": getattr(last, "notice_source", None) if last else None,
+        "notice_role": getattr(last, "notice_role", None) if last else None,
         "direction_guard_applied": bool(getattr(thread, "direction_guard_applied", False)),
         "completion_direction": completion_direction,
         "answer_block_reason": getattr(thread, "answer_block_reason", None),

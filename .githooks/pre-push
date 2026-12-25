@@ -1,0 +1,14 @@
+#!/bin/sh
+# push 前に快速検査を回す。重い検査は scripts/check.sh を手動で実行する。
+# 初回だけ `python3 scripts/install_git_hooks.py` を実行する。
+# どうしても急ぐときは `git push --no-verify` を使い、あとで全検査を通す。
+set -eu
+
+root=$(git rev-parse --show-toplevel)
+cd "$root"
+
+if [ -x "$root/scripts/check.sh" ]; then
+  exec "$root/scripts/check.sh" --fast
+fi
+
+exec sh "$root/scripts/check.sh" --fast

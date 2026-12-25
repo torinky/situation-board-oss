@@ -12,11 +12,17 @@ import re
 import sys
 import time
 import unicodedata
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+# 組み込み Python は PYTHONPATH を読まない。ワーカー単独起動でもこの版を参照する。
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    __package__ = "situation_board"
+
 from . import calendar_links, outlook_diag
+from .models import show_as_from_busy
 
 
 def _progress_writer(payload: dict[str, Any]):
@@ -84,16 +90,179 @@ def _date_only(value: Any) -> str | None:
     return parsed.date().isoformat()
 
 
-def _task_due(item: Any) -> str | None:
-    """フラグ付きメールの期限を読む。フラグがなければ期限なし。"""
+def _outlook_wall_clock(value: str) -> datetime:
+    """期日の壁時計をそのまま Outlook に渡す。
+
+    pywin32 は naive な datetime をローカル時刻とみなして UTC に直す。
+    Outlook はそれを壁時計として保存するため、東の時間帯では日付が1日前になる。
+    UTC の付いた値を渡すと変換が起きない。
+    """
+    return datetime.fromisoformat(value).replace(tzinfo=timezone.utc)
+
+
+def _task_flag(item: Any) -> tuple[str, str | None]:
+    """期限なし、未設定、完了、取得失敗を混同しない。日付の空値は 4501 年。"""
     try:
-        if not bool(getattr(item, "IsMarkedAsTask", False)):
-            return None
+        marked = bool(item.IsMarkedAsTask)
+        if not marked:
+            return ("completed" if getattr(item, "FlagStatus", 0) == 1 else "none"), None
         if _date_only(getattr(item, "TaskCompletedDate", None)):
-            return None
-        return _date_only(getattr(item, "TaskDueDate", None))
+            return "completed", None
+        return "flagged", _date_only(item.TaskDueDate)
     except Exception:
-        return None
+        return "unknown", None
+
+
+def _flag_item(namespace, payload):
+    """書き込み用。別ストアでの検索や既定ストアへの代用は行わない。"""
+    entry, store = payload.get("entry_id"), payload.get("store_id")
+    if not all(isinstance(v, str) and v.strip() for v in (entry, store)):
+        raise LookupError()
+    item = namespace.GetItemFromID(entry, store)
+    if (item is None or item.EntryID != entry or _store_id(item) != store
+            or getattr(item, "Class", None) != 43 or getattr(item, "MessageClass", "") != "IPM.Note"):
+        raise LookupError()
+    return item
+
+
+def _flag_value(item):
+    if not item.IsMarkedAsTask:
+        return {"flag": "completed" if getattr(item, "FlagStatus", 0) == 1 else "none", "due": None}
+    if _date_only(item.TaskCompletedDate):
+        return {"flag": "completed", "due": None}
+    raw = item.TaskDueDate
+    due = _date_only(raw)
+    if raw and due is None and "4501" not in str(raw):
+        raise ValueError("unknown")
+    return {"flag": "flagged", "due": due}
+
+
+def _valid_flag_value(value):
+    if not isinstance(value, dict) or set(value) != {"flag", "due"}:
+        return False
+    due = value["due"]
+    return (value["flag"] in ("none", "flagged") and (due is None or (
+        value["flag"] == "flagged" and isinstance(due, str) and _date_only(due) == due)))
+
+
+def _todo_rows(namespace):
+    """既定の To Do ビューの表だけを読む。条件を取得できなければ無条件で再試行しない。"""
+    folder = namespace.GetDefaultFolder(28)  # olFolderToDo
+    condition = folder.CurrentView.Filter
+    store = folder.StoreID
+    if not isinstance(condition, str) or not store:
+        raise ValueError("view")
+    # View.Filter は DASL 式を返す。GetTable では空の条件を除き接頭辞が必要。
+    condition = condition.strip()
+    if condition and not condition.startswith("@SQL="):
+        condition = "@SQL=" + condition
+    table = folder.GetTable(condition)
+    columns = table.Columns
+    columns.RemoveAll()
+    for name in ("EntryID", "MessageClass", "Sensitivity", "Subject"):
+        columns.Add(name)
+    count = table.GetRowCount()
+    if type(count) is not int or count < 0:
+        raise ValueError("count")
+    rows = []
+    while not table.EndOfTable:
+        row = table.GetNextRow()
+        entry = row.Item("EntryID")
+        if not isinstance(entry, str) or not entry or len(rows) >= count:
+            raise ValueError("changed")
+        kind = str(row.Item("MessageClass") or "").split(".")[:2]
+        kind = "mail" if kind == ["IPM", "Note"] else "task" if kind == ["IPM", "Task"] else "other"
+        try:
+            value = row.Item("Sensitivity")
+        except Exception:
+            value = None
+        title = row.Item("Subject") if type(value) is int and value == 0 else None
+        key = hashlib.sha256(json.dumps(("outlook", store, entry), sort_keys=True).encode()).hexdigest()
+        rows.append({"key": key, "kind": kind, "title": title[:240] if isinstance(title, str) else None})
+    if len(rows) != count:
+        raise ValueError("changed")
+    return {"status": "ok", "count": count, "items": rows}
+
+
+def _todo_view():
+    com = None
+    try:
+        com, app = _outlook()
+        return _todo_rows(app.GetNamespace("MAPI"))
+    except Exception as exc:
+        reason = "outlook_not_running" if str(exc) == "outlook_not_running" else (
+            "access_denied" if _is_com_denied(exc) else _com_code(exc))
+        return {"status": "failed", "reason": reason}
+    finally:
+        if com is not None:
+            com.CoUninitialize()
+
+
+def _task_flag_command(payload, namespace=None):
+    """同じ1通の再取得と比較を済ませたときだけ、本人が指定したフラグを保存する。"""
+    com = None
+    attempted = False
+    try:
+        write = payload.get("mode") == "set_task_flag"
+        expected, desired = payload.get("expected"), payload.get("desired")
+        if payload.get("mode") not in ("read_task_flag", "set_task_flag") or (
+                write and (not _valid_flag_value(expected) or not _valid_flag_value(desired))):
+            return {"status": "failed", "reason": "invalid"}
+        ns = namespace
+        if ns is None:
+            com, app = _outlook()
+            ns = app.GetNamespace("MAPI")
+        item = _flag_item(ns, payload)
+        actual = _flag_value(item)
+        if not write or actual == desired:
+            return {"status": "ok", "actual": actual}
+        if actual != expected:
+            return {"status": "conflict", "actual": actual}
+        if item.ReminderSet:
+            return {"status": "failed", "reason": "reminder", "actual": actual}
+        if desired["flag"] == "none":
+            item.ClearTaskFlag()
+        else:
+            if actual["flag"] != "flagged" or desired["due"] is None:
+                item.MarkAsTask(4)  # olMarkNoDate
+            if desired["due"]:
+                item.TaskDueDate = _outlook_wall_clock(desired["due"])
+        attempted = True
+        item.Save()
+        del item
+        confirmed = _flag_value(_flag_item(ns, payload))
+        return {"status": "ok" if confirmed == desired else "conflict", "actual": confirmed}
+    except Exception as exc:
+        reason = "outlook_not_running" if str(exc) == "outlook_not_running" else (
+            "access_denied" if _is_com_denied(exc) else _com_code(exc))
+        return {"status": "unknown" if attempted else "failed", "reason": reason}
+    finally:
+        if com is not None:
+            com.CoUninitialize()
+
+
+def _complete_flags(payload):
+    items = payload.get("items")
+    if (not isinstance(items, list) or not 1 <= len(items) <= 20
+            or any(not isinstance(row, dict) or row.get("mode") != "set_task_flag"
+                   or row.get("desired") != {"flag": "none", "due": None} for row in items)):
+        return {"results": []}
+    com = None
+    try:
+        com, app = _outlook()
+        ns = app.GetNamespace("MAPI")
+        return {"results": [_task_flag_command(row, ns) for row in items]}
+    except Exception as exc:
+        reason = "outlook_not_running" if str(exc) == "outlook_not_running" else (
+            "access_denied" if _is_com_denied(exc) else _com_code(exc))
+        return {"results": [{"status": "failed", "reason": reason} for _ in items]}
+    finally:
+        if com is not None:
+            com.CoUninitialize()
+
+
+def _task_due(item: Any) -> str | None:
+    return _task_flag(item)[1]
 
 
 def _store_id(item: Any) -> str:
@@ -111,10 +280,21 @@ def _store_id(item: Any) -> str:
         return ""
 
 
-def _internet_message_id(item: Any) -> str:
+_UNSET = object()
+
+
+def _property_accessor(item: Any) -> Any:
+    try:
+        return getattr(item, "PropertyAccessor", None)
+    except Exception:
+        return None
+
+
+def _internet_message_id(item: Any, *, accessor: Any = _UNSET) -> str:
     """PR_INTERNET_MESSAGE_ID を PropertyAccessor から読む。"""
     try:
-        accessor = getattr(item, "PropertyAccessor", None)
+        if accessor is _UNSET:
+            accessor = _property_accessor(item)
         value = accessor.GetProperty("http://schemas.microsoft.com/mapi/proptag/0x1035001F")
         text = str(value or "").strip()
         if text:
@@ -154,10 +334,9 @@ _REFERENCES_LIMIT = 20
 _FORWARD_SUBJECT = re.compile(r"^\s*(?:fw|fwd)\s*:|^\s*転送\s*:", re.IGNORECASE)
 
 
-def _property_value(item: Any, tag: str) -> Any:
+def _property_value(accessor: Any, tag: str) -> Any:
     """PropertyAccessor から読む。取れなければ None。"""
     try:
-        accessor = getattr(item, "PropertyAccessor", None)
         if accessor is None:
             return None
         return accessor.GetProperty(tag)
@@ -165,8 +344,8 @@ def _property_value(item: Any, tag: str) -> Any:
         return None
 
 
-def _property_text(item: Any, tag: str) -> str:
-    value = _property_value(item, tag)
+def _property_text(accessor: Any, tag: str) -> str:
+    value = _property_value(accessor, tag)
     if value is None:
         return ""
     if isinstance(value, (bytes, bytearray)):
@@ -249,24 +428,106 @@ def _is_forward_subject(subject: str) -> bool:
     return bool(_FORWARD_SUBJECT.match(text))
 
 
-def _thread_headers(item: Any, subject: str) -> dict[str, Any]:
+def _tracker_logins(accounts: Any, source: str) -> set[str]:
+    if not isinstance(accounts, dict):
+        return set()
+    values = accounts.get(source)
+    if not isinstance(values, (list, tuple, set)):
+        return set()
+    return {str(value).strip().lower() for value in values if str(value).strip()}
+
+
+def _tracker_notice(
+    headers: dict[str, str], accounts: Any
+) -> tuple[str | None, str | None, str | None]:
+    """チケット通知の出所と自分の役割を、列挙値だけで返す。
+
+    生のログイン、担当者名、件名は返さない。ログインが未設定のときは
+    担当が自分かどうかを決められないため、役割を unknown にする。
+    """
+    redmine = any(key.startswith("x-redmine-") for key in headers) or (
+        "redmine" in headers.get("x-mailer", "").lower()
+    )
+    if redmine:
+        assignee = headers.get("x-redmine-issue-assignee", "").strip()
+        sender = headers.get("x-redmine-sender", "").strip()
+        mine = _tracker_logins(accounts, "redmine")
+        if sender and sender.lower() in mine:
+            return "redmine", "own", "own_activity"
+        if assignee and assignee.lower() in mine:
+            return "redmine", "me", "assigned"
+        if assignee and mine:
+            return "redmine", "other", "watched"
+        # フォーラム投稿は担当者ヘッダを持たず、プロジェクトのメンバーと
+        # 掲示板のウォッチャーへ届く。更新者が自分でなければ通知として扱う。
+        topic_id = headers.get("x-redmine-topic-id", "").strip()
+        issue_id = headers.get("x-redmine-issue-id", "").strip()
+        if topic_id and not issue_id and mine:
+            return "redmine", "other", "forum_posted"
+        return "redmine", "unknown", "unknown"
+
+    gitlab_reason = headers.get("x-gitlab-notificationreason", "").lower()
+    if gitlab_reason:
+        reasons = {part.strip() for part in gitlab_reason.split(",") if part.strip()}
+        if "own_activity" in reasons:
+            return "gitlab", "own", "own_activity"
+        for value in ("assigned", "review_requested", "mentioned"):
+            if value in reasons:
+                return "gitlab", "me", value
+        if "subscribed" in reasons:
+            return "gitlab", "other", "subscribed"
+        return "gitlab", "unknown", "unknown"
+
+    cc_header = headers.get("cc", "")
+    github_reasons = {
+        value.lower()
+        for value in re.findall(
+            r"(?i)\b([a-z_]+)@noreply\.github\.com\b", cc_header
+        )
+    }
+    if "github.com" in headers.get("list-id", "").lower() or github_reasons:
+        for value in ("assign", "review_requested", "mention", "team_mention"):
+            if value in github_reasons:
+                return "github", "me", value
+        for value in ("manual", "subscribed"):
+            if value in github_reasons:
+                return "github", "other", value
+        for value in ("push", "ci_activity"):
+            if value in github_reasons:
+                return "github", "own", value
+        return "github", "unknown", "unknown"
+
+    return None, None, None
+
+
+def _thread_headers(
+    item: Any, subject: str, tracker_accounts: Any = None, *, accessor: Any = _UNSET
+) -> dict[str, Any]:
     """返信関係のヘッダを、照合用のハッシュまたは真偽値だけにする。"""
-    headers = _parse_headers(_property_text(item, _PROPERTY_TRANSPORT_HEADERS))
-    in_reply_to = _property_text(item, _PROPERTY_IN_REPLY_TO) or headers.get("in-reply-to", "")
-    references = _property_text(item, _PROPERTY_REFERENCES) or headers.get("references", "")
+    if accessor is _UNSET:
+        accessor = _property_accessor(item)
+    headers = _parse_headers(_property_text(accessor, _PROPERTY_TRANSPORT_HEADERS))
+    in_reply_to = _property_text(accessor, _PROPERTY_IN_REPLY_TO) or headers.get("in-reply-to", "")
+    references = _property_text(accessor, _PROPERTY_REFERENCES) or headers.get("references", "")
     list_id = headers.get("list-id", "")
     auto_submitted = headers.get("auto-submitted", "")
     precedence = headers.get("precedence", "")
+    notice_source, notice_role, notice_reason = _tracker_notice(
+        headers, tracker_accounts
+    )
     return {
         "in_reply_to_hash": _first_message_id_digest(in_reply_to),
         "references_hashes": _reference_digests(references),
         "conversation_index_hash": _binary_digest(
-            _property_value(item, _PROPERTY_CONVERSATION_INDEX)
+            _property_value(accessor, _PROPERTY_CONVERSATION_INDEX)
         ),
         "list_id_hash": _text_digest("list:", list_id.lower()),
         "auto_submitted": bool(auto_submitted and auto_submitted.strip().lower() != "no"),
         "precedence_bulk": precedence.strip().lower() in {"bulk", "list", "junk"},
         "forwarded": _is_forward_subject(subject),
+        "notice_source": notice_source,
+        "notice_role": notice_role,
+        "notice_reason": notice_reason,
     }
 
 
@@ -412,13 +673,15 @@ def _folder_specs(
     """
     defaults: dict[str, object] = {}
     for role in _FOLDER_ROLES:
+        if "all" not in declared_roles and role not in declared_roles:
+            continue
         try:
             defaults[role] = namespace.GetDefaultFolder(_FOLDER_ROLES[role][0])
         except Exception:
             continue
 
     skip_entries: set[str] = set()
-    if skip_system_folders:
+    if skip_system_folders and "all" in declared_roles:
         for folder_id in _SKIP_DEFAULT_FOLDER_IDS:
             try:
                 folder = namespace.GetDefaultFolder(folder_id)
@@ -558,7 +821,8 @@ def _probe() -> dict[str, Any]:
         name_len = len(str(getattr(inbox, "Name", "") or ""))
         return {"ok": True, "detail": f"Outlook 到達 / 受信トレイ名 {name_len} 文字"}
     except Exception as exc:
-        code = "outlook_not_running" if "outlook_not_running" in str(exc) else "com_error"
+        code = "outlook_not_running" if "outlook_not_running" in str(exc) else (
+            "access_denied" if _is_com_denied(exc) else "com_error")
         return {"ok": False, "error": code, "detail": type(exc).__name__}
     finally:
         if pythoncom is not None:
@@ -694,7 +958,8 @@ def _account() -> dict[str, Any]:
             pass
         return {"ok": True, "emails": emails, "names": names}
     except Exception as exc:
-        code = "outlook_not_running" if "outlook_not_running" in str(exc) else "com_error"
+        code = "outlook_not_running" if "outlook_not_running" in str(exc) else (
+            "access_denied" if _is_com_denied(exc) else "com_error")
         return {"ok": False, "error": code, "detail": type(exc).__name__}
     finally:
         if pythoncom is not None:
@@ -702,6 +967,32 @@ def _account() -> dict[str, Any]:
                 pythoncom.CoUninitialize()
             except Exception:
                 pass
+
+
+def _changed_flags(folder, date_field, since, limit, deadline):
+    """通常の取得窓より古いメールはフラグだけを読む。本文、宛先、未読状態は取得しない。"""
+    changes = []
+    if limit <= 0 or time.monotonic() >= deadline:
+        return changes
+    try:
+        items = folder.Items.Restrict(
+            f"[LastModificationTime] >= '{since}' AND [{date_field}] < '{since}'")
+        items.Sort("[LastModificationTime]", True)
+        item = items.GetFirst()
+        for _ in range(limit):
+            if item is None or time.monotonic() >= deadline:
+                break
+            if getattr(item, "Class", None) == 43:
+                flag, due = _task_flag(item)
+                entry, store = getattr(item, "EntryID", None), _store_id(item)
+                if entry and store:
+                    changes.append({"entry_id": entry, "store_id": store, "task_flag": flag, "due_hint": due,
+                                    "last_modified_at": _iso(getattr(item, "LastModificationTime", None))})
+            item = items.GetNext()
+    except Exception:
+        # 非対応のストアで全件走査に切り替えない。
+        pass
+    return changes
 
 
 def _collect(payload: dict[str, Any]) -> dict[str, Any]:
@@ -789,6 +1080,7 @@ def _collect(payload: dict[str, Any]) -> dict[str, Any]:
         folder_offset = min(folder_offset, max(0, len(all_folders) - 1))
         folders = all_folders[folder_offset:]
         messages: list[dict[str, Any]] = []
+        flag_changes = []
         diag_salt = str(payload.get("diag_salt") or "")
         me_emails = {
             str(value).strip().lower()
@@ -800,6 +1092,7 @@ def _collect(payload: dict[str, Any]) -> dict[str, Any]:
             for value in payload.get("me_names") or []
             if str(value).strip()
         }
+        tracker_accounts = payload.get("tracker_accounts")
         diagnostics: list[dict[str, Any]] = []
         audit_folders: list[dict[str, Any]] = []
         run_started = time.monotonic()
@@ -893,13 +1186,21 @@ def _collect(payload: dict[str, Any]) -> dict[str, Any]:
                     try:
                         if getattr(item, "Class", 43) != 43:
                             non_mail += 1
-                        elif _excluded_sensitivity(item, excluded_sensitivity):
+                        elif (sensitivity := _sensitivity(item)) in excluded_sensitivity:
                             sensitivity_skipped += 1
                         else:
+                            entry_id = str(getattr(item, "EntryID", "") or "")
+                            store_id = _store_id(item)
+                            accessor = _property_accessor(item)
+                            internet_id = _internet_message_id(item, accessor=accessor)
+                            message_id, internet_id_hash = _message_id(internet_id, store_id, entry_id)
+                            if message_id in seen_ids:
+                                duplicates += 1
+                                continue
                             body = ""
                             body_len = 0
                             body_format = None
-                            if body_chars and _sensitivity(item) not in (2, 3):
+                            if body_chars and sensitivity not in (2, 3):
                                 try:
                                     raw_body = str(item.Body or "")
                                     body_len = len(raw_body)
@@ -907,14 +1208,10 @@ def _collect(payload: dict[str, Any]) -> dict[str, Any]:
                                     body_format = int(getattr(item, "BodyFormat", 0) or 0)
                                 except Exception:
                                     body = ""
-                            entry_id = str(getattr(item, "EntryID", "") or "")
-                            store_id = _store_id(item)
-                            internet_id = _internet_message_id(item)
-                            message_id, internet_id_hash = _message_id(
-                                internet_id, store_id, entry_id
-                            )
                             subject = str(getattr(item, "Subject", "") or "")
-                            thread_headers = _thread_headers(item, subject)
+                            thread_headers = _thread_headers(
+                                item, subject, tracker_accounts, accessor=accessor
+                            )
                             # 仕分け先のフォルダは Exchange の住所解決を省く。
                             # 1件ごとのディレクトリ照会が、全フォルダ取得を遅くしていた。
                             resolve_exchange = folder_name != "other"
@@ -930,17 +1227,15 @@ def _collect(payload: dict[str, Any]) -> dict[str, Any]:
                             )
                             # 仕分けで送信済みから移したメールは folder が sent でない。
                             # 送信者のアドレスで向きを補い、取れないときだけ役割で決める。
+                            sender_name = str(getattr(item, "SenderName", "") or "")
                             is_from_me = _message_is_from_me(
-                                folder_name,
-                                sender_email,
-                                me_emails,
-                                str(getattr(item, "SenderName", "") or ""),
-                                me_names,
+                                folder_name, sender_email, me_emails, sender_name, me_names
                             )
+                            flag, due = _task_flag(item)
                             record = {
                                 "id": message_id,
                                 "subject": subject,
-                                "sender_name": str(getattr(item, "SenderName", "") or ""),
+                                "sender_name": sender_name,
                                 "sender_email": sender_email,
                                 "sender_smtp_resolved": sender_smtp_resolved,
                                 "to": to,
@@ -958,7 +1253,8 @@ def _collect(payload: dict[str, Any]) -> dict[str, Any]:
                                 "folder_name": display_name,
                                 "folder_path": folder_path,
                                 "is_from_me": is_from_me,
-                                "due_hint": _task_due(item),
+                                "due_hint": due,
+                                "task_flag": flag,
                                 "internet_message_id_hash": internet_id_hash,
                                 "in_reply_to_hash": thread_headers["in_reply_to_hash"],
                                 "references_hashes": thread_headers["references_hashes"],
@@ -967,46 +1263,41 @@ def _collect(payload: dict[str, Any]) -> dict[str, Any]:
                                 "auto_submitted": thread_headers["auto_submitted"],
                                 "precedence_bulk": thread_headers["precedence_bulk"],
                                 "forwarded": thread_headers["forwarded"],
+                                "notice_source": thread_headers["notice_source"],
+                                "notice_role": thread_headers["notice_role"],
+                                "notice_reason": thread_headers["notice_reason"],
                                 "last_modified_at": _iso(getattr(item, "LastModificationTime", None)),
                             }
-                            if message_id in seen_ids:
-                                duplicates += 1
-                            else:
-                                seen_ids.add(message_id)
-                                messages.append(record)
-                                kept += 1
-                                if not entry_id.strip():
-                                    missing_entry_id += 1
-                                if not record["conversation_id"].strip():
-                                    missing_conversation_id += 1
-                                if missing_body is not None and not body.strip():
-                                    missing_body += 1
-                                if diag_salt:
-                                    diagnostics.append(
-                                        outlook_diag.message_diag(
-                                            {
-                                                **record,
-                                                "body_len": body_len,
-                                                "body_format": body_format,
-                                                "attachment_count": int(
-                                                    getattr(getattr(item, "Attachments", None), "Count", 0) or 0
-                                                ),
-                                                "internet_message_id": internet_id,
-                                            },
-                                            diag_salt,
-                                        )
+                            seen_ids.add(message_id)
+                            messages.append(record)
+                            kept += 1
+                            if not entry_id.strip():
+                                missing_entry_id += 1
+                            if not record["conversation_id"].strip():
+                                missing_conversation_id += 1
+                            if missing_body is not None and not body.strip():
+                                missing_body += 1
+                            if diag_salt:
+                                diagnostics.append(
+                                    outlook_diag.message_diag(
+                                        {
+                                            **record,
+                                            "body_len": body_len,
+                                            "body_format": body_format,
+                                            "attachment_count": int(
+                                                getattr(getattr(item, "Attachments", None), "Count", 0) or 0
+                                            ),
+                                            "internet_message_id": internet_id,
+                                        },
+                                        diag_salt,
                                     )
+                                )
                     except Exception:
                         item_error += 1
-                    if count % 25 == 0:
-                        progress(
-                            "folder",
-                            folder=folder_name,
-                            phase="scan",
-                            scanned=count,
-                            kept=kept,
-                        )
-                    item = items.GetNext()
+                    finally:
+                        if count % 25 == 0:
+                            progress("folder", folder=folder_name, phase="scan", scanned=count, kept=kept)
+                        item = items.GetNext()
                 progress(
                     "folder",
                     folder=folder_name,
@@ -1014,6 +1305,10 @@ def _collect(payload: dict[str, Any]) -> dict[str, Any]:
                     scanned=count,
                     kept=kept,
                 )
+                if payload.get("flag_delta") and not time_capped:
+                    flag_changes.extend(_changed_flags(
+                        folder, date_field, since, min(kept_cap, 500 - len(flag_changes)),
+                        min(run_started + collect_budget, folder_started + folder_time_budget)))
                 remaining = item is not None or time_capped
                 if time_capped:
                     cap_reason = "time"
@@ -1089,6 +1384,7 @@ def _collect(payload: dict[str, Any]) -> dict[str, Any]:
         return {
             "ok": True,
             "messages": messages,
+            "flag_changes": flag_changes,
             "diagnostics": diagnostics,
             "audit": {
                 # 旧表示との互換。受信の日数と上限を指す。
@@ -1121,7 +1417,8 @@ def _collect(payload: dict[str, Any]) -> dict[str, Any]:
             "period_end": now,
         }
     except Exception as exc:
-        code = "outlook_not_running" if "outlook_not_running" in str(exc) else "com_error"
+        code = "outlook_not_running" if "outlook_not_running" in str(exc) else (
+            "access_denied" if _is_com_denied(exc) else "com_error")
         return {"ok": False, "error": code, "detail": type(exc).__name__}
     finally:
         if pythoncom is not None:
@@ -1169,6 +1466,7 @@ def _calendar(payload: dict[str, Any]) -> dict[str, Any]:
         events: list[dict[str, Any]] = []
         private_count = all_day_count = tentative_count = with_location = 0
         teams_url_count = 0
+        working_elsewhere_count = out_of_office_count = 0
         item = items.GetFirst()
         while item is not None and len(events) < max_items:
             try:
@@ -1177,7 +1475,9 @@ def _calendar(payload: dict[str, Any]) -> dict[str, Any]:
                         pass  # キャンセルされた予定は出さない
                     else:
                         busy = int(getattr(item, "BusyStatus", 2) or 0)
-                        if busy != 0:  # 空き時間の予定は出さない
+                        # 空き時間は予定ではないので出さない。「他の場所で作業中」は
+                        # 場所の帯として出すため取得するが、予定として数えない。
+                        if busy != 0:
                             sensitivity = int(getattr(item, "Sensitivity", 0) or 0)
                             private = sensitivity in (2, 3)
                             ticket_refs: list[str] = []
@@ -1208,30 +1508,48 @@ def _calendar(payload: dict[str, Any]) -> dict[str, Any]:
                             tentative = busy == 1
                             if tentative:
                                 tentative_count += 1
-                            key = str(getattr(item, "GlobalAppointmentID", "") or "") or str(
-                                getattr(item, "EntryID", "") or ""
-                            )
-                            key = f"{key}|{getattr(item, 'Start', '')}"
+                            show_as = show_as_from_busy(busy)
+                            if show_as == "working_elsewhere":
+                                working_elsewhere_count += 1
+                            elif show_as == "out_of_office":
+                                out_of_office_count += 1
+                            categories: list[str] = []
+                            if not private:
+                                raw_categories = str(getattr(item, "Categories", "") or "")
+                                for part in raw_categories.replace(";", ",").split(","):
+                                    name = part.strip()[:40]
+                                    if name and name not in categories:
+                                        categories.append(name)
+                                    if len(categories) >= 5:
+                                        break
+                            entry_id = str(getattr(item, "EntryID", "") or "")
+                            start_at = getattr(item, "Start", None)
+                            key = str(getattr(item, "GlobalAppointmentID", "") or "") or entry_id
+                            key = f"{key}|{start_at if start_at is not None else ''}"
                             events.append(
                                 {
                                     "id": hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
                                     if key.strip("|")
                                     else "",
-                                    "start_at": _iso(getattr(item, "Start", None)),
+                                    "start_at": _iso(start_at),
                                     "end_at": _iso(getattr(item, "End", None)),
                                     "subject": subject,
                                     "all_day": all_day,
                                     "private": private,
                                     "tentative": tentative,
+                                    "show_as": show_as,
+                                    "categories": categories,
                                     "location": location,
                                     "ticket_refs": ticket_refs,
                                     "online_meeting": online_meeting,
-                                    "entry_id": str(getattr(item, "EntryID", "") or ""),
+                                    "entry_id": entry_id,
                                     "store_id": _store_id(item),
                                 }
                             )
             except Exception:
                 pass
+            if len(events) >= max_items:
+                break
             item = items.GetNext()
 
         now = datetime.now().astimezone().replace(microsecond=0).isoformat(timespec="seconds")
@@ -1244,9 +1562,12 @@ def _calendar(payload: dict[str, Any]) -> dict[str, Any]:
             "tentative_count": tentative_count,
             "with_location_count": with_location,
             "teams_url_count": teams_url_count,
+            "working_elsewhere_count": working_elsewhere_count,
+            "out_of_office_count": out_of_office_count,
         }
     except Exception as exc:
-        code = "outlook_not_running" if "outlook_not_running" in str(exc) else "com_error"
+        code = "outlook_not_running" if "outlook_not_running" in str(exc) else (
+            "access_denied" if _is_com_denied(exc) else "com_error")
         return {"ok": False, "error": code, "detail": type(exc).__name__}
     finally:
         if pythoncom is not None:
@@ -1519,7 +1840,8 @@ def _folders(payload: dict[str, Any]) -> dict[str, Any]:
             )
         return {"ok": True, "folders": folders}
     except Exception as exc:
-        code = "outlook_not_running" if "outlook_not_running" in str(exc) else "com_error"
+        code = "outlook_not_running" if "outlook_not_running" in str(exc) else (
+            "access_denied" if _is_com_denied(exc) else "com_error")
         return {"ok": False, "error": code, "detail": type(exc).__name__}
     finally:
         if pythoncom is not None:
@@ -1545,54 +1867,51 @@ def _archive_record(
     me_emails: set[str],
     me_names: set[str],
 ) -> dict[str, Any] | None:
-    try:
-        if getattr(item, "Class", 43) != 43:
-            return None
-        body = ""
-        try:
-            body = str(item.Body or "")[:body_chars]
-        except Exception:
-            body = ""
-        entry_id = str(getattr(item, "EntryID", "") or "")
-        store_id = _store_id(item)
-        internet_id = _internet_message_id(item)
-        message_id, internet_id_hash = _message_id(internet_id, store_id, entry_id)
-        if not message_id:
-            return None
-        subject = str(getattr(item, "Subject", "") or "")
-        recipients = _recipients_from_item(item, resolve_exchange=False)
-        to, cc = recipients if recipients is not None else (
-            _recipients(getattr(item, "To", "")),
-            _recipients(getattr(item, "CC", "")),
-        )
-        sender_email, _ = _sender_smtp(item, resolve_exchange=False)
-        sender_name = str(getattr(item, "SenderName", "") or "")
-        is_from_me = _message_is_from_me(
-            folder_name, sender_email, me_emails, sender_name, me_names
-        )
-        return {
-            "id": message_id,
-            "thread_id": str(getattr(item, "ConversationID", "") or ""),
-            "subject": subject,
-            "sender_name": sender_name,
-            "sender_email": sender_email,
-            "to_text": "; ".join(to),
-            "cc_text": "; ".join(cc),
-            "received_at": _iso(getattr(item, "ReceivedTime", None)),
-            "sent_at": _iso(getattr(item, "SentOn", None)),
-            "folder": folder_name,
-            "folder_path": folder_path,
-            "body": body,
-            "entry_id": entry_id,
-            "store_id": store_id,
-            "internet_message_id_hash": internet_id_hash,
-            "in_reply_to_hash": _thread_headers(item, subject)["in_reply_to_hash"],
-            "is_from_me": is_from_me,
-            "unread": bool(getattr(item, "Unread", False)),
-            "importance": int(getattr(item, "Importance", 1) or 1),
-        }
-    except Exception:
+    if getattr(item, "Class", 43) != 43:
         return None
+    body = ""
+    try:
+        body = str(item.Body or "")[:body_chars]
+    except Exception:
+        body = ""
+    entry_id = str(getattr(item, "EntryID", "") or "")
+    store_id = _store_id(item)
+    internet_id = _internet_message_id(item)
+    message_id, internet_id_hash = _message_id(internet_id, store_id, entry_id)
+    if not message_id:
+        return None
+    subject = str(getattr(item, "Subject", "") or "")
+    recipients = _recipients_from_item(item, resolve_exchange=False)
+    to, cc = recipients if recipients is not None else (
+        _recipients(getattr(item, "To", "")),
+        _recipients(getattr(item, "CC", "")),
+    )
+    sender_email, _ = _sender_smtp(item, resolve_exchange=False)
+    sender_name = str(getattr(item, "SenderName", "") or "")
+    is_from_me = _message_is_from_me(
+        folder_name, sender_email, me_emails, sender_name, me_names
+    )
+    return {
+        "id": message_id,
+        "thread_id": str(getattr(item, "ConversationID", "") or ""),
+        "subject": subject,
+        "sender_name": sender_name,
+        "sender_email": sender_email,
+        "to_text": "; ".join(to),
+        "cc_text": "; ".join(cc),
+        "received_at": _iso(getattr(item, "ReceivedTime", None)),
+        "sent_at": _iso(getattr(item, "SentOn", None)),
+        "folder": folder_name,
+        "folder_path": folder_path,
+        "body": body,
+        "entry_id": entry_id,
+        "store_id": store_id,
+        "internet_message_id_hash": internet_id_hash,
+        "in_reply_to_hash": _thread_headers(item, subject)["in_reply_to_hash"],
+        "is_from_me": is_from_me,
+        "unread": bool(getattr(item, "Unread", False)),
+        "importance": int(getattr(item, "Importance", 1) or 1),
+    }
 
 
 def _archive_collect(payload: dict[str, Any]) -> dict[str, Any]:
@@ -1625,15 +1944,18 @@ def _archive_collect(payload: dict[str, Any]) -> dict[str, Any]:
             if not _archive_folder(spec[0])
         ]
         if not folders:
+            if mail_archive.load_cursor(Path(db_path))["total_folders"] and mail_archive.deferred_positions(Path(db_path)):
+                return {"ok": False, "error": "com_error"}
             return {"ok": True, "done": True, "stored": 0, "scanned": 0, "folders": 0}
-        cursor = mail_archive.load_cursor(Path(db_path))
-        folder_index = min(
-            cursor.get("folder_index", 0), max(0, len(folders) - 1)
-        )
-        item_offset = cursor.get("item_offset", 0)
-        if cursor.get("total_folders", 0) != len(folders):
-            folder_index = 0
-            item_offset = 0
+        path = Path(db_path)
+        cursor = mail_archive.load_cursor(path)
+        cycle = cursor["cycle"]
+        total = len(folders)
+        if cursor["total_folders"] != total:
+            mail_archive.save_cursor(path, total_folders=total, cycle=cycle, pending=[])
+            cursor = mail_archive.load_cursor(path)
+        current_index, item_offset = cursor["folder_index"], cursor["item_offset"]
+        pending = mail_archive.deferred_positions(path)
         body_chars = _clamped_int(payload.get("body_excerpt_chars"), 50000, 1000, 100000)
         batch_size = _clamped_int(payload.get("archive_batch_size"), 50, 1, 200)
         collect_budget = _clamped_int(payload.get("collect_budget_seconds"), 80, 20, 600)
@@ -1653,96 +1975,81 @@ def _archive_collect(payload: dict[str, Any]) -> dict[str, Any]:
         started = time.monotonic()
         scanned = 0
         stored = 0
-        current_index = folder_index
         batch: list[dict[str, Any]] = []
-        for index in range(folder_index, len(folders)):
-            if time.monotonic() - started >= collect_budget:
+
+        def checkpoint() -> None:
+            nonlocal stored
+            progress("archive", phase="store")
+            if batch:
+                stored += mail_archive.upsert_messages(path, batch)
+                batch.clear()
+            # 途中で中断しても、未保存の範囲を読み飛ばさない。再読は ID で統合する。
+            mail_archive.save_cursor(path, folder_index=current_index, item_offset=item_offset,
+                                     total_folders=total, cycle=cycle, pending=pending)
+
+        marker = Path(payload["yield_path"]) if payload.get("yield_path") else None
+        retry = current_index == total and bool(pending)
+        indices = [pending[0][0]] if retry else range(current_index, total)
+        blocked = False
+        for index in indices:
+            if time.monotonic() - started >= collect_budget or (marker and marker.exists()):
                 break
-            folder, folder_name, sort_field, date_field, _, _ = folders[index]
+            progress("archive", phase="folder")
+            folder, folder_name, *_ = folders[index]
             folder_path = _folder_text(folder, "FolderPath")
-            progress("archive", phase="folder", folder=folder_name)
-            try:
-                items = folder.Items
-                # 全件の Sort は大きいフォルダで時間切れになる。
-                # 保管は全件を順に読むので、並べ替えずに位置で再開する。
-                start = item_offset + 1 if index == folder_index else 1
-                try:
-                    item = items.Item(start)
-                except Exception:
-                    item = items.GetFirst()
-                    for _ in range(max(0, start - 1)):
-                        if item is None:
-                            break
-                        item = items.GetNext()
-                count = 0
-                folder_started = time.monotonic()
-                while item is not None:
-                    if (
-                        count
-                        and time.monotonic() - folder_started >= folder_budget
-                    ):
-                        break
-                    count += 1
-                    scanned += 1
-                    record = _archive_record(
-                        item,
-                        folder_name=folder_name,
-                        folder_path=folder_path,
-                        body_chars=body_chars,
-                        me_emails=me_emails,
-                        me_names=me_names,
-                    )
-                    if record is not None:
-                        batch.append(record)
-                        if len(batch) >= batch_size:
-                            stored += mail_archive.upsert_messages(Path(db_path), batch)
-                            batch = []
-                    item_offset += 1
-                    item = items.GetNext()
-                    if time.monotonic() - started >= collect_budget:
-                        break
-                if batch:
-                    stored += mail_archive.upsert_messages(Path(db_path), batch)
-                    batch = []
-                if item is None:
-                    item_offset = 0
-                    current_index = index + 1
-                    mail_archive.save_cursor(
-                        Path(db_path),
-                        folder_index=current_index,
-                        item_offset=0,
-                        total_folders=len(folders),
-                        cycle=cursor.get("cycle", 0),
-                    )
-                else:
-                    mail_archive.save_cursor(
-                        Path(db_path),
-                        folder_index=index,
-                        item_offset=item_offset,
-                        total_folders=len(folders),
-                        cycle=cursor.get("cycle", 0),
-                    )
+            items = folder.Items
+            size = int(items.Count)
+            start = pending[0][1] if retry else item_offset
+            folder_started = saved = time.monotonic()
+            for offset in range(start, min(start + 1, size) if retry else size):
+                now = time.monotonic()
+                if now - started >= collect_budget or now - folder_started >= folder_budget or (marker and marker.exists()):
                     break
-            except Exception:
-                # 1フォルダの失敗で全体を止めない。次回は次のフォルダから読む。
-                item_offset = 0
-                current_index = index + 1
-                mail_archive.save_cursor(
-                    Path(db_path),
-                    folder_index=index + 1,
-                    item_offset=0,
-                    total_folders=len(folders),
-                    cycle=cursor.get("cycle", 0),
-                )
-        done = current_index >= len(folders) and item_offset == 0
+                pos = [index, offset]
+                if retry or pos not in pending:
+                    progress("archive", phase="item", folder_index=index, item_offset=offset,
+                             total_folders=total, cycle=cycle)
+                    try:
+                        item = items.Item(offset + 1)
+                        if item is None:
+                            raise LookupError("missing_item")
+                        record = _archive_record(
+                            item, folder_name=folder_name, folder_path=folder_path,
+                            body_chars=body_chars, me_emails=me_emails, me_names=me_names,
+                        )
+                    except Exception as exc:
+                        if _is_com_denied(exc):
+                            raise
+                        if retry:
+                            pending.append(pending.pop(0))
+                            blocked = True
+                        else:
+                            pending.append(pos)
+                    else:
+                        scanned += 1
+                        if record is not None:
+                            batch.append(record)
+                        if retry:
+                            pending.pop(0)
+                if not retry:
+                    item_offset = offset + 1
+                if len(batch) >= batch_size or time.monotonic() - saved >= 2:
+                    checkpoint()
+                    saved = time.monotonic()
+            if retry:
+                if start >= size:
+                    # フォルダ内の位置が消えた。次の巡回でフォルダを読み直す。
+                    pending.pop(0)
+            elif item_offset >= size:
+                current_index, item_offset = index + 1, 0
+            checkpoint()
+            if retry or current_index == index:
+                break
+        done = current_index == total and not pending
         if done:
-            mail_archive.save_cursor(
-                Path(db_path),
-                folder_index=0,
-                item_offset=0,
-                total_folders=len(folders),
-                cycle=cursor.get("cycle", 0) + 1,
-            )
+            mail_archive.save_cursor(path, total_folders=total, cycle=cycle + 1, pending=[])
+        if blocked:
+            return {"ok": False, "done": False, "error": "item_error", "partial": True}
         progress("archive", phase="done", scanned=scanned, stored=stored)
         return {
             "ok": True,
@@ -1753,7 +2060,8 @@ def _archive_collect(payload: dict[str, Any]) -> dict[str, Any]:
             "partial": not done,
         }
     except Exception as exc:
-        code = "outlook_not_running" if "outlook_not_running" in str(exc) else "com_error"
+        code = "outlook_not_running" if "outlook_not_running" in str(exc) else (
+            "access_denied" if _is_com_denied(exc) else "com_error")
         return {"ok": False, "error": code, "detail": type(exc).__name__}
     finally:
         if pythoncom is not None:
@@ -1775,6 +2083,12 @@ def main() -> int:
         result = _account()
     elif mode == "calendar":
         result = _calendar(payload)
+    elif mode == "todo_view":
+        result = _todo_view()
+    elif mode == "complete_flags":
+        result = _complete_flags(payload)
+    elif mode in ("set_task_flag", "read_task_flag"):
+        result = _task_flag_command(payload)
     elif mode == "open_mail":
         result = _open_mail(payload)
     elif mode == "archive":
@@ -1783,6 +2097,8 @@ def main() -> int:
         result = _folders(payload)
     else:
         result = _collect(payload)
+    if mode in ("collect", "calendar", "archive"):
+        result["worker_cpu_ms"] = time.process_time_ns() // 1_000_000
     sys.stdout.write(json.dumps(result, ensure_ascii=False))
     return 0
 

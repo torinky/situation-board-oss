@@ -39,6 +39,23 @@ def parse_dt(value: Any) -> datetime | None:
     return None
 
 
+def calendar_start(end: datetime, days: int) -> datetime:
+    """取得基準日の0時を含めて暦日を数える。"""
+    return end.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=max(1, days) - 1)
+
+
+def thread_time(last_at: Any, elapsed: Any, end: datetime) -> datetime | None:
+    """時差のない値は取得元と同じ時差とし、古い形式は経過日数で補う。"""
+    when = parse_dt(last_at)
+    if when is None:
+        if type(elapsed) is not int:
+            return None
+        return end - timedelta(days=max(0, min(elapsed, end.toordinal() - 1)))
+    if when.tzinfo is None:
+        return when.replace(tzinfo=end.tzinfo)
+    return when.astimezone(end.tzinfo) if end.tzinfo else when.replace(tzinfo=None)
+
+
 def iso_or_none(value: Any) -> str | None:
     dt = parse_dt(value)
     return to_iso(dt) if dt else None
@@ -76,6 +93,7 @@ class MailMessage:
     folder_name: str | None = None
     is_from_me: bool = False
     due_hint: str | None = None
+    task_flag: str = "unknown"
     internet_message_id_hash: str | None = None
     in_reply_to_hash: str | None = None
     references_hashes: list[str] = field(default_factory=list)
@@ -84,6 +102,10 @@ class MailMessage:
     auto_submitted: bool = False
     precedence_bulk: bool = False
     forwarded: bool = False
+    # チケット管理ツールの通知だけを表す。生のログインやヘッダは持たない。
+    notice_source: str | None = None
+    notice_role: str | None = None
+    notice_reason: str | None = None
     last_modified_at: str | None = None
     ticket_refs: list[str] = field(default_factory=list)
     tags: list[str] = field(default_factory=list)
@@ -243,6 +265,7 @@ class Thread:
             "closed_by_reply": self.closed_by_reply,
             "completion_source": self.completion_source,
             "completion_basis": self.completion_basis,
+            "request_body": self.request_body,
             "answered_by_reply": self.answered_by_reply,
             "answer_source": self.answer_source,
             "answer_basis": self.answer_basis,
@@ -297,6 +320,7 @@ class MailLoadResult:
     is_dummy: bool = False
     detail: str | None = None
     audit: dict[str, Any] | None = None
+    flag_changes: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -316,6 +340,47 @@ class CalendarEvent:
     entry_id: str | None = None
     store_id: str | None = None
     local_action: dict[str, Any] | None = None
+    # Outlook の「公開方法」。busy / tentative / free / out_of_office / working_elsewhere。
+    show_as: str = "busy"
+    # Outlook の「分類」。非公開の予定では空。表示は先頭の1つだけ。
+    categories: list[str] = field(default_factory=list)
+
+
+# Outlook の OlBusyStatus に対応する「公開方法」。
+SHOW_AS_VALUES = ("busy", "tentative", "free", "out_of_office", "working_elsewhere")
+
+
+def calendar_show_as(value: Any, tentative: bool) -> str:
+    if isinstance(value, str) and value in SHOW_AS_VALUES:
+        return value
+    return "tentative" if tentative else "busy"
+
+
+def calendar_categories(value: Any) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    out: list[str] = []
+    for item in value:
+        text = str(item or "").strip()[:40]
+        if text and text not in out:
+            out.append(text)
+        if len(out) >= 5:
+            break
+    return out
+
+
+def show_as_from_busy(value: Any) -> str:
+    """BusyStatus を show_as の値にする。読めない値は busy に倒す。"""
+    try:
+        busy = int(value)
+    except (TypeError, ValueError):
+        return "busy"
+    return {
+        0: "free",
+        1: "tentative",
+        3: "out_of_office",
+        4: "working_elsewhere",
+    }.get(busy, "busy")
 
 
 @dataclass

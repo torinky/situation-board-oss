@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 import tempfile
 import unittest
@@ -11,7 +12,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
-from situation_board import calendar_cache, sources  # noqa: E402
+from situation_board import calendar_cache, schedule, sources  # noqa: E402
 from situation_board.build import build_view  # noqa: E402
 from situation_board.config import load_config  # noqa: E402
 from situation_board.models import CalendarEvent, CalendarLoadResult  # noqa: E402
@@ -35,7 +36,9 @@ class CalendarCacheTest(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_refresh_reads_dummy_and_saves_without_private_details(self):
-        data = calendar_cache.refresh(self.config)
+        with mock.patch.object(calendar_cache, "_read", wraps=calendar_cache._read) as read:
+            data = calendar_cache.refresh(self.config)
+        read.assert_not_called()
         self.assertEqual(data["status"], "ok")
         self.assertEqual(len(data["events"]), 20)
         private = [e for e in data["events"] if e.private]
@@ -44,8 +47,75 @@ class CalendarCacheTest(unittest.TestCase):
         self.assertIsNone(private[0].location)
         self.assertTrue(calendar_cache.cache_path(self.config).exists())
         again = calendar_cache.load(self.config)
+        self.assertEqual(data, again)
         self.assertEqual(len(again["events"]), 20)
         self.assertEqual(again["as_of"], data["as_of"])
+
+    def test_worker_show_as_and_categories_reach_schedule_and_cache(self):
+        self.config["sources"]["outlook_calendar"]["mode"] = "live"
+        response = {
+            "ok": True,
+            "as_of": "2026-11-11T09:10:00+09:00",
+            "events": [
+                {"id": "a", "start_at": "2026-11-11T09:30:00+09:00", "end_at": "2026-11-11T10:00:00+09:00",
+                 "show_as": "working_elsewhere", "categories": ["A", "A", "B"]},
+                {"id": "b", "start_at": "2026-11-11T11:00:00+09:00", "end_at": "2026-11-11T12:00:00+09:00",
+                 "private": True, "categories": ["C"]},
+            ],
+        }
+        with (
+            mock.patch.object(sources, "is_windows", return_value=True),
+            mock.patch.object(sources, "_run_worker", return_value=(0, json.dumps(response), "")),
+        ):
+            data = calendar_cache.refresh(self.config)
+        self.assertEqual(data, calendar_cache.load(self.config))
+        self.assertEqual(data["events"][0].categories, ["A", "B"])
+        self.assertEqual(data["events"][1].categories, [])
+        today = schedule.build(self.config, data)["today"]
+        self.assertEqual(today["events"][0]["show_as"], "working_elsewhere")
+        self.assertEqual(today["next_start"], "2026-11-11T11:00:00+09:00")
+
+    def test_show_as_and_categories_survive_the_cache(self):
+        event = CalendarEvent(
+            id="x",
+            start_at="2026-11-11T09:00:00+09:00",
+            end_at="2026-11-11T10:00:00+09:00",
+            subject="顧客先で作業",
+            show_as="working_elsewhere",
+            categories=["顧客", "社内"],
+        )
+        raw = calendar_cache._event_dict(event)
+        again = calendar_cache._event_from(raw)
+        assert again is not None
+        self.assertEqual(again.show_as, "working_elsewhere")
+        self.assertEqual(again.categories, ["顧客", "社内"])
+
+    def test_old_cache_entry_without_show_as_reads_as_busy(self):
+        raw = {
+            "id": "x",
+            "start_at": "2026-11-11T09:00:00+09:00",
+            "end_at": "2026-11-11T10:00:00+09:00",
+            "subject": "A案件 定例",
+        }
+        again = calendar_cache._event_from(raw)
+        assert again is not None
+        self.assertEqual(again.show_as, "busy")
+        self.assertEqual(again.categories, [])
+
+    def test_private_cache_entry_drops_categories(self):
+        event = CalendarEvent(
+            id="x",
+            start_at="2026-11-11T09:00:00+09:00",
+            end_at="2026-11-11T10:00:00+09:00",
+            subject="予定あり",
+            private=True,
+            categories=["顧客"],
+        )
+        raw = calendar_cache._event_dict(event)
+        self.assertEqual(raw["categories"], [])
+        again = calendar_cache._event_from(raw)
+        assert again is not None
+        self.assertEqual(again.categories, [])
 
     def test_build_refreshes_calendar_when_enabled(self):
         view = build_view(self.config, force_dummy=True, skip_ai=True, summaries=False)
@@ -65,19 +135,32 @@ class CalendarCacheTest(unittest.TestCase):
     def test_failure_keeps_previous_snapshot(self):
         first = calendar_cache.refresh(self.config)
         self.assertEqual(first["status"], "ok")
-        with mock.patch.object(
-            sources, "load_calendar", side_effect=sources.SourceError("com_timeout")
+        with (
+            mock.patch.object(sources, "load_calendar", side_effect=sources.SourceError("com_timeout")),
+            mock.patch.object(calendar_cache, "_read", wraps=calendar_cache._read) as read,
         ):
             data = calendar_cache.refresh(self.config)
+        read.assert_called_once()
         self.assertEqual(data["status"], "failed")
         self.assertEqual(data["error"], "com_timeout")
         self.assertTrue(data["stale"])
         self.assertEqual(len(data["events"]), 20)
         self.assertEqual(data["as_of"], first["as_of"])
 
+    def test_failed_save_uses_last_persisted_snapshot(self):
+        first = calendar_cache.refresh(self.config)
+        empty = CalendarLoadResult(events=[], as_of="2026-11-12T12:00:00+09:00")
+        with (
+            mock.patch.object(sources, "load_calendar", return_value=empty),
+            mock.patch.object(calendar_cache, "_write", side_effect=OSError),
+        ):
+            self.assertEqual(calendar_cache.refresh(self.config), first)
+
     def test_disabled_does_not_read_or_save(self):
         self.config["sources"]["outlook_calendar"]["enabled"] = False
-        data = calendar_cache.refresh(self.config)
+        with mock.patch.object(calendar_cache, "_read") as read:
+            data = calendar_cache.refresh(self.config)
+        read.assert_not_called()
         self.assertEqual(data["status"], "disabled")
         self.assertFalse(calendar_cache.cache_path(self.config).exists())
 

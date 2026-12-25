@@ -2,8 +2,8 @@
 status: active
 type: guide
 owner: torinky
-updated: 2026-12-11
-applies_to: v0.1.52
+updated: 2026-12-25
+applies_to: v0.1.93
 supersedes: []
 superseded_by: null
 ---
@@ -13,6 +13,8 @@ superseded_by: null
 > 対象: Windows のエアギャップ先クライアント（標準ユーザー、Office Classic、Copilot なし）
 > 配布物の作り方は [release.md](release.md) を正本とする。
 
+**0.1.85 以前からの移行、または更新後に画面が戻らない場合**　0.1.86 以降でも自動更新だけを続けた環境では旧ツールが残る。　ボードを閉じ、0.1.93 の ZIP を空のフォルダーに展開する。`setup.cmd` を一度実行し、再起動に必要なツールを更新する。既存の設定とデータは残す。
+
 ## 1. 目的
 
 SituationBoard を、インターネットにつながっていない Windows クライアントへ持ち込み、管理者権限なしで動かす。
@@ -20,7 +22,7 @@ SituationBoard を、インターネットにつながっていない Windows �
 
 - 2種類の zip を共有フォルダに置く。
 - 管理者権限を使わず、導入先でダウンロードしない。
-- `manifest.json` の SHA-256 を展開前に照合する。
+- ZIP の SHA-256 を、展開前に対応する `.sha256` と照合する。
 - 導入先の `site` と `data` は更新で消さない。
 - 不具合のときはログ zip を持ち帰る。zip には `airgap-setup.json`、`airgap-latest.json`、`airgap-history.jsonl` が入る。
 
@@ -34,9 +36,19 @@ SituationBoard を、インターネットにつながっていない Windows �
 | `latest.json` | 版数、2つの zip、SHA-256、サイズ、事前検査の結果 |
 
 `latest.json` は共有フォルダの更新確認に使う。
-v0.1 では自動更新しないため、人が `latest.json` を見て新しい zip を選ぶ。
+「設定」の「更新」から版を確認する。更新は本人が確認して開始する。
 
-どちらを渡すかは、次の1点で決める。
+共通キットと一緒に配るときは、先に共通キットの導入を済ませる。
+新規端末で共通キットの `standalone` を使う場合、SituationBoard は `client-setup` を選ぶ。
+共通キットの前提がすべてそろった端末では両方とも `client-setup` を選べる。
+共通キットを使わず Python もない端末では SituationBoard の `standalone` だけを使う。
+2つの `standalone` を重ねて導入しない。
+
+共通キット 33 以降がある端末では、どちらの版もキットの Python を共用する。
+入口は `%EDGEAI_HOME%\edgeai-common-v1\python-path.txt` である。
+
+`EDGEAI_HOME` を変更した場合は、その直下の `bin\python\python\python.exe` と pywin32 を確認する。
+既定の配置は次の表を使う。
 
 | 確認 | 渡すもの |
 |---|---|
@@ -227,7 +239,10 @@ standalone を展開したフォルダへ client-setup を重ねて展開して�
 3. standalone は `runtime-manifest.json` で runtime の全ファイルも照合する。
 4. 不一致、欠落、パス脱出があれば、1ファイルも複写せずに止まる。
 5. `%LOCALAPPDATA%\SituationBoard\releases\<版数>\app` へ複写する。
-6. standalone は `runtime\bin\python` を `%LOCALAPPDATA%\EdgeAI\bin\python` へ複写する。
+6. 共通キットの `%EDGEAI_HOME%\edgeai-common-v1\python-path.txt` が指す Python を使えるときは、それを共用する。
+   共用する Python には何も書かず、`.pyc` は `%LOCALAPPDATA%\SituationBoard\pycache` に置く。`--force` でも置き換えない。
+   使えないときは次へ進む。
+   standalone は `runtime\bin\python` を `%LOCALAPPDATA%\EdgeAI\bin\python` へ複写する。
    既に `%LOCALAPPDATA%\EdgeAI\bin\python\python\python.exe` があれば複写せず再利用する。
    `%LOCALAPPDATA%\SituationBoard\runtime` には置かない。
    再利用する Python は、win32com を読み込め、3.10 以上であることを確かめる。
@@ -263,6 +278,7 @@ Package: standalone - Python bundled
 
 既存の Python を使うときは `Python: 既存の 3.14.7 を再利用します（複写なし、pywin32 311）` と出る。
 client-setup では `Python: 共有の 3.14.7 を再利用します（複写なし）` と出る。
+共通キットの Python を使うときは `Python: 共通キットの 3.14.11 を共用します（複写なし、pywin32 311）` と出る。
 配布種別と Python の扱いは、この行で見分ける。
 
 環境確認が時間切れでも、ダミー表示の作成は続行する。
@@ -320,7 +336,7 @@ SituationBoard 0.1.55 を導入しました。
 環境変数は、`launcher.cmd` と `verify.cmd` が `setlocal` の中で設定する。
 ユーザー環境変数とマシン環境変数は変更しない。
 `EDGEAI_HOME` は両方の版で使う。
-standalone も `%EDGEAI_HOME%\bin\python\python\python.exe` を使う。
+共通キットの Python が使えないときは、standalone も `%EDGEAI_HOME%\bin\python\python\python.exe` を使う。
 client-setup を後から入れても、Python は同じ場所の1つだけになる。
 
 ## 7. Phase 4: 起動と受入
@@ -367,6 +383,9 @@ client-setup を後から入れても、Python は同じ場所の1つだけに�
 4. その zip を持ち帰る。
 
 `verify.cmd` でも、環境確認、ダミー描画、ログ作成をまとめて実行できる。
+入力を待たずに終了し、`data\view.json` は書き換えない。
+アプリを閉じたあとに `verify.cmd` を実行すると、終了時の後始末を記録した `launcher_exit` を含む zip を作れる。
+画面の `ログ` から作った zip は閉じる前の内容なので、終了時の確認には閉じたあとの zip を使う。
 
 ```bat
 %LOCALAPPDATA%\SituationBoard\verify.cmd
@@ -398,7 +417,7 @@ client-setup を後から入れても、Python は同じ場所の1つだけに�
 5. 新しいバージョンの画面が開く。開かないときは `SituationBoard.cmd` で開き直す。
 
 更新の確認と失敗の記録は `update.cmd` と同じである。
-失敗したときは、前の版に戻して起動し直す。
+新版に切り替わった後で画面だけが開かないときは、`SituationBoard.cmd` で起動する。新版が動かない場合は `rollback.cmd` で前の版に戻す。
 更新の間、メールと要約は読み直さない。
 
 明滅は「後で」または「このバージョンをスキップ」を選ぶまで続く。
@@ -531,6 +550,7 @@ API キーは `site\config.json` に複写しない。
 - [ ] `current.txt` が導入した版になった
 - [ ] 起動中に `update.cmd` を実行すると、古い版が止まり、新しい版が起動した
 - [ ] `logs\lifecycle-history.jsonl` に、版と停止方法だけが残った
+- [ ] `logs\lifecycle-history.jsonl` の最後の `launcher_exit` が `cleanup_ok: true` で、`instance_present`、`instance_lock_present`、`shutdown_request_present`、`launcher_lock_present` がすべて `false` だった
 - [ ] `site\config.json` ができた
 - [ ] `update-manifest.txt` を置いた場合、`update.manifest` が設定され、ログに値が出ていない
 - [ ] `runtime.json` の `source` が `client-setup` または `bundled` になった
@@ -559,7 +579,7 @@ API キーは `site\config.json` に複写しない。
 
 ## 14. 制約と未確認
 
-- v0.1 は自動更新しない。共有フォルダの新しい zip を人が選ぶ。
+- 新版への切り替えは「更新して再起動」または手動の更新手順で開始する。
 - 自己更新、署名検証、差分更新は未実装である。
 - 実機の Outlook COM はメールと予定の読み取りで、AI エンドポイントは分類と要約で、動作を確認した。MCP は対象サーバが無く、未確認のままである。
 - Linux では Windows 系のチェックを `SKIP` として記録する。

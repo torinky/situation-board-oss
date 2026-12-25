@@ -60,6 +60,8 @@ class UpdateApiTest(unittest.TestCase):
         self.config = load_config(ROOT / "config" / "config.example.json", root=ROOT)
         self.config["app"]["data_dir"] = str(self.home / "data")
         self.config["sources"]["outlook"]["mode"] = "dummy"
+        # 更新 API のテストでは外部の AI 接続先を呼ばない。
+        self.config["ai"]["enabled"] = False
         self.config["update"] = {
             "enabled": True,
             "manifest": str(self.manifest),
@@ -199,6 +201,12 @@ class UpdateApiTest(unittest.TestCase):
             self.assertEqual(second_code, 409)
             self.assertEqual(second["error"], "already_started")
             self.assertEqual(popen.call_count, 1)
+            command = popen.call_args.args[0]
+            self.assertIsInstance(command, str)
+            self.assertTrue(command.startswith('cmd /c ""'))
+            self.assertTrue(command.endswith('update.cmd" --yes"'))
+            flags = popen.call_args.kwargs["creationflags"]
+            self.assertTrue(flags & server.CREATE_BREAKAWAY_FROM_JOB)
 
     def test_apply_rejects_when_no_new_version(self):
         self.manifest.write_text(json.dumps(latest(version="0.1.77")), encoding="utf-8")

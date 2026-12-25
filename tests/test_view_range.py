@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from datetime import datetime, timedelta, timezone
 import unittest
 from pathlib import Path
 
@@ -39,6 +40,40 @@ class ViewRangeTest(unittest.TestCase):
             "counts": {"threads": 3, "new": 1, "act": 1, "wait": 1, "read": 1, "unknown": 0},
             "meta": {"display": {"summaries_days": 7}},
         }
+
+    def test_calendar_days_include_midnight_exclude_future_and_avoid_double_count(self):
+        from situation_board import triage
+        from situation_board.build import _recent_threads
+        from types import SimpleNamespace
+
+        for end in (datetime.fromisoformat("2028-03-01T10:00:00+09:00"),
+                    datetime.fromisoformat("2027-01-01T00:00:00+09:00")):
+            for days in RANGE_OPTIONS:
+                with self.subTest(days=days, end=end):
+                    start = end.replace(hour=0) - timedelta(days=days - 1)
+                    rows = [thread("before", (start - timedelta(seconds=1)).isoformat()),
+                            thread("first", start.astimezone(timezone.utc).isoformat()),
+                            thread("last", end.isoformat()),
+                            thread("future", (end + timedelta(seconds=1)).isoformat()),
+                            dict(thread("previous", ""), elapsed_days=days)]
+                    rows[1].update(new=False, updated=True, changed=True)
+                    source = {"as_of": end.isoformat(), "threads": rows}
+                    view = filter_view(source, days)
+                    self.assertEqual([row["id"] for row in view["threads"]], ["first", "last"])
+                    self.assertEqual(view["period"]["start"], start.isoformat())
+                    self.assertEqual(view["scope"]["label"], "今日" if days == 1 else f"{days}日")
+                    self.assertEqual((view["counts"]["new"], view["counts"]["updated"]), (0, 1))
+                    picked = _recent_threads([SimpleNamespace(elapsed_days=None, **r) if "elapsed_days" not in r
+                                              else SimpleNamespace(**r) for r in rows], end.isoformat(), days)
+                    self.assertEqual([row.id for row in picked], ["first", "last"])
+                    self.assertEqual(triage.thread_counts(rows)["new"], 0)
+
+    def test_naive_last_at_uses_snapshot_zone_and_rows_are_independent(self):
+        self.view["threads"][0]["last_at"] = "2026-11-14T00:00:00"
+        result = filter_view(self.view, 1)
+        self.assertEqual(result["counts"]["threads"], 1)
+        result["threads"][0]["hidden"] = True
+        self.assertNotIn("hidden", self.view["threads"][0])
 
     def test_filters_threads_splits_and_counts(self):
         result = filter_view(self.view, 7)

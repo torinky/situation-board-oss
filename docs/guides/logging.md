@@ -2,8 +2,8 @@
 status: active
 type: guide
 owner: torinky
-updated: 2026-12-05
-applies_to: v0.1.50
+updated: 2026-12-23
+applies_to: next
 supersedes: []
 superseded_by: null
 ---
@@ -87,7 +87,7 @@ PYTHONPATH=src python3 -m situation_board doctor
 - `usage.json` の `startup`、`refresh`、`doctor`、`open_mail`、`logs_bundle`。使われている機能。
 - `usage.json` と `events.jsonl` の件数。ずれたら `usage_write_failed` を探す。
 - `events.jsonl` の `lock_wait`。状態ロックとビルドロックの待ちが1秒以上なら残る。
-- `events.jsonl` の `browser`。`fetch` と `Promise` の有無。古いブラウザで操作が止まったときの手掛かりになる。
+- `events.jsonl` の `browser`。`fetch` と `Promise` の有無。古いブラウザで操作が止まったときの手掛かりになる。`reduced_motion` は OS のアニメーション効果が無効かどうかを示す。
 - `events.jsonl` の `client_error`。画面の未捕捉例外。操作が無反応なときの手掛かりになる。
 - `events.jsonl` の `open_event`。予定を開く操作の成否と理由コード。
 - `events.jsonl` の `settings_apply`。設定の適用結果、分類が変わったか、要約の再作成、一致方式の件数。
@@ -114,7 +114,7 @@ PYTHONPATH=src python3 -m situation_board doctor
 3. `last-run.json` の `ai.logical_calls`、`attempts`、`finish_reasons`。切れと再試行を分ける。
 4. `last-run.json` の `stages`。どの段階が遅いか。
 5. `usage.json` と `events.jsonl` の差。操作回数が落ちていないか。
-6. `app.log` の警告とエラー。INFO のアクセスログだけを追わない。
+6. `app.log` の警告とエラーの件数。自由文の確認は端末内に限る。
 
 ## 6. プライバシー
 
@@ -125,6 +125,7 @@ PYTHONPATH=src python3 -m situation_board doctor
 - `ai-cache.json` は AI の応答を含むため、バンドルに入れない。
 - `install-history.jsonl` は実パスとユーザー名を含みやすいため、バンドルに入れない。
 - 持ち帰りは `logs/bundles/*.zip` だけを渡す。`logs/` を丸ごと共有しない。
+- 終了時の後始末も含めて持ち帰るときは、アプリを閉じたあとに `verify.cmd` を実行して zip を作る。
 - `error.txt` は利用者が確認用に置くもので、アプリのバンドル対象にしない。
 
 ## 7. 持ち帰り後の issue スイープ
@@ -135,8 +136,9 @@ PYTHONPATH=src python3 -m situation_board doctor
 python3 scripts/log_sweep.py <持ち帰り.zip> --format json --out logs/sweep-YYYYMMDD.json
 ```
 
-- 読むのは、`manifest.json`、`events.jsonl`、`airgap-*.json*`、`outlook-diagnostics.jsonl`、`last-run.json`、`run-history.jsonl`、`doctor-latest.json` だけ。
+- 読むのは、`manifest.json`、`events.jsonl`、`airgap-*.json*`、`lifecycle-history.jsonl`、`outlook-diagnostics.jsonl`、`last-run.json`、`run-history.jsonl`、`doctor-latest.json` だけ。
 - 出すのは、件数、真偽値、理由コード、版数、日付だけ。件名、本文、アドレス、URL、実パスは出さない。
+- `signals.lifecycle` には、最後の `launcher_exit` の `cleanup_ok`、`child_exited`、`orphan_replaced`、残存物の真偽値と、`clean_runs`、`leftover_runs`、`stale_instance_runs` が出る。`candidates` に #153 の確認候補が入る。
 - `candidates` は issue の候補であり、断定ではない。受け入れ条件を `gh issue view` で読み直す。
 - issue の追加とクローズは `.claude/skills/log-issue-sweep/` の手順で行い、書き込みは `issue-sync` に従う。
 - 閉じる前に証拠コメントを付け、利用者の同意を一度得る。テスト通過を実機確認と呼ばない。
@@ -149,3 +151,10 @@ python3 scripts/log_sweep.py <持ち帰り.zip> --format json --out logs/sweep-Y
 - 試用の感想はログではなく、別の短いフォームで集める。
 - ラベル付き評価を始めるときは、`logs/labels.jsonl` に匿名 ID と正解だけを置き、件名と本文を入れない。
 - ログの自動削除、暗号化、共有フォルダへの自動送信は v0.1 では行わない。
+
+## 操作の結果を確認する
+
+「設定」から「ログと環境」を開き、「持ち帰り用ログを開く」を選ぶ。
+activity.txt は起動別の集計、activity.jsonl は操作の順序を示す。
+実際に検索した回数と結果を再利用した回数を分けて読む。
+異なる操作が重なる場合は、各処理の完了順に記録される。

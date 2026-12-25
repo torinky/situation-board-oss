@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import prompt_settings
+from . import llm_gate, prompt_settings
 from .ai_budget import (
     ContextOverflow,
     clamp_max_tokens,
@@ -37,6 +37,17 @@ from .ai_tune import active_profile, remember_token_factor
 from .config import app_data_dir
 
 EXPECT_KEYS: dict[str, set[str]] = prompt_settings.REQUIRED_KEYS
+
+# 1リクエストで送る入力トークンの目安。モデルの窓が大きくても、ここで区切る。
+# 0 を明示すると、そのタスクの上乗せ上限を無効にする（窓の上限だけを使う）。
+DEFAULT_INPUT_CAPS: dict[str, int] = {
+    "classify": 6000,
+    "daily": 5000,
+    "weekly": 8000,
+    "split": 5000,
+    "split_action": 4000,
+    "split_chain": 5000,
+}
 
 
 @dataclass
@@ -233,6 +244,34 @@ def _is_overflow(detail: str) -> bool:
     )
 
 
+def _cacheable_split(task: str, request: Any, data: Any) -> bool:
+    """分割の応答は再利用できる形だけ残す。根拠の検証は利用時にも行う。"""
+    if not isinstance(request, dict) or not isinstance(data, dict):
+        return False
+    if task == "split_chain":
+        units = data.get("units")
+        if not isinstance(data.get("chain_completed"), bool) or not isinstance(units, list):
+            return False
+        # チェーンの応答では判断できない話題を省略できる。
+        sent = {
+            str(unit["unit_id"]) for unit in request.get("units") or []
+            if isinstance(unit, dict) and unit.get("unit_id")
+        }
+        return all(isinstance(unit, dict) and str(unit.get("unit_id")) in sent for unit in units)
+    items = request.get("items")
+    if not isinstance(items, list):  # split-action-v1
+        return isinstance(data.get("action_needed"), bool)
+    results = data.get("results")
+    if not isinstance(results, list) or len(results) != len(items):
+        return False
+    expected = {str(item["item_id"]) for item in items if isinstance(item, dict) and item.get("item_id")}
+    received = {
+        str(item.get("item_id")) for item in results
+        if isinstance(item, dict) and isinstance(item.get("action_needed"), bool)
+    }
+    return len(expected) == len(items) and received == expected
+
+
 class AICache:
     """ローカルだけの小さな応答キャッシュ。本文を含むため共有しない。"""
 
@@ -318,6 +357,11 @@ class LLMClient:
         self.confidence_total = 0.0
         self.max_tokens_sent = 0
         self.prompt_estimate_max = 0
+        self.overloaded = False
+        self.diagnostics: dict[str, list[dict[str, Any]]] = {
+            "rejections": [],
+            "summary_plans": [],
+        }
         self._factor_saved = False
 
     def enabled(self) -> bool:
@@ -337,9 +381,9 @@ class LLMClient:
             return self.prompt_parts(task).version
         except (OSError, ValueError):
             defaults = {
-                "classify": "classify-v7",
+                "classify": "classify-v8",
                 "split": "split-v1",
-                "split_action": "split-action-v1",
+                "split_action": "split-action-v2",
                 "split_chain": "split-chain-v1",
                 "daily": "daily-v7",
                 "weekly": "weekly-v8",
@@ -360,12 +404,93 @@ class LLMClient:
         if reason and reason not in self.fallback_reasons:
             self.fallback_reasons.append(reason)
 
+    def _diagnostic(self, bucket: str, entry: dict[str, Any], *, limit: int = 16) -> None:
+        """本文を含めない数値・理由コードだけの診断を直近 limit 件だけ残す。"""
+        items = self.diagnostics.setdefault(bucket, [])
+        items.append(entry)
+        if len(items) > limit:
+            del items[: len(items) - limit]
+
+    def note_summary_plan(
+        self,
+        task: str,
+        *,
+        plan_index: int,
+        plan_count: int,
+        thread_count: int,
+        case_count: int,
+        day_count: int,
+        excerpt_chars: int,
+        day_mode: Any,
+        days_keep: int | None,
+        has_schedule: bool,
+        estimate: int,
+        target: int,
+        budget: int | None,
+        max_tokens: int,
+        ok: bool,
+        error: str | None = None,
+        prompt_tokens: int = 0,
+        completion_tokens: int = 0,
+    ) -> None:
+        mode = day_mode if isinstance(day_mode, list) else list(day_mode) if isinstance(day_mode, tuple) else None
+        self._diagnostic(
+            "summary_plans",
+            {
+                "task": task,
+                "plan_index": int(plan_index),
+                "plan_count": int(plan_count),
+                "thread_count": int(thread_count),
+                "case_count": int(case_count),
+                "day_count": int(day_count),
+                "excerpt_chars": int(excerpt_chars),
+                "day_mode": mode,
+                "days_keep": days_keep,
+                "has_schedule": bool(has_schedule),
+                "estimate": int(estimate),
+                "target": int(target),
+                "budget": budget,
+                "max_tokens": int(max_tokens),
+                "input_cap": self.input_token_cap(task),
+                "context_window": self.context_window or None,
+                "margin": self.margin,
+                "ok": bool(ok),
+                "error": error,
+                "prompt_tokens": int(prompt_tokens),
+                "completion_tokens": int(completion_tokens),
+            },
+        )
+
+    def _note_rejection(
+        self,
+        task: str,
+        reason: str,
+        *,
+        prompt_tokens: int,
+        max_tokens: int,
+        input_cap: int | None,
+    ) -> None:
+        self._diagnostic(
+            "rejections",
+            {
+                "task": task,
+                "reason": reason,
+                "prompt_est": int(prompt_tokens),
+                "input_cap": input_cap,
+                "context_window": self.context_window or None,
+                "margin": self.margin,
+                "max_tokens": int(max_tokens),
+                "token_factor": round(self.token_factor, 3),
+            },
+        )
+
     def _task(self, task: str) -> dict[str, int]:
         return self.tasks.setdefault(
             task,
             {
                 "logical_calls": 0,
                 "attempts": 0,
+                "cache_hits": 0,
                 "success": 0,
                 "failure": 0,
                 "truncated_retries": 0,
@@ -386,6 +511,34 @@ class LLMClient:
         if self.context_window <= 0:
             return None
         return max(256, self.context_window - self.margin - int(max_tokens))
+
+    def input_token_cap(self, task: str) -> int | None:
+        """そのタスクで1リクエストに含める system + 入力の上限。0 は無効。"""
+        key = f"max_input_tokens_{task}"
+        raw = self.cfg.get(key, DEFAULT_INPUT_CAPS.get(task, 0))
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            value = DEFAULT_INPUT_CAPS.get(task, 0)
+        return value if value > 0 else None
+
+    def payload_budget(self, task: str, max_tokens: int, *, reserve: int = 64) -> int | None:
+        """system と応答拡張の余白を除いた、入力 JSON に使えるトークン数。
+
+        設定の入力上限と、モデルのコンテキスト窓の両方を満たす小さい方を返す。
+        どちらも無いときは None。
+        """
+        system = self.system_tokens(task) + max(0, int(reserve))
+        limits: list[int] = []
+        cap = self.input_token_cap(task)
+        if cap is not None:
+            limits.append(cap - system)
+        window = self.prompt_budget(max_tokens)
+        if window is not None:
+            limits.append(window - system)
+        if not limits:
+            return None
+        return max(64, min(limits))
 
     def estimate_json(self, value: Any) -> int:
         return max(1, int(estimate_json_tokens(value) * self.token_factor))
@@ -426,13 +579,29 @@ class LLMClient:
         if key:
             headers["Authorization"] = f"Bearer {key}"
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        last: Exception | None = None
+
+        def number(name: str, default: float) -> float:
+            try:
+                return max(0.0, float(self.cfg.get(name, default)))
+            except (TypeError, ValueError):
+                return default
+
         retry = max(0, int(self.cfg.get("retry") or 0))
+        backoff_base = number("retry_backoff_seconds", 1.0)
+        backoff_jitter = number("retry_jitter_seconds", 0.5)
+        max_wait = number("retry_after_max_seconds", 60.0)
+        overload_pause = number("overload_pause_seconds", 30.0)
+        last: Exception | None = None
         for attempt in range(retry + 1):
+            # 直前に 429 や 5xx があったときは、プロセス全体で待ってから送る。
+            if not llm_gate.wait(max_wait):
+                last = RuntimeError("cooldown")
+                break
             try:
                 request = urllib.request.Request(url, data=body, headers=headers, method="POST")
-                with urllib.request.urlopen(request, timeout=self.timeout) as response:
-                    text = response.read().decode("utf-8", errors="replace")
+                with llm_gate.slot():
+                    with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                        text = response.read().decode("utf-8", errors="replace")
                 value = json.loads(text) if text else {}
                 return value if isinstance(value, dict) else {}, text
             except urllib.error.HTTPError as exc:
@@ -444,15 +613,42 @@ class LLMClient:
                 last = LLMHTTPError(exc.code, detail)
                 if exc.code < 500 and exc.code != 429:
                     break
+                headers_obj = getattr(exc, "headers", None)
+                retry_after = llm_gate.parse_retry_after(
+                    headers_obj.get("Retry-After") if headers_obj is not None else None
+                )
+                delay = retry_after
+                if delay is None:
+                    delay = llm_gate.backoff_delay(
+                        attempt,
+                        base=backoff_base,
+                        jitter=backoff_jitter,
+                        max_seconds=max_wait,
+                    )
+                delay = min(max_wait, max(0.0, float(delay)))
+                if attempt < retry:
+                    llm_gate.pause(delay, reason=f"http_{exc.code}")
+                    continue
+                llm_gate.pause(min(overload_pause, max_wait), reason=f"http_{exc.code}")
+                break
             except Exception as exc:  # noqa: BLE001 - 呼び出し側で分類する
                 last = exc
-            if attempt < retry:
-                time.sleep(0.4)
+                if attempt < retry:
+                    time.sleep(
+                        llm_gate.backoff_delay(
+                            attempt,
+                            base=backoff_base,
+                            jitter=backoff_jitter,
+                            max_seconds=max_wait,
+                        )
+                    )
+                    continue
+                break
         if isinstance(last, LLMHTTPError):
             raise last
         if isinstance(last, (TimeoutError, socket.timeout)) or "timed out" in str(last).lower():
             raise RuntimeError("timeout")
-        raise RuntimeError(type(last).__name__ if last else "request_failed")
+        raise RuntimeError(str(last) if isinstance(last, RuntimeError) else (type(last).__name__ if last else "request_failed"))
 
     def _payload(self, system: str, input_value: Any, max_tokens: int) -> dict[str, Any]:
         system_text = system
@@ -553,6 +749,11 @@ class LLMClient:
         self.logical_calls += 1
         task_stats = self._task(task)
         task_stats["logical_calls"] += 1
+        if self.overloaded:
+            self.failures += 1
+            self._task_failure(task)
+            self.fallback("overloaded")
+            return LLMCall(False, error="overloaded")
         try:
             parts = self.prompt_parts(task)
             version = parts.version
@@ -573,15 +774,30 @@ class LLMClient:
             },
         ]
         prompt_tokens = self._estimate_prompt(messages)
+        input_cap = self.input_token_cap(task)
+        if input_cap is not None and prompt_tokens > input_cap:
+            self._note_rejection(
+                task, "input_cap", prompt_tokens=prompt_tokens, max_tokens=max_tokens, input_cap=input_cap
+            )
+            self.failures += 1
+            self._task_failure(task)
+            self.fallback("prompt_too_long")
+            return LLMCall(False, error="prompt_too_long", latency_ms=int((time.perf_counter() - started) * 1000))
         try:
             effective = clamp_max_tokens(self.context_window, prompt_tokens, max_tokens, self.margin)
         except ContextOverflow:
+            self._note_rejection(
+                task, "context_overflow", prompt_tokens=prompt_tokens, max_tokens=max_tokens, input_cap=input_cap
+            )
             self.failures += 1
             self._task_failure(task)
             self.fallback("prompt_too_long")
             return LLMCall(False, error="prompt_too_long", latency_ms=int((time.perf_counter() - started) * 1000))
 
         payload = self._payload(system, input_value, effective)
+        if (task in {"ticket_delta", "ticket_comment"} and self.cfg.get("no_think") is True
+                and self.cfg.get("reasoning_effort") == "none"):
+            payload["reasoning_effort"] = "none"
         self.prompt_estimate_max = max(self.prompt_estimate_max, prompt_tokens)
         self.max_tokens_sent = effective
         cache_key = hashlib.sha256(
@@ -597,12 +813,15 @@ class LLMClient:
                 sort_keys=True,
             ).encode("utf-8")
         ).hexdigest()
-        cached = self.cache.get(cache_key)
-        if cached is not None:
+        ephemeral = task in {"ticket_offer", "ticket_compare", "ticket_comment", "ticket_delta"}
+        cached = None if ephemeral else self.cache.get(cache_key)
+        split_task = task in {"split_chain", "split_action"}
+        if cached is not None and (not split_task or _cacheable_split(task, input_value, cached)):
             self.calls += 1
             self.successes += 1
             self.cache_hits += 1
             task_stats["attempts"] += 1
+            task_stats["cache_hits"] += 1
             task_stats["success"] += 1
             return LLMCall(True, data=cached, cached=True, latency_ms=0)
 
@@ -615,12 +834,13 @@ class LLMClient:
             try:
                 response, raw = self._post(payload)
             except LLMHTTPError as exc:
+                if exc.code == 429 or exc.code >= 500:
+                    self.overloaded = True
                 if 0 < thinking_retries < 2:
                     payload, effective = self._thinking_off_payload(
                         payload, thinking_retries, prompt_tokens, effective
                     )
                     thinking_retries += 1
-                    cache_key = None
                     continue
                 self.failures += 1
                 self._task_failure(task)
@@ -634,7 +854,6 @@ class LLMClient:
                         payload, thinking_retries, prompt_tokens, effective
                     )
                     thinking_retries += 1
-                    cache_key = None
                     continue
                 self.failures += 1
                 self._task_failure(task)
@@ -667,7 +886,6 @@ class LLMClient:
                         payload, thinking_retries, prompt_tokens, effective
                     )
                     thinking_retries += 1
-                    cache_key = None
                     continue
                 if not continuation_tried:
                     continuation = self._continuation_payload(payload, reasoning, prompt_tokens)
@@ -675,7 +893,6 @@ class LLMClient:
                         payload, effective = continuation
                         continuation_tried = True
                         self.continuations += 1
-                        cache_key = None
                         continue
                 self.failures += 1
                 self._task_failure(task)
@@ -693,7 +910,8 @@ class LLMClient:
                 )
 
             try:
-                data = extract_json(content, EXPECT_KEYS.get(task))
+                expected = set(prompt_settings.required_keys(task, version))
+                data = extract_json(content, expected)
             except Exception:  # noqa: BLE001
                 data = None
 
@@ -705,7 +923,12 @@ class LLMClient:
                 truncated = finish == "length"
                 if truncated:
                     self.truncated += 1
-                if cache_key:
+                # 分割では思考を切って得た回答も元の入力で引けるようにする。
+                # 思考文を会話に足した応答は元の入力だけでは再現できない。
+                cacheable = not thinking_retries
+                if split_task:
+                    cacheable = not continuation_tried and not truncated and _cacheable_split(task, input_value, data)
+                if cacheable and not ephemeral:
                     self.cache.put(cache_key, data)
                 return LLMCall(
                     True,
@@ -783,4 +1006,5 @@ class LLMClient:
             "truncated_retries": self.truncated_retries,
             "reasoning_only": self.reasoning_only,
             "continuations": self.continuations,
+            "diagnostics": copy.deepcopy(self.diagnostics),
         }

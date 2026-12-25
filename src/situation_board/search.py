@@ -2,8 +2,9 @@
 
 索引に入れるのは件名、抜粋、送信者、分類、フォルダ、チケット、期限などの
 メタデータだけ。メール本文の全文は保存しない。
-対象はメール（完了・非表示を含む）、BRIEF、WEEK、分割候補、予定。
-FTS5 が使えない環境では `LIKE` に落とし、2文字以下の語も `LIKE` で補う。
+対象はメール（完了・非表示を含む）、BRIEF、WEEK、分割候補、予定、取得済みの課題。
+FTS5 が使えない環境では `LIKE` に落とす。2文字以下の語は、
+1文字ずつをトークンにした補助索引で中央一致を調べ、本文全体の `LIKE` を避ける。
 """
 
 from __future__ import annotations
@@ -18,14 +19,14 @@ from typing import Any, Iterable
 
 from .config import app_data_dir
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 DEFAULT_LIMIT = 20
 MAX_LIMIT = 50
 # 画面側の絞り込みに渡す一致キーの上限。超えたら keys_truncated を立てる。
 MAX_KEYS = 5000
 
-# パネルの種類。`hidden` は種類ではなく、完了・非表示を含めるかの指定に使う。
-SEARCH_KINDS = ("mail", "brief", "weekly", "split", "schedule")
+# 索引の種類。通常メールと完了・非表示はどちらも mail に保存する。
+SEARCH_KINDS = ("mail", "brief", "weekly", "split", "schedule", "issue")
 
 # API と UI が使う項目名。列名も同じにして、matched をそのまま返す。
 SEARCH_FIELDS = ("subject", "excerpt", "sender", "folder", "category", "ticket", "due")
@@ -299,6 +300,14 @@ def _document_rows(view: Any) -> dict[str, dict[str, Any]]:
         if key and key not in rows:
             rows[key] = row
 
+    for key, issue in view.get("_issues", {}).items():
+        fields = (issue.get("excerpt"), _joined(issue.get("notes")), _joined(issue.get("attachments")))
+        stamp = issue.get("stamp")
+        add(_row("issue", "issue:" + key, subject=issue["title"], excerpt=" ".join(filter(None, fields)),
+                 folder=issue["project"], category=issue.get("state"), ticket=issue["ref"],
+                 sender=issue.get("owner"), due=issue.get("due"),
+                 at=datetime.fromtimestamp(stamp, timezone.utc).isoformat() if stamp is not None else ""))
+
     threads = view.get("threads")
     if isinstance(threads, list):
         for thread in threads:
@@ -323,6 +332,16 @@ def _document_rows(view: Any) -> dict[str, dict[str, Any]]:
     return rows
 
 
+def revision(view: dict[str, Any]) -> str:
+    """検索対象と保管庫の重複判定だけを識別する。時計や表示期間を含めない。"""
+    membership = [
+        (thread.get("id"), [m.get("id") for m in thread.get("messages") or [] if isinstance(m, dict)])
+        for thread in view.get("threads") or [] if isinstance(thread, dict)
+    ]
+    encoded = json.dumps([_document_rows(view), membership], sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
 def _content_hash(row: dict[str, Any]) -> str:
     payload = {field: row[field] for field in _INDEXED_FIELDS}
     raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
@@ -337,22 +356,50 @@ def _connect(path: Path) -> sqlite3.Connection:
     return conn
 
 
-def _fts_sql(conn: sqlite3.Connection) -> str | None:
+def _fts_sql(conn: sqlite3.Connection, name: str = "search_fts") -> str | None:
     row = conn.execute(
-        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'search_fts'"
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
+        (name,),
     ).fetchone()
     if row is None:
         return None
     return _text(row["sql"])
 
 
-def _fts_usable(conn: sqlite3.Connection) -> bool:
-    """既存の search_fts がこの SQLite で実際に検索できるかを確かめる。"""
+def _fts_usable(conn: sqlite3.Connection, name: str = "search_fts") -> bool:
+    """既存の FTS 表がこの SQLite で実際に検索できるかを確かめる。"""
     try:
         conn.execute(
-            "SELECT count(*) FROM search_fts WHERE search_fts MATCH ?",
+            f"SELECT count(*) FROM {name} WHERE {name} MATCH ?",
             ('"x"',),
         ).fetchone()
+        return True
+    except sqlite3.Error:
+        return False
+
+
+def _short_fts_usable(conn: sqlite3.Connection) -> bool:
+    return _fts_sql(conn, "search_fts_short") is not None and _fts_usable(
+        conn, "search_fts_short"
+    )
+
+
+def _ensure_short_fts(conn: sqlite3.Connection) -> bool:
+    """1文字ずつのトークンで中央一致を調べる補助索引を用意する。"""
+    sql = _fts_sql(conn, "search_fts_short")
+    if sql is not None:
+        if _fts_usable(conn, "search_fts_short"):
+            return True
+        try:
+            conn.execute("DROP TABLE search_fts_short")
+        except sqlite3.Error:
+            return False
+    try:
+        conn.execute(
+            "CREATE VIRTUAL TABLE search_fts_short USING fts5("
+            "id UNINDEXED, subject, excerpt, sender, folder, category, ticket, due, "
+            "tokenize='unicode61')"
+        )
         return True
     except sqlite3.Error:
         return False
@@ -361,32 +408,38 @@ def _fts_usable(conn: sqlite3.Connection) -> bool:
 def _create_fts(conn: sqlite3.Connection) -> str | None:
     """FTS5 の仮想テーブルを用意し、使えたトークナイザを返す。"""
     sql = _fts_sql(conn)
+    tokenizer: str | None = None
     if sql is not None:
         lowered = sql.lower()
         if "trigram" in lowered:
-            tokenizer = "trigram"
+            candidate = "trigram"
         elif "unicode61" in lowered:
-            tokenizer = "unicode61"
+            candidate = "unicode61"
         else:
-            tokenizer = "fts5"
+            candidate = "fts5"
         if _fts_usable(conn):
-            return tokenizer
-        # 別の SQLite で作った索引など、トークナイザが使えない場合は作り直す。
-        try:
-            conn.execute("DROP TABLE search_fts")
-        except sqlite3.Error:
-            return None
-    for tokenizer in ("trigram", "unicode61"):
-        try:
-            conn.execute(
-                "CREATE VIRTUAL TABLE search_fts USING fts5("
-                "id UNINDEXED, subject, excerpt, sender, folder, category, ticket, due, "
-                f"tokenize='{tokenizer}')"
-            )
-            return tokenizer
-        except sqlite3.Error:
-            continue
-    return None
+            tokenizer = candidate
+        else:
+            # 別の SQLite で作った索引など、トークナイザが使えない場合は作り直す。
+            try:
+                conn.execute("DROP TABLE search_fts")
+            except sqlite3.Error:
+                tokenizer = None
+    if tokenizer is None:
+        for candidate in ("trigram", "unicode61"):
+            try:
+                conn.execute(
+                    "CREATE VIRTUAL TABLE search_fts USING fts5("
+                    "id UNINDEXED, subject, excerpt, sender, folder, category, ticket, due, "
+                    f"tokenize='{candidate}')"
+                )
+                tokenizer = candidate
+                break
+            except sqlite3.Error:
+                continue
+    if tokenizer is not None:
+        _ensure_short_fts(conn)
+    return tokenizer
 
 
 def _ensure_schema(conn: sqlite3.Connection) -> str | None:
@@ -401,6 +454,7 @@ def _ensure_schema(conn: sqlite3.Connection) -> str | None:
     if version != str(SCHEMA_VERSION):
         # 列構成が変わった索引は作り直す。本文は持っていないので失うものは索引だけ。
         conn.execute("DROP TABLE IF EXISTS search_fts")
+        conn.execute("DROP TABLE IF EXISTS search_fts_short")
         conn.execute("DROP TABLE IF EXISTS search_document")
         conn.execute(
             "INSERT INTO search_meta (key, value) VALUES ('schema_version', ?) "
@@ -446,19 +500,39 @@ def _upsert_document(conn: sqlite3.Connection, row: dict[str, Any]) -> None:
     )
 
 
-def _upsert_fts(conn: sqlite3.Connection, row: dict[str, Any]) -> None:
+def _upsert_fts(
+    conn: sqlite3.Connection, row: dict[str, Any], *, short: bool = True
+) -> None:
     conn.execute("DELETE FROM search_fts WHERE id = ?", (row["id"],))
     conn.execute(
         "INSERT INTO search_fts (id, subject, excerpt, sender, folder, category, ticket, due) "
         "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         tuple(row[column] for column in _FTS_COLUMNS),
     )
+    if short:
+        _upsert_short_fts(conn, row)
 
 
-def _delete_id(conn: sqlite3.Connection, document_id: str, *, fts: bool) -> None:
+def _upsert_short_fts(conn: sqlite3.Connection, row: dict[str, Any]) -> None:
+    conn.execute("DELETE FROM search_fts_short WHERE id = ?", (row["id"],))
+    conn.execute(
+        "INSERT INTO search_fts_short (id, subject, excerpt, sender, folder, category, ticket, due) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        tuple(
+            row[column] if column == "id" else short_tokens(row[column])
+            for column in _FTS_COLUMNS
+        ),
+    )
+
+
+def _delete_id(
+    conn: sqlite3.Connection, document_id: str, *, fts: bool, short: bool = False
+) -> None:
     conn.execute("DELETE FROM search_document WHERE id = ?", (document_id,))
     if fts:
         conn.execute("DELETE FROM search_fts WHERE id = ?", (document_id,))
+    if short:
+        conn.execute("DELETE FROM search_fts_short WHERE id = ?", (document_id,))
 
 
 def _error_sync(error: Exception) -> dict[str, Any]:
@@ -488,13 +562,20 @@ def sync_index(config: dict[str, Any], view: dict[str, Any]) -> dict[str, Any]:
     try:
         tokenizer = _ensure_schema(conn)
         fts = tokenizer is not None
+        short = fts and _short_fts_usable(conn)
+        subset = " WHERE id GLOB 'issue:*'" if view.get("_issues_only") else ""
         existing = {
             _text(row["id"]): _text(row["content_hash"])
-            for row in conn.execute("SELECT id, content_hash FROM search_document")
+            for row in conn.execute("SELECT id, content_hash FROM search_document" + subset)
         }
         fts_ids = (
-            {_text(row["id"]) for row in conn.execute("SELECT id FROM search_fts")}
+            {_text(row["id"]) for row in conn.execute("SELECT id FROM search_fts" + subset)}
             if fts
+            else set()
+        )
+        short_ids = (
+            {_text(row["id"]) for row in conn.execute("SELECT id FROM search_fts_short" + subset)}
+            if short
             else set()
         )
         updated = 0
@@ -505,22 +586,28 @@ def sync_index(config: dict[str, Any], view: dict[str, Any]) -> dict[str, Any]:
                 if existing.get(document_id) == row["content_hash"]:
                     unchanged += 1
                     # FTS を後から使えるようになった環境では、既存行を補う。
-                    if fts and document_id not in fts_ids:
-                        _upsert_fts(conn, row)
+                    if fts and (
+                        document_id not in fts_ids
+                        or (short and document_id not in short_ids)
+                    ):
+                        _upsert_fts(conn, row, short=short)
                     continue
                 row["updated_at"] = now
                 _upsert_document(conn, row)
                 if fts:
-                    _upsert_fts(conn, row)
+                    _upsert_fts(conn, row, short=short)
                 updated += 1
             deleted_ids = [
                 document_id for document_id in existing if document_id not in rows
             ]
             for document_id in deleted_ids:
-                _delete_id(conn, document_id, fts=fts)
+                _delete_id(conn, document_id, fts=fts, short=short)
             if fts:
                 for document_id in fts_ids - set(rows):
                     conn.execute("DELETE FROM search_fts WHERE id = ?", (document_id,))
+            if short:
+                for document_id in short_ids - set(rows):
+                    conn.execute("DELETE FROM search_fts_short WHERE id = ?", (document_id,))
         indexed = _int(conn.execute("SELECT COUNT(*) FROM search_document").fetchone()[0])
         return {
             "state": "ready" if indexed else "empty",
@@ -553,19 +640,15 @@ def _clamp_offset(offset: Any) -> int:
     return max(0, value)
 
 
-def _normalize_scopes(scopes: Iterable[str] | None) -> tuple[set[str], bool]:
-    """scopes を種類の集合と、完了・非表示を含めるかに分ける。"""
-    if scopes is None:
-        return set(SEARCH_KINDS), True
-    tokens = {_text(value).strip().lower() for value in scopes if _text(value).strip()}
+def _normalize_scopes(scopes: Iterable[str] | None) -> tuple[set[str], bool, bool]:
+    """索引の種類、完了・非表示のメール、通常のメールの選択に分ける。"""
+    tokens = {_text(value).strip().lower() for value in scopes or () if _text(value).strip()}
     if not tokens:
-        return set(SEARCH_KINDS), True
+        return set(SEARCH_KINDS), True, True
     kinds = tokens.intersection(SEARCH_KINDS)
-    include_hidden = "hidden" in tokens
-    if not kinds and include_hidden:
-        # hidden だけを指定したときは、完了・非表示のメールを見に行く。
-        kinds = {"mail"}
-    return kinds, include_hidden
+    if "hidden" in tokens:
+        kinds.add("mail")
+    return kinds, "hidden" in tokens, "mail" in tokens
 
 
 def _normalize_fields(fields: Iterable[str] | None) -> tuple[str, ...]:
@@ -667,7 +750,7 @@ def _scan_query(text: str) -> list[tuple[str, bool, bool]]:
     return tokens
 
 
-def _parse_query(text: str) -> _ParsedQuery:
+def parse_query(text: str) -> _ParsedQuery:
     """空白を AND、OR をいずれか、-語 を除外として読む。
 
     除外は OR のまとまり全体に掛ける。たとえば
@@ -700,7 +783,27 @@ def _fts_quote(term: str) -> str:
     return '"' + term.replace('"', '""') + '"'
 
 
-def _fts_match_query(parsed: _ParsedQuery) -> str | None:
+def short_tokens(text: Any) -> str:
+    """1文字ずつを16進のトークンにし、空白で区切って返す。
+
+    小文字化するのは ASCII の大文字だけ。SQLite の LIKE と同じく、
+    ASCII は大文字小文字を区別せず、それ以外はそのまま比べる。
+    """
+    tokens: list[str] = []
+    for char in _text(text):
+        code = ord(char)
+        if 65 <= code <= 90:
+            code += 32
+        tokens.append(f"c{code:x}")
+    return " ".join(tokens)
+
+
+def short_term_query(text: str) -> str:
+    tokens = short_tokens(text)
+    return '"' + tokens + '"' if tokens else ""
+
+
+def fts_match_query(parsed: _ParsedQuery) -> str | None:
     """入力をそのまま MATCH に渡さず、語ごとに引用符で囲む。"""
     if not parsed.groups:
         return None
@@ -709,6 +812,27 @@ def _fts_match_query(parsed: _ParsedQuery) -> str | None:
         quoted = " AND ".join(_fts_quote(term.text) for term in group)
         groups.append("(" + quoted + ")")
     return " OR ".join(groups)
+
+
+def short_match_query(parsed: _ParsedQuery) -> str | None:
+    """補助索引用に、語を1文字トークンの並び（フレーズ）にする。"""
+    if not parsed.groups:
+        return None
+    groups = []
+    for group in parsed.groups:
+        terms = [short_term_query(term.text) for term in group if term.text]
+        if not terms:
+            continue
+        groups.append("(" + " AND ".join(terms) + ")")
+    return " OR ".join(groups) or None
+
+
+def _field_filter(match: str, fields: tuple[str, ...]) -> str:
+    """選んだ項目だけに一致を絞る。項目が全部なら付けない。"""
+    if set(fields) >= set(SEARCH_FIELDS):
+        return match
+    columns = " ".join(field for field in SEARCH_FIELDS if field in fields)
+    return "{" + columns + "} : (" + match + ")"
 
 
 def _empty_result(
@@ -785,12 +909,18 @@ def _like_term_condition(
     return condition, [pattern] * len(fields)
 
 
-def _like_where(
-    parsed: _ParsedQuery,
-    fields: tuple[str, ...],
-    kinds: set[str],
-    include_hidden: bool,
-) -> tuple[str, list[Any]]:
+def exclusion_terms(parsed: _ParsedQuery, fields: tuple[str, ...], alias: str = "") -> tuple[str, list[Any]]:
+    conditions = []
+    params = []
+    for term in parsed.excluded:
+        condition, values = _like_term_condition(term, fields, alias)
+        conditions.append("NOT " + condition)
+        params.extend(values)
+    return " AND ".join(conditions), params
+
+
+def like_terms(parsed: _ParsedQuery, fields: tuple[str, ...]) -> tuple[list[str], list[Any]]:
+    """索引と保管庫で同じ構文を使う。列名は呼び出し側の固定対応表から渡す。"""
     conditions: list[str] = []
     params: list[Any] = []
     if parsed.groups:
@@ -810,10 +940,20 @@ def _like_where(
         conditions.append("1 = 1")
     else:
         conditions.append("1 = 0")
-    for term in parsed.excluded:
-        condition, values = _like_term_condition(term, fields)
-        conditions.append("NOT " + condition)
+    if parsed.excluded:
+        clause, values = exclusion_terms(parsed, fields)
+        conditions.append(clause)
         params.extend(values)
+    return conditions, params
+
+
+def _like_where(
+    parsed: _ParsedQuery,
+    fields: tuple[str, ...],
+    kinds: set[str],
+    include_hidden: bool,
+) -> tuple[str, list[Any]]:
+    conditions, params = like_terms(parsed, fields)
     kind_list = sorted(kinds)
     conditions.append("kind IN (" + ", ".join("?" for _ in kind_list) + ")")
     params.extend(kind_list)
@@ -829,7 +969,7 @@ def _like_total(conn: sqlite3.Connection, where: str, params: list[Any]) -> int:
 
 def _sort_order(sort: str, *, prefix: str = "", relevance: str = "") -> str:
     """並び順の SQL。空の日付は最後に置き、同順位は関連度で決める。"""
-    tie = relevance or f"{prefix}updated_at DESC"
+    tie = (relevance or f"{prefix}updated_at DESC") + f", {prefix}search_key"
     if sort == "newest":
         return f"({prefix}at = '') ASC, {prefix}at DESC, {tie}"
     if sort == "due":
@@ -838,13 +978,24 @@ def _sort_order(sort: str, *, prefix: str = "", relevance: str = "") -> str:
 
 
 def _like_keys(
-    conn: sqlite3.Connection, where: str, params: list[Any], sort: str
+    conn: sqlite3.Connection, where: str, params: list[Any], sort: str, *, all_keys: bool = False
 ) -> list[str]:
     sql = (
         "SELECT search_key FROM search_document "
         f"WHERE {where} ORDER BY {_sort_order(sort)} LIMIT ?"
     )
-    return [_text(row[0]) for row in conn.execute(sql, (*params, MAX_KEYS))]
+    return [_text(row[0]) for row in conn.execute(sql, (*params, -1 if all_keys else MAX_KEYS))]
+
+
+def _page_by_keys(conn: sqlite3.Connection, keys: list[str], start: int, size: int) -> list[sqlite3.Row]:
+    """一致キーと同じ順に、表示する分だけ主キーで読む。本文検索と並べ替えは繰り返さない。"""
+    page = keys[start:start + size]
+    if not page:
+        return []
+    marks = ",".join("?" for _ in page)
+    rows = conn.execute(f"SELECT * FROM search_document WHERE id IN ({marks})", page)
+    found = {row["id"]: row for row in rows}
+    return [found[key] for key in page if key in found]
 
 
 def _like_rows(
@@ -869,40 +1020,59 @@ def _fts_where(
     include_hidden: bool,
     excluded: tuple[_QueryTerm, ...],
     fields: tuple[str, ...],
+    *,
+    source: str = "search_fts",
+    short_fts: bool = False,
 ) -> tuple[str, list[Any]]:
     kind_list = sorted(kinds)
-    conditions = ["search_fts MATCH ?", "d.kind IN (" + ", ".join("?" for _ in kind_list) + ")"]
+    conditions = [f"{source} MATCH ?", "d.kind IN (" + ", ".join("?" for _ in kind_list) + ")"]
     params: list[Any] = [match, *kind_list]
     for term in excluded:
-        condition, values = _like_term_condition(term, fields, "d")
-        conditions.append("NOT " + condition)
-        params.extend(values)
+        if short_fts:
+            excluded_match = _field_filter(short_term_query(term.text), fields)
+            conditions.append(
+                "d.id NOT IN (SELECT id FROM search_fts_short "
+                "WHERE search_fts_short MATCH ?)"
+            )
+            params.append(excluded_match)
+        else:
+            condition, values = _like_term_condition(term, fields, "d")
+            conditions.append("NOT " + condition)
+            params.extend(values)
     if not include_hidden:
         conditions.append("d.hidden = 0")
     return " AND ".join(conditions), params
 
 
-def _fts_total(conn: sqlite3.Connection, where: str, params: list[Any]) -> int:
+def _fts_total(
+    conn: sqlite3.Connection, where: str, params: list[Any], *, source: str = "search_fts"
+) -> int:
     sql = (
-        "SELECT COUNT(*) FROM search_fts "
-        "JOIN search_document AS d ON d.id = search_fts.id "
+        f"SELECT COUNT(*) FROM {source} "
+        f"JOIN search_document AS d ON d.id = {source}.id "
         f"WHERE {where}"
     )
     return _int(conn.execute(sql, params).fetchone()[0])
 
 
 def _fts_keys(
-    conn: sqlite3.Connection, where: str, params: list[Any], sort: str
+    conn: sqlite3.Connection,
+    where: str,
+    params: list[Any],
+    sort: str,
+    *,
+    all_keys: bool = False,
+    source: str = "search_fts",
 ) -> list[str]:
     order = _sort_order(
-        sort, prefix="d.", relevance="bm25(search_fts) ASC, d.updated_at DESC"
+        sort, prefix="d.", relevance=f"bm25({source}) ASC, d.updated_at DESC"
     )
     sql = (
-        "SELECT d.search_key FROM search_fts "
-        "JOIN search_document AS d ON d.id = search_fts.id "
+        f"SELECT d.search_key FROM {source} "
+        f"JOIN search_document AS d ON d.id = {source}.id "
         f"WHERE {where} ORDER BY {order} LIMIT ?"
     )
-    return [_text(row[0]) for row in conn.execute(sql, (*params, MAX_KEYS))]
+    return [_text(row[0]) for row in conn.execute(sql, (*params, -1 if all_keys else MAX_KEYS))]
 
 
 def _fts_rows(
@@ -912,13 +1082,15 @@ def _fts_rows(
     limit: int,
     offset: int,
     sort: str,
+    *,
+    source: str = "search_fts",
 ) -> list[sqlite3.Row]:
     order = _sort_order(sort, prefix="d.", relevance="score ASC, d.updated_at DESC")
     sql = (
         "SELECT d.id, d.search_key, d.kind, d.subject, d.excerpt, d.sender, "
         "d.folder, d.category, d.ticket, d.due, d.at, d.hidden, d.unread, "
-        "d.message_count, bm25(search_fts) AS score "
-        "FROM search_fts JOIN search_document AS d ON d.id = search_fts.id "
+        f"d.message_count, bm25({source}) AS score "
+        f"FROM {source} JOIN search_document AS d ON d.id = {source}.id "
         f"WHERE {where} ORDER BY {order} LIMIT ? OFFSET ?"
     )
     return list(conn.execute(sql, (*params, limit, offset)))
@@ -966,12 +1138,13 @@ def search(
     scopes: Iterable[str] | None = None,
     fields: Iterable[str] | None = None,
     sort: str = DEFAULT_SORT,
+    all_keys: bool = False,
 ) -> dict[str, Any]:
     """索引を検索する。0件と索引・DB の失敗を分けて返す。"""
     text = _text(query)
     capped = _clamp_limit(limit)
     start = _clamp_offset(offset)
-    kinds, include_hidden = _normalize_scopes(scopes)
+    kinds, include_hidden, visible_mail = _normalize_scopes(scopes)
     selected = _normalize_fields(fields)
     order = _normalize_sort(sort)
     try:
@@ -991,6 +1164,7 @@ def search(
 
     try:
         tokenizer = _ensure_schema(conn)
+        short_fts = tokenizer is not None and _short_fts_usable(conn)
         mode = "fts5" if tokenizer is not None else "like"
         indexed = _int(
             conn.execute("SELECT COUNT(*) FROM search_document").fetchone()[0]
@@ -1007,7 +1181,7 @@ def search(
                 limit=capped,
                 sort=order,
             )
-        parsed = _parse_query(text)
+        parsed = parse_query(text)
         positive = [term.text for term in parsed.positive_terms]
         if parsed.is_empty or not kinds:
             return _empty_result(
@@ -1021,75 +1195,116 @@ def search(
                 limit=capped,
                 sort=order,
             )
-        # trigram は3文字未満の語を索引できない。短い語が混ざる検索や、
-        # 項目を絞った検索、除外語だけの検索は LIKE で補う。
-        if (
-            not parsed.groups
-            or tokenizer != "trigram"
-            or any(len(term.text) < 3 for term in parsed.positive_terms)
-            or set(selected) != set(SEARCH_FIELDS)
-        ):
-            where, params = _like_where(parsed, selected, kinds, include_hidden)
-            total = _like_total(conn, where, params)
-            rows = _like_rows(conn, where, params, capped, start, order)
-            keys = _like_keys(conn, where, params, order)
-            return _ready_result(
-                text,
-                "like",
-                kinds,
-                selected,
-                include_hidden,
-                total,
-                start,
-                capped,
-                rows,
-                positive,
-                keys,
-                order,
-            )
-        match = _fts_match_query(parsed)
-        if match is None:
-            where, params = _like_where(parsed, selected, kinds, include_hidden)
-            total = _like_total(conn, where, params)
-            rows = _like_rows(conn, where, params, capped, start, order)
-            keys = _like_keys(conn, where, params, order)
-            return _ready_result(
-                text,
-                "like",
-                kinds,
-                selected,
-                include_hidden,
-                total,
-                start,
-                capped,
-                rows,
-                positive,
-                keys,
-                order,
-            )
-        where, params = _fts_where(
-            match,
-            kinds,
-            include_hidden,
-            parsed.excluded,
-            selected,
+        all_long = bool(parsed.positive_terms) and all(
+            len(term.text) >= 3 for term in parsed.positive_terms
         )
-        total = _fts_total(conn, where, params)
-        rows = _fts_rows(conn, where, params, capped, start, order)
-        keys = _fts_keys(conn, where, params, order)
+        # trigram は3文字未満の語を索引できない。3文字以上の語は trigram を使い、
+        # 短い語が混ざる検索や除外語だけの検索は1文字トークンの補助索引を使う。
+        use_trigram = tokenizer == "trigram" and all_long
+        use_short = short_fts and not use_trigram
+        source = "search_fts_short" if use_short else "search_fts"
+        if use_trigram:
+            raw_match = fts_match_query(parsed) or ""
+            match: str | None = _field_filter(raw_match, selected)
+        elif use_short and parsed.groups:
+            raw_match = short_match_query(parsed) or ""
+            match = _field_filter(raw_match, selected) if raw_match else None
+        else:
+            match = None
+        if match is not None:
+            where, params = _fts_where(
+                match,
+                kinds,
+                include_hidden,
+                parsed.excluded,
+                selected,
+                source=source,
+                short_fts=short_fts,
+            )
+            if include_hidden and not visible_mail:
+                where += " AND (d.kind != 'mail' OR d.hidden = 1)"
+            keys = _fts_keys(
+                conn, where, params, order, all_keys=all_keys, source=source
+            )
+            total = (
+                len(keys)
+                if all_keys or len(keys) < MAX_KEYS
+                else _fts_total(conn, where, params, source=source)
+            )
+            if start + capped <= len(keys) or len(keys) == total:
+                rows = _page_by_keys(conn, keys, start, capped)
+            else:
+                rows = _fts_rows(
+                    conn, where, params, capped, start, order, source=source
+                )
+            return _ready_result(
+                text,
+                "fts5",
+                kinds,
+                selected,
+                include_hidden,
+                total,
+                start,
+                capped,
+                rows,
+                positive,
+                keys,
+                order,
+            )
+        if use_short and parsed.excluded:
+            # 除外語だけの検索も、短い語は補助索引で除外する。
+            conditions = ["1 = 1"]
+            params = []
+            for term in parsed.excluded:
+                excluded_match = _field_filter(short_term_query(term.text), selected)
+                conditions.append(
+                    "id NOT IN (SELECT id FROM search_fts_short "
+                    "WHERE search_fts_short MATCH ?)"
+                )
+                params.append(excluded_match)
+            kind_list = sorted(kinds)
+            conditions.append("kind IN (" + ", ".join("?" for _ in kind_list) + ")")
+            params.extend(kind_list)
+            if not include_hidden:
+                conditions.append("hidden = 0")
+            if include_hidden and not visible_mail:
+                conditions.append("(kind != 'mail' OR hidden = 1)")
+            where = " AND ".join(conditions)
+            keys = _like_keys(conn, where, params, order, all_keys=all_keys)
+            total = (
+                len(keys)
+                if all_keys or len(keys) < MAX_KEYS
+                else _like_total(conn, where, params)
+            )
+            if start + capped <= len(keys) or len(keys) == total:
+                rows = _page_by_keys(conn, keys, start, capped)
+            else:
+                rows = _like_rows(conn, where, params, capped, start, order)
+            return _ready_result(
+                text,
+                "fts5",
+                kinds,
+                selected,
+                include_hidden,
+                total,
+                start,
+                capped,
+                rows,
+                positive,
+                keys,
+                order,
+            )
+        where, params = _like_where(parsed, selected, kinds, include_hidden)
+        if include_hidden and not visible_mail:
+            where += " AND (kind != 'mail' OR hidden = 1)"
+        keys = _like_keys(conn, where, params, order, all_keys=all_keys)
+        total = len(keys) if all_keys or len(keys) < MAX_KEYS else _like_total(conn, where, params)
+        if start + capped <= len(keys) or len(keys) == total:
+            rows = _page_by_keys(conn, keys, start, capped)
+        else:
+            rows = _like_rows(conn, where, params, capped, start, order)
         return _ready_result(
-            text,
-            "fts5",
-            kinds,
-            selected,
-            include_hidden,
-            total,
-            start,
-            capped,
-            rows,
-            positive,
-            keys,
-            order,
+            text, "like", kinds, selected, include_hidden, total, start, capped, rows, positive, keys, order,
         )
     except sqlite3.Error:
         return _empty_result(

@@ -16,6 +16,8 @@ Outlook の実メール取得とエアギャップ機での動作は未確認の
 from __future__ import annotations
 
 import argparse
+import hashlib
+import io
 import json
 import os
 import re
@@ -46,6 +48,42 @@ def latest_zip(profile: str) -> Path:
 
 
 HOSTILE_MARKER = "hostile-python-used.txt"
+
+
+def prepare_common(latest: Path, target: Path) -> None:
+    """指定された配布元の最新版から業務用 Python だけを一時環境に用意する。"""
+    releases = [d for d in latest.glob("*") if d.is_dir() and re.fullmatch(r"[0-9]{8}-[0-9]+", d.name)]
+    if not releases:
+        raise SystemExit("共通キットの版を確認できません。配布元の dist/latest を指定してください。")
+    release = max(releases, key=lambda d: tuple(map(int, d.name.split("-"))))
+    archive = release / "common" / f"edgeai-dist-common-{release.name}.zip"
+    checksum = archive.with_suffix(".zip.sha256")
+    if not archive.is_file() or not checksum.is_file():
+        raise SystemExit(f"最新の共通キット {release.name} の ZIP または SHA-256 がありません。")
+    expected = checksum.read_text(encoding="utf-8-sig").split()
+    with archive.open("rb") as stream:
+        digest = hashlib.sha256()
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+        if not expected or expected[0].lower() != digest.hexdigest():
+            raise SystemExit("共通キットの SHA-256 が一致しません。")
+        with zipfile.ZipFile(stream) as z:
+            meta = json.loads(z.read("release.json"))
+            versions = meta["versions"]
+            if meta["profile"] != "common" or versions["kit"] != release.name:
+                raise SystemExit("共通キットの配布種別か版数が一致しません。")
+            payload = "payload/business.zip"
+            data = z.read(payload)
+            if hashlib.sha256(data).hexdigest() != meta["sha256"][payload]:
+                raise SystemExit("共通キットの業務用 Python の SHA-256 が一致しません。")
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        members = [n for n in z.namelist() if n.startswith("python/python/")]
+        marker = "python/python/Lib/site-packages/pywin32.version.txt"
+        if "python/python/python.exe" not in members or marker not in members:
+            raise SystemExit("共通キットの Python または pywin32 がありません。")
+        pywin = z.read(marker).decode("utf-8").strip()
+        z.extractall(target / "bin", members)
+    print(f"共通版 {release.name} / Python {versions['business-python']} / pywin32 {pywin}")
 
 
 def sandbox_env(root: Path) -> dict[str, str]:
@@ -140,7 +178,7 @@ def run_profile(
     home = Path(env["LOCALAPPDATA"]) / "SituationBoard"
     checks: list[dict] = []
 
-    proc = run_cmd(["cmd.exe", "/d", "/c", "install.cmd"], pkg, env)
+    proc = run_cmd(["cmd.exe", "/d", "/c", "install.cmd", "--no-shortcuts"], pkg, env)
     out = proc.stdout + proc.stderr
     check(checks, "install.cmd が終了コード 0", proc.returncode == 0, proc.returncode)
     check(checks, "PATH 上の別 python を使わない", not (root / label / HOSTILE_MARKER).exists())
@@ -175,7 +213,7 @@ def run_profile(
     check(checks, "初回は設定案内の印を残す", marker.is_file())
     marker.unlink(missing_ok=True)
 
-    second = run_cmd(["cmd.exe", "/d", "/c", "setup.cmd", "--no-selftest"], pkg, env)
+    second = run_cmd(["cmd.exe", "/d", "/c", "setup.cmd", "--no-shortcuts", "--no-selftest"], pkg, env)
     second_out = second.stdout + second.stderr
     check(checks, "同じ版の setup.cmd が止まらず終わる", second.returncode == 0, second.returncode)
     check(checks, "同じ版の完了を表示する", "変更はありません" in second_out)
@@ -220,7 +258,7 @@ def run_overlap_check(client_zip: Path, standalone_pkg: Path, root: Path, edgeai
     home = Path(env["LOCALAPPDATA"]) / "SituationBoard"
     checks: list[dict] = []
 
-    proc = run_cmd(["cmd.exe", "/d", "/c", "install.cmd", "--no-selftest"], pkg, env)
+    proc = run_cmd(["cmd.exe", "/d", "/c", "install.cmd", "--no-shortcuts", "--no-selftest"], pkg, env)
     out = proc.stdout + proc.stderr
     check(checks, "重ね展開でも終了コード 0", proc.returncode == 0, proc.returncode)
     check(checks, "重ね展開でも client-setup と表示する", "Package: client-setup" in out)
@@ -260,7 +298,7 @@ def run_reuse_check(standalone_zip: Path, root: Path, edgeai: Path) -> dict:
     home = Path(env["LOCALAPPDATA"]) / "SituationBoard"
     checks: list[dict] = []
 
-    proc = run_cmd(["cmd.exe", "/d", "/c", "install.cmd", "--no-selftest"], pkg, env)
+    proc = run_cmd(["cmd.exe", "/d", "/c", "install.cmd", "--no-shortcuts", "--no-selftest"], pkg, env)
     out = proc.stdout + proc.stderr
     check(checks, "既存 Python がある standalone も終了コード 0", proc.returncode == 0, proc.returncode)
     check(checks, "再利用でも PATH 上の python を使わない", not (root / "reuse" / HOSTILE_MARKER).exists())
@@ -287,6 +325,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="実配布 zip のセットアップ E2E")
     parser.add_argument("zip", nargs="?", help="確認する zip。省略時は dist の最新を使う")
     parser.add_argument("--profile", choices=("standalone", "client-setup", "all"), default="all")
+    parser.add_argument("--common-latest", type=Path, help="信頼する共通キット配布元の dist/latest")
     parser.add_argument("--keep", action="store_true", help="一時領域を残す")
     args = parser.parse_args(argv)
 
@@ -301,6 +340,12 @@ def main(argv: list[str] | None = None) -> int:
     results: list[dict] = []
     shared_edgeai = root / "edgeai"
     try:
+        standalone_home = shared_edgeai
+        if args.common_latest:
+            prepare_common(args.common_latest, shared_edgeai)
+            standalone_home = root / "clean-edgeai"
+        else:
+            print("共通版は未確認です。配布検証には --common-latest を指定してください。")
         for zip_path in targets:
             label = version_key(zip_path)
             name = f"{'-'.join(str(part) for part in label)}"
@@ -309,7 +354,7 @@ def main(argv: list[str] | None = None) -> int:
                 zip_path,
                 root / f"{kind}-{name}",
                 label=kind,
-                edgeai=shared_edgeai,
+                edgeai=standalone_home if kind == "standalone" else shared_edgeai,
             )
             results.append(result)
         standalone_zips = [path for path in targets if "standalone" in path.name]

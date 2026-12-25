@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import ai
-from .config import app_data_dir, environment, is_windows, source_config
+from .config import app_data_dir, environment, is_windows, outlook_worker_command, source_config
 from .mcp_client import probe_configured
 from .models import now_local, to_iso
 
@@ -129,7 +129,7 @@ def _calendar_check(config: dict[str, Any]) -> tuple[str, str | None]:
         return "skip", "Windows ではない"
     try:
         proc = subprocess.run(
-            [sys.executable, "-m", "situation_board.outlook_worker"],
+            outlook_worker_command(),
             input=json.dumps({"mode": "calendar", "days_ahead": 2, "max_items": 1}),
             capture_output=True,
             text=True,
@@ -158,7 +158,7 @@ def _com_check(config: dict[str, Any]) -> tuple[str, str | None]:
         return "nogo", "pywin32 がない（共有 runtime か client-setup の Python を使う）"
     try:
         proc = subprocess.run(
-            [sys.executable, "-m", "situation_board.outlook_worker"],
+            outlook_worker_command(),
             input=json.dumps({"mode": "probe"}),
             capture_output=True,
             text=True,

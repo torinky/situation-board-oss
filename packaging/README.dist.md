@@ -4,10 +4,21 @@
 構成: {{PROFILE}}（client-setup = 既存 Python / standalone = 同梱 Python）
 作成: {{GENERATED}}
 
-このパッケージは、メールと作業の状況を1画面で見る SituationBoard の初期版です。
+Outlook のメールと予定、個人タスク、Redmine と GitLab の課題を1画面で確認できます。
 管理者権限は要りません。
 インターネット接続も不要です。
-元のメール、Redmine、GitLab は読み取るだけで、変更しません。
+
+**0.1.85 以前から更新する場合**　ボードを閉じ、今回の ZIP を空のフォルダーに展開して `setup.cmd` を一度実行してください。
+更新後の再起動に使うツールも入れ替わります。「設定」の「更新」で {{VERSION}} になったことを確認します。
+
+## どこまで反映されるか
+
+- 初期設定は読み取りのみです。メールの送信、移動、削除、予定の変更は行いません。
+- 「Outlook と画面」で「自分の操作を反映」を選ぶと、本人が指定した期限、完了、取り消しを対象のメールに反映します。
+- 「連携」で許可したプロジェクトだけにコメントを追加できます。送信者名とアドレスは課題の閲覧者に見えます。共有できない場合はアドレスのチェックを外します。
+- 投稿先と全文を確認し、「この内容で投稿する」を選んだときだけ1件追加します。詳しい手順はボードの「使い方を見る」にあります。
+
+## 使う ZIP を選ぶ
 
 構成は `client-setup` または `standalone` です。
 `client-setup` は既存の client-setup Python を使います。
@@ -19,6 +30,7 @@
 - 機能紹介: `app\docs\guides\features.md`
 - 試行ユーザー向けセットアップ: `app\docs\guides\trial-setup.md`
 - 困ったとき: `app\docs\guides\troubleshooting.md`
+- 現地での確認手順: `app\docs\guides\airgap-verification.md`
 
 ## はじめる前に
 
@@ -80,6 +92,7 @@
 `site` と `data` は新版を入れても残ります。
 Python は `%LOCALAPPDATA%\EdgeAI\bin\python` に1つだけ置きます。
 standalone を入れても、client-setup の Python があれば複写しません。
+共通キット 33 以降がある端末では、キットの Python を共用し、`bin\python` には置きません。
 
 環境変数は `launcher.cmd`、`SituationBoard.cmd`、`verify.cmd` が `setlocal` の中で設定します。
 ユーザー環境変数とマシン環境変数は変更しません。
@@ -126,6 +139,7 @@ standalone を入れても、client-setup の Python があれば複写しませ
 
 画面の初回バナーにもパスが出ます。
 任意の時点で作り直す場合は、`%LOCALAPPDATA%\SituationBoard\verify.cmd` を実行します。
+終了時の後始末を確認する場合は、アプリを閉じたあとに `verify.cmd` を実行して zip を作ります。
 
 zip には次が入ります。
 
@@ -169,15 +183,15 @@ zip には次が入ります。
    既定は `Y` です。既存の値は上書きしません。
    あとから client-setup を入れても、同じ値を入力し直さなくて済みます。
 
-v0.1 の設定案内で聞くのは、Outlook と AI だけです。
-Redmine / GitLab は API を使わず、メール中の番号だけを拾うため、
-URL とキーは聞きません。必要になった版で追加します。
+Redmine と GitLab は起動後に「設定」の「連携」でサービスごとに設定します。
+「候補を取得する」でプロジェクトを選び、「接続を確認」で結果を確認してから保存します。
+接続確認で課題を変更したり、コメントを投稿したりすることはありません。
 
 わからない項目は Enter で既定値を使えます。
 保存前に内容を確認し、既存の設定は
 `config.json.bak-YYYYmmdd-HHMMSS` に退避します。
 設定案内はネットワークへ接続しません。
-AI の接続確認は、起動後の画面の `AI調整` で行います。
+AI の接続は、起動後に「設定」の「AI 接続」で確認します。
 
 設定案内の最後に、表示データとAIキャッシュを初期状態に戻すか聞きます。
 既定は `N` です。`y` を選んでも、`data\view.json`、`data\ai-cache.json`、
@@ -284,7 +298,8 @@ client-setup の `REDMINE_URL`、`REDMINE_API_KEY`、`GITLAB_API_URL`、
 
 ## 確認
 
-`verify.cmd` を実行すると、環境確認、ダミー描画、持ち帰りログ作成をまとめて行います。
+`verify.cmd` を実行すると、環境確認、ダミー描画、持ち帰りログ作成をまとめて行い、入力を待たずに終了します。
+`data\view.json` は書き換えません。
 導入先の受入では、次を確認します。
 
 - `環境` が表示され、NO-GO の理由が読める

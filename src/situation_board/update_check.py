@@ -205,7 +205,7 @@ def _resolve(config: dict[str, Any], home: Path, timeout: float) -> dict[str, An
     latest = str(data.get("version") or "").strip()
     latest_key = _version_key(latest)
     if latest_key is None:
-        raise UpdateCheckError("version_invalid", "更新先の版数が不正です。")
+        raise UpdateCheckError("version_invalid", "更新先のバージョンが不正です。")
 
     status["latest"] = latest
     status["notes"] = _clean_notes(data.get("notes"))
@@ -215,7 +215,7 @@ def _resolve(config: dict[str, Any], home: Path, timeout: float) -> dict[str, An
     current = status.get("current")
     current_key = _version_key(str(current or ""))
     if current_key is None:
-        raise UpdateCheckError("version_invalid", "現在の版数を読めません。")
+        raise UpdateCheckError("version_invalid", "現在のバージョンを読めません。")
     if latest_key == current_key:
         status["reason"] = "same_version"
         return status
@@ -304,9 +304,9 @@ REASON_TEXT = {
     "manifest_unreachable": "更新先に接続できません。共有フォルダに接続できるか確認してください。",
     "manifest_invalid": "更新先の内容が読めません。配布担当に連絡してください。",
     "profile_missing": "この端末の構成に合う配布物がありません。配布担当に連絡してください。",
-    "same_version": "最新の版を使っています。",
-    "version_older": "更新先の版が、この端末より古いです。配布担当に連絡してください。",
-    "version_invalid": "版数を読めません。配布担当に連絡してください。",
+    "same_version": "最新のバージョンを使っています。",
+    "version_older": "更新先のバージョンが、この端末より古いです。配布担当に連絡してください。",
+    "version_invalid": "バージョンを読めません。配布担当に連絡してください。",
     "busy": "更新の確認が混み合っています。少し待ってから確認してください。",
 }
 

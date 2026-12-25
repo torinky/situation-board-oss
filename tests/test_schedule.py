@@ -50,6 +50,8 @@ def _event(
     online_meeting: dict[str, str] | None = None,
     entry_id: str | None = None,
     store_id: str | None = None,
+    show_as: str = "busy",
+    categories: list[str] | None = None,
 ) -> CalendarEvent:
     return CalendarEvent(
         id=f"{start}|{subject}",
@@ -64,6 +66,8 @@ def _event(
         online_meeting=online_meeting,
         entry_id=entry_id,
         store_id=store_id,
+        show_as=show_as,
+        categories=categories or [],
     )
 
 
@@ -169,6 +173,103 @@ class ScheduleCalculationTest(unittest.TestCase):
         view = current["today"]["events"][0]
         self.assertEqual(view["ticket_refs"], [])
         self.assertIsNone(view["online_meeting"])
+
+    def _build(self, events: list[CalendarEvent]) -> dict:
+        return schedule.build(
+            self.config,
+            {
+                "status": "ok",
+                "as_of": "2026-11-11T09:10:00+09:00",
+                "events": events,
+            },
+        )
+
+    def test_working_elsewhere_blocks_time_but_is_not_a_meeting(self):
+        current = self._build(
+            [
+                _event("2026-11-11T09:00:00+09:00", "2026-11-11T10:00:00+09:00",
+                       "顧客先で作業", show_as="working_elsewhere", location="顧客先"),
+                _event("2026-11-11T10:00:00+09:00", "2026-11-11T11:00:00+09:00",
+                       "A案件 定例"),
+            ]
+        )
+        # 場所の予定も時間をふさぐ。空きは 11:00 以降だけになる。
+        self.assertEqual(current["today"]["next_start"], "2026-11-11T10:00:00+09:00")
+        today = current["today"]
+        self.assertEqual(
+            today["free_minutes"],
+            sum(block["minutes"] for block in today["free_blocks"]),
+        )
+        self.assertFalse(
+            any(
+                block["start_at"] < "2026-11-11T11:00:00+09:00"
+                and block["end_at"] > "2026-11-11T09:00:00+09:00"
+                for block in today["free_blocks"]
+            )
+        )
+        self.assertEqual(
+            [event["show_as"] for event in today["events"]],
+            ["working_elsewhere", "busy"],
+        )
+
+    def test_working_elsewhere_is_not_the_next_meeting(self):
+        current = self._build(
+            [
+                _event("2026-11-11T09:30:00+09:00", "2026-11-11T10:30:00+09:00",
+                       "顧客先で作業", show_as="working_elsewhere"),
+            ]
+        )
+        self.assertIsNone(current["today"]["next_start"])
+
+    def test_week_meetings_exclude_working_elsewhere(self):
+        current = self._build(
+            [
+                _event("2026-11-11T09:00:00+09:00", "2026-11-11T10:00:00+09:00",
+                       "顧客先で作業", show_as="working_elsewhere"),
+                _event("2026-11-12T09:00:00+09:00", "2026-11-12T10:00:00+09:00",
+                       "顧客先で作業", show_as="working_elsewhere"),
+                _event("2026-11-12T10:00:00+09:00", "2026-11-12T11:00:00+09:00",
+                       "A案件 定例"),
+            ]
+        )
+        self.assertEqual(current["week"][0]["date"], "2026-11-12")
+        self.assertEqual(current["week"][0]["meetings"], 1)
+
+    def test_event_view_carries_show_as_and_categories(self):
+        current = self._build(
+            [
+                _event("2026-11-11T09:30:00+09:00", "2026-11-11T10:30:00+09:00",
+                       "A案件 定例", show_as="out_of_office", categories=["顧客", "社内"]),
+            ]
+        )
+        view = current["today"]["events"][0]
+        self.assertEqual(view["show_as"], "out_of_office")
+        self.assertEqual(view["categories"], ["顧客", "社内"])
+
+    def test_private_event_view_hides_show_as_and_categories(self):
+        current = self._build(
+            [
+                _event("2026-11-11T09:30:00+09:00", "2026-11-11T10:30:00+09:00",
+                       "A案件 定例", private=True, show_as="out_of_office",
+                       categories=["顧客"]),
+            ]
+        )
+        view = current["today"]["events"][0]
+        self.assertEqual(view["show_as"], "busy")
+        self.assertEqual(view["categories"], [])
+
+    def test_ai_input_skips_working_elsewhere(self):
+        current = self._build(
+            [
+                _event("2026-11-11T09:00:00+09:00", "2026-11-11T10:00:00+09:00",
+                       "顧客先で作業", show_as="working_elsewhere"),
+                _event("2026-11-11T10:00:00+09:00", "2026-11-11T11:00:00+09:00",
+                       "A案件 定例"),
+            ]
+        )
+        material = schedule.ai_input(current)
+        self.assertEqual(material["count"], 1)
+        self.assertEqual([event["subject"] for event in material["events"]], ["A案件 定例"])
 
     def test_event_view_has_local_action_when_ids_exist(self):
         event = _event(
@@ -933,12 +1034,11 @@ class WeeklyScheduleCompareTest(unittest.TestCase):
 
 
 class ScheduleUiContractTest(unittest.TestCase):
-    def test_schedule_panel_comes_before_today(self):
+    def test_today_and_agenda_share_the_remaining_gaps(self):
         text = WEB_JS.read_text(encoding="utf-8")
-        self.assertIn(
-            "add(dashboard, schedulePanel(d), actionPanel(d, byId)", text
-        )
-        self.assertIn("今日は何時が空くか", text)
+        self.assertIn("add(pair, actionPanel(d, byId, remaining), agendaPanel(d, remaining))", text)
+        self.assertIn("disclosure('schedule', 'calendar', '7日間の予定')", text)
+        self.assertIn("panelHead('SCHEDULE', '今日の予定')", text)
 
     def test_four_states_have_fixed_wording(self):
         text = WEB_JS.read_text(encoding="utf-8")
@@ -968,8 +1068,9 @@ class ScheduleUiContractTest(unittest.TestCase):
         self.assertIn("見積り ' + duration", text)
         self.assertIn("'重複'", text)
         self.assertIn("'進行中'", text)
-        self.assertIn("'? は未回答の予定。空きには入れていません。'", text)
-        self.assertIn("'? は未回答の予定。'", text)
+        self.assertIn("'? は未回答の予定です。' + tentativeNote(s)", text)
+        self.assertIn("未回答の予定も空き時間から除きます。", text)
+        self.assertIn("未回答の予定だけなら空きとして数えます。", text)
         self.assertIn("function remainingOf", text)
         self.assertIn("setInterval", text)
         self.assertNotIn('"fit"', text)
@@ -981,7 +1082,7 @@ class ScheduleUiContractTest(unittest.TestCase):
             text,
         )
         self.assertIn("if (s.status !== 'failed') {", text)
-        self.assertIn("'? は未回答の予定。空きには入れていません。'", text)
+        self.assertIn("'? は未回答の予定です。' + tentativeNote(s)", text)
         self.assertIn("function dueEffort", text)
         self.assertIn("setInterval", text)
 
@@ -990,13 +1091,14 @@ class ScheduleUiContractTest(unittest.TestCase):
         for phrase in (
             "function labelledChip",
             "labelledChip('play', '進行中'",
-            "labelledChip('layers', '重複'",
+            "labelledChip('layers', relation",
+            "labelledChip('pin', '外出中'",
             "labelledChip('alert', '詰まり'",
             "icon('lock')",
             "function eventDetail",
             "aria-expanded",
             "aria-controls",
-            "'Teamsで開く'",
+            "'Teams で開く'",
             "'関連メール '",
             "target = '_blank'",
             "rel = 'noopener noreferrer'",
@@ -1006,16 +1108,26 @@ class ScheduleUiContractTest(unittest.TestCase):
             self.assertIn(phrase, text)
 
     def test_card_overlap_chip_ignores_single_event_cluster(self):
-        # A cluster of one event is not an overlap, so the card must not pass 1.
+        # 1件だけの塊は重なりではない。数は自分を除く。
         for path in (WEB_JS, MOCK_JS):
             text = path.read_text(encoding="utf-8")
             self.assertIn(
-                "line.appendChild(sched2StatusChips(e, isLive, isPast, count > 1 ? count : 0, false));",
+                "var overlap = count > 1 ? {",
+                text,
+                msg=str(path),
+            )
+            self.assertIn(
+                "count: sched2DirectOverlapCount(cluster, item),",
+                text,
+                msg=str(path),
+            )
+            self.assertIn(
+                "line.appendChild(sched2StatusChips(e, isLive, isPast, overlap, false));",
                 text,
                 msg=str(path),
             )
             self.assertNotIn(
-                "line.appendChild(sched2StatusChips(e, isLive, isPast, cluster.events.length, false));",
+                "line.appendChild(sched2StatusChips(e, isLive, isPast, count > 1 ? count : 0, false));",
                 text,
                 msg=str(path),
             )
@@ -1026,7 +1138,7 @@ class ScheduleUiContractTest(unittest.TestCase):
         self.assertIn("function cardJumpButton", text)
         self.assertIn("cardJumpButton(str(a.thread_id)", text)
         self.assertIn("if (!revealThread(str(threadId)))", text)
-        self.assertIn("PAGES[key] = Math.floor(index / size);", text)
+        self.assertIn("UI_STATE.pages[key] = Math.floor(index / size);", text)
 
     def test_card_jump_explains_when_card_is_unavailable(self):
         text = WEB_JS.read_text(encoding="utf-8")

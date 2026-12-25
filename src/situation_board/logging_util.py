@@ -22,7 +22,7 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any, Iterator
 
-from . import __version__
+from . import __version__, activity, log_export
 from .config import app_data_dir, is_windows
 
 CONTENT_KEYS = {
@@ -159,16 +159,17 @@ SituationBoard の動作確認と、今後の計画に使う集計です。
 
 - last-run.json: 直近の実行結果。件数、分類、処理時間、AI の使用状況、失敗理由。
 - run-history.jsonl: 実行ごとの履歴。時間、分類の偏り、AI とルールの一致、失敗の推移。
+- activity.txt / activity.jsonl: 起動ごとの集計と操作の流れ。期限、検索、課題の処理結果。
 - events.jsonl: 起動、更新、環境確認、ログ作成、メールを開く操作。利用の判断に使う。
 - doctor-latest.json: 環境確認の結果。COM、MCP、AI、共有フォルダ、権限の可否。
 - airgap-setup.json: 直近のセットアップまたは更新の結果。
 - airgap-latest.json: 直近の起動環境と、各段階の最後の結果。
 - airgap-history.jsonl: セットアップ、更新、起動、画面、メール、AI、設定、環境確認、終了の履歴。
-- lifecycle-history.jsonl: 起動中の版の判定、停止、再起動、画面の開閉の結果。版、理由、方法、待ち時間だけ。
+- lifecycle-history.jsonl: 起動中の版の判定、停止、再起動、画面の開閉、終了時の後始末の結果。版、理由、方法、待ち時間、残存物の真偽値だけ。
 - usage.json: 画面の操作回数。試用の継続判断に使う。
-- app.log: アプリの警告とエラー。件名や本文は出ない。
+- app.log: 警告とエラーの件数だけ。
 - view-summary.json: 表示データの件数とメタ情報だけ。スレッド本文は含まない。
-- outlook-diagnostics.jsonl: Outlook 取得の形式を調べるための診断。本文、件名、送受信者はハッシュ、長さ、フラグ、件数だけ。生の値は含まない。
+- outlook-diagnostics.jsonl: Outlook の取得状況。許可した指標だけを収録。
 - manifest.json: 各ファイルの SHA-256 とサイズ。
 
 ## 含めないもの
@@ -184,8 +185,7 @@ SituationBoard の動作確認と、今後の計画に使う集計です。
 
 ## 注意
 
-パスは %USERPROFILE% や %LOCALAPPDATA% に置き換えています。
-それでもユーザー名や社内パスが残る場合があるため、共有先は確認してください。
+記録は許可された項目だけを取り出します。持ち出す前に内容と共有先を確認してください。
 """
 
 
@@ -245,8 +245,11 @@ class EventLogger:
         self.dir = ensure_logs(config)
         self.path = self.dir / "events.jsonl"
         self.session_id = uuid.uuid4().hex[:12]
+        self.activity = None
 
     def event(self, name: str, **fields: Any) -> None:
+        if self.activity is not None:
+            self.activity.record(name, **fields)
         _append_jsonl(
             self.path,
             {"ts": _now(), "session": self.session_id, "event": name, **fields},
@@ -420,20 +423,21 @@ def bundle_logs(config: dict[str, Any], *, first_run: bool = False, doctor_resul
     ):
         file_path = directory / filename
         if file_path.is_file():
-            entries.append((filename, _redact(file_path.read_text(encoding="utf-8", errors="replace")).encode("utf-8")))
+            entries.append((filename, log_export.encode(filename, file_path.read_text(encoding="utf-8", errors="replace"))))
     summary = _view_summary(config)
     if summary is not None:
         entries.append(
             (
                 "view-summary.json",
                 json.dumps(
-                    _scrub(_sanitize_view_summary(summary)),
+                    log_export.project(_sanitize_view_summary(summary)),
                     ensure_ascii=False,
                     indent=2,
                 ).encode("utf-8"),
             )
         )
 
+    entries.extend(activity.bundle(directory))
     manifest_files = []
     for filename, data in entries:
         manifest_files.append({"name": filename, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()})
@@ -460,7 +464,7 @@ def bundle_logs(config: dict[str, Any], *, first_run: bool = False, doctor_resul
         "first_run": first_run,
         "created_at": _now(),
     }
-    EventLogger(config).event("logs_bundle", path=info["path"], size=info["size"], first_run=first_run)
+    EventLogger(config).event("logs_bundle", size=info["size"], first_run=first_run)
     increment_usage(config, "logs_bundle")
     return info
 
@@ -477,7 +481,7 @@ def complete_first_run(config: dict[str, Any], bundle: dict[str, Any], doctor_re
         "doctor_summary": doctor_result.get("summary"),
     }
     _write_json(ensure_logs(config) / "first-run.json", info)
-    EventLogger(config).event("first_run", bundle=bundle.get("path"), summary=doctor_result.get("summary"))
+    EventLogger(config).event("first_run", summary=doctor_result.get("summary"))
     return info
 
 

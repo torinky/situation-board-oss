@@ -2,21 +2,22 @@
 status: active
 type: reference
 owner: torinky
-updated: 2026-12-09
-applies_to: v0.1.72
+updated: 2026-12-25
+applies_to: v0.1.93
 supersedes: []
 superseded_by: null
 ---
 
 # v0.1 の実装
 
-この文書は、v0.1.72 で実装済みの範囲と内部構成を書く。
+この文書は、v0.1.93 で実装済みの範囲と内部構成を書く。
 利用者向けの起動手順は [../guides/getting-started.md](../guides/getting-started.md)、
 環境確認の手順は [../guides/troubleshooting.md](../guides/troubleshooting.md) を参照する。
 
 ## 1. 何が動くか
 
-v0.1.72 は、メールを読み、分類、1日要約、1週間要約、チェーンメールの分割候補、検索を1枚の画面に出す。
+v0.1.93 は、メールと予定を読み、分類、1日要約、1週間要約、チェーンメールの分割候補、検索を1枚の画面に出す。
+Outlook To Do、Redmine、GitLab の課題を「仕事一覧」にまとめ、個人タスクの期限と完了を Outlook のフラグに反映できる。
 表示期間の外のメールは `data/mail-archive.sqlite3` に少しずつ保管し、FTS5 で検索する。
 取得するフォルダは設定画面で選び、通常取得と検索用保管の両方に使う。
 予定表を有効にすると、今日の空き時間と作業時間の見積りも並べる。
@@ -36,17 +37,18 @@ Windows 実機では、Outlook Classic が起動していれば実メールを�
 ウィンドウ終了に連動するランチャー、二重起動の前面化、起動失敗のダイアログ、
 設定画面の版数表示、スタートメニューとデスクトップのショートカット、アプリアイコンである。
 
-ダミーまたは未実装は、Redmine / GitLab の課題取得（MCP の存在確認だけ）、
-返信下書きと外部チケットの紐づけ、意味検索、署名付き自動更新、
+[チケット連携](sources/redmine-gitlab.md) は、Redmine / GitLab の複数プロジェクトの課題を仕事一覧と全体検索に表示し、回答コメントを既存の内容と比較して本人の確認後に追加する。
+個人タスクの期限、完了、取り消しは、許可した場合だけ Outlook のフラグに反映する。初期値は読み取りのみである。
+ダミーまたは未実装は、返信下書き、意味検索、署名付き自動更新、
 複数アカウント・共有メールボックスである。
-実機の COM 本文と Object Model Guard、実機の AI モデルでの JSON の安定性は未確認である。
+実機の COM 本文と Object Model Guard、実機の AI モデルでの JSON の安定性、Redmine / GitLab の実接続は未確認である。
 
 ### 1.1 実装状況
 
 | 区分 | 項目 |
 |---|---|
-| 実装済み | 匿名 fixture と Outlook COM の別プロセス取得、3分類、日次・週次要約、分割候補、全文検索と並べ替え、予定の空き時間と工数の比較、画面、8節の設定画面、基本プロンプトとペルソナの調整、表示データの退避、Outlook アカウント検出、既定の工数モデル、手動更新とロールバック、エアギャップ検証ログ（一部の記録項目は実機確認待ち）、ログ、起動トークンと Host 検査、単一起動と空きポート、Edge と Chrome のアプリウィンドウ、日常起動用の `SituationBoard.cmd`、起動時の CUI 進捗、起動中の版の判定と更新時の停止・再起動（起動中の旧版の停止は実機未確認）、ウィンドウ終了に連動するランチャー、二重起動の前面化（実機未確認）、起動失敗のダイアログ（実機未確認）、設定画面の版数表示、ショートカット、アプリアイコン、CI、公開スコープと非公知の名前の機械検査 |
-| 設計のみ | Redmine / GitLab の読み取り、SQLite を正本にする移行、意味検索、アプリからの自動更新 |
+| 実装済み | 匿名 fixture と Outlook COM の別プロセス取得、3分類、日次・週次要約、分割候補、全文検索と並べ替え、予定の空き時間と工数の比較、画面、8節の設定画面、基本プロンプトとペルソナの調整、表示データの退避、Outlook アカウント検出、既定の工数モデル、Redmine / GitLab の読み取り、複数プロジェクトの選択、仕事一覧、回答コメントの確認と追加（許可したプロジェクトで本人確認後）、個人タスクの期限フラグの反映（初期値は読み取りのみ）、手動更新とロールバック、エアギャップ検証ログ（一部の記録項目は実機確認待ち）、ログ、起動トークンと Host 検査、単一起動と空きポート、Edge と Chrome のアプリウィンドウ、日常起動用の `SituationBoard.cmd`、起動時の CUI 進捗、起動中の版の判定と更新時の停止・再起動（起動中の旧版の停止は実機未確認）、ウィンドウ終了に連動するランチャー、二重起動の前面化（実機未確認）、起動失敗のダイアログ（実機未確認）、設定画面の版数表示、ショートカット、アプリアイコン、CI、公開スコープと非公知の名前の機械検査 |
+| 設計のみ | SQLite を正本にする移行、意味検索、アプリからの自動更新 |
 | 未確認 | Windows 実機の COM 本文と Object Model Guard、実機の AI モデルでの JSON の安定性、MCP の実サーバ、共有フォルダ、起動中の旧版の停止、二重起動の前面化、起動失敗ダイアログ、standalone の初回導入 |
 
 「実装済み」は CI のテストで確認した範囲である。
@@ -84,7 +86,7 @@ src/situation_board/
   categories.py      分類の既定、追加分の検証、役割と表示順
   settings.py        設定画面の検証、ユーザー設定への保存
   schedule.py        予定と空きの計算（出席確定が既定）、SCHEDULE と週の組み立て
-  build.py           表示データ（schema_version 19）の組み立て
+  build.py           表示データ（schema_version 20）の組み立て
   server.py          127.0.0.1 のローカルサーバ
   logging_util.py    ログと持ち帰りバンドル
   web/               画面（index.html / sb.css / sb.js / app.js）
@@ -114,7 +116,7 @@ schedule.decorate（予定と空き、日ごとの events/free_blocks、SCHEDULE
         ↓
 triage.apply_effort（人が直した工数）
         ↓
-view.json（schema_version 19、categories と分類別 counts）
+view.json（schema_version 20、categories と分類別 counts）
         ↓
 ローカルサーバ → 画面
         ↓
@@ -258,7 +260,7 @@ AI は分割せず、`split_chain` と `split_action` で状態と要処置だ�
 1.5秒ごとに読む。`job_id` が変わったら自分のジョブは終わったとみなす。
 進捗はメール読み込み、スレッド化、AI分類、日次要約、週間要約、分割の要処置判定、
 表示組み立ての順に出し、状態は「実行中」「完了」「注意」「失敗」と日本語で示す。
-HUD は外部 CDN を使わず、`prefers-reduced-motion` ではアニメーションを止める。
+HUD は外部 CDN を使わず、「アニメーションを使う」がオフのときは動きを止める。
 `環境` は `/api/doctor`、`AI調整` は `/api/ai/calibration`、`ログ` は `/api/logs/bundle` を呼ぶ。
 初回起動は `/api/first-run` の結果をバナーに出し、閉じた後は `localStorage` で再表示しない。
 
@@ -321,7 +323,7 @@ Linux では Windows 固有の確認を SKIP にし、アプリは dummy で動�
 3. `tools/list`
 
 v0.1 では `tools/call` を実行しない。
-Redmine / GitLab のデータ取得は、次の版で `redmine:getIssues` などを足す。
+Redmine / GitLab の課題は各サービスの読み取り用 REST API を使う。
 
 設定の探索順:
 
@@ -411,4 +413,4 @@ LLM の偽サーバとの往復とフォールバック、ログの内容除外�
 - **環境確認はアプリに組み込む。** 別スクリプトを実機に置かない。`doctor` と画面の `環境` は同じ関数を使う。
 - **チケット番号は外部だけ。** `SB-` は発行しない。返信に載せるのは Redmine / GitLab の番号。
 - **v0.1 は手動更新だけ。** `update.cmd` で版を切り替える。署名なしの自動更新はしない。
-- **表示契約は schema_version 19。** 画面の契約は [view-schema.md](view-schema.md)。長期のデータモデル [data-model.md](data-model.md) は v2 のままで、v0.1 の画面契約とは別に扱う。
+- **表示契約は schema_version 20。** 画面の契約は [view-schema.md](view-schema.md)。長期のデータモデル [data-model.md](data-model.md) は v2 のままで、v0.1 の画面契約とは別に扱う。

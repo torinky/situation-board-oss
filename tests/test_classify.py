@@ -10,6 +10,7 @@ import hashlib
 import json
 import sys
 import unittest
+from unittest import mock
 from datetime import date
 from pathlib import Path
 
@@ -21,6 +22,7 @@ from situation_board.classify import (  # noqa: E402
     build_threads,
     clean_subject,
     counts_of,
+    enforce_direction_guard,
     extract_due,
     extract_ticket_refs,
     normalize_subject,
@@ -677,6 +679,155 @@ class SentLastIntentAndOpenItemTest(unittest.TestCase):
         self.assertEqual(thread.category, "act")
         self.assertEqual(thread.reason_code, "open_inbound_request")
         self.assertFalse(thread.closed_by_reply)
+
+
+class TrackerNoticeClassificationTest(unittest.TestCase):
+    """チケット通知を、依頼の語ではなく自分の役割で分類する。"""
+
+    def _thread(self, messages):
+        return build_threads(messages, CONFIG, AS_OF)[0]
+
+    def _notice(
+        self,
+        role: str,
+        *,
+        conversation_id: str = "notice-1",
+        subject: str = "チケット更新",
+        body: str = "ご対応ください。",
+        minute: int = 5,
+    ):
+        return message(
+            id=f"n-{role}",
+            conversation_id=conversation_id,
+            subject=subject,
+            sender_name="Redmine",
+            sender_email="redmine@example.invalid",
+            received_at=f"2026-11-10T09:{minute:02d}:00+09:00",
+            body=body,
+            notice_source="redmine",
+            notice_role=role,
+            notice_reason="watched",
+        )
+
+    def test_redmine_forum_notice_explains_forum(self):
+        msg = self._notice("other", subject="フォーラム更新", body="質問です。ご対応ください。")
+        msg.notice_reason = "forum_posted"
+        thread = self._thread([msg])
+        self.assertEqual(thread.category, "read")
+        self.assertEqual(thread.reason_code, "ticket_notice_watched")
+        self.assertIn("フォーラム", thread.reason)
+        self.assertIn("通知", thread.tags)
+
+    def test_watched_ticket_with_request_words_is_read(self):
+        thread = self._thread([self._notice("other")])
+        self.assertEqual(thread.category, "read")
+        self.assertEqual(thread.reason_code, "ticket_notice_watched")
+        self.assertIn("監視中", thread.reason)
+        self.assertIn("通知", thread.tags)
+        self.assertNotIn("要返信", thread.tags)
+        self.assertEqual(thread.open_inbound_requests, 0)
+
+    def test_notice_reason_wins_over_noise_words(self):
+        thread = self._thread(
+            [self._notice("other", body="自動配信のチケット更新です。ご対応ください。")]
+        )
+        self.assertEqual(thread.category, "read")
+        self.assertEqual(thread.reason_code, "ticket_notice_watched")
+        self.assertNotEqual(thread.reason_code, "noise")
+
+    def test_own_activity_notice_is_read(self):
+        thread = self._thread([self._notice("own")])
+        self.assertEqual(thread.category, "read")
+        self.assertEqual(thread.reason_code, "ticket_notice_own_activity")
+        self.assertIn("自分の操作", thread.reason)
+
+    def test_assigned_to_me_notice_stays_act(self):
+        thread = self._thread([self._notice("me")])
+        self.assertEqual(thread.category, "act")
+        self.assertIn("要返信", thread.tags)
+        self.assertIn("通知", thread.tags)
+
+    def test_unknown_role_does_not_downgrade(self):
+        thread = self._thread([self._notice("unknown")])
+        self.assertEqual(thread.category, "act")
+        self.assertIn("通知", thread.tags)
+
+    def test_notice_does_not_close_an_open_human_request(self):
+        thread = self._thread(
+            [
+                message(
+                    id="m1",
+                    conversation_id="notice-open",
+                    subject="見積",
+                    received_at="2026-11-10T09:00:00+09:00",
+                    body="見積をお願いします。",
+                ),
+                self._notice("other", conversation_id="notice-open", subject="見積"),
+            ]
+        )
+        self.assertEqual(thread.category, "act")
+        self.assertEqual(thread.reason_code, "open_inbound_request")
+        self.assertEqual(thread.open_inbound_requests, 1)
+        self.assertIn("通知", thread.tags)
+
+    def test_notice_does_not_close_my_open_request(self):
+        thread = self._thread(
+            [
+                message(
+                    id="m1",
+                    conversation_id="notice-wait",
+                    subject="確認",
+                    sender_name="自分",
+                    sender_email="me@example.invalid",
+                    to=["customer@example.invalid"],
+                    is_from_me=True,
+                    sent_at="2026-11-10T09:00:00+09:00",
+                    received_at=None,
+                    body="確認してください。",
+                ),
+                self._notice("other", conversation_id="notice-wait", subject="確認"),
+            ]
+        )
+        self.assertEqual(thread.category, "wait")
+        self.assertEqual(thread.reason_code, "open_outbound_request")
+        self.assertEqual(thread.open_outbound_requests, 1)
+
+    def test_notice_does_not_close_my_promise(self):
+        thread = self._thread(
+            [
+                message(
+                    id="m1",
+                    conversation_id="notice-promise",
+                    subject="提出",
+                    sender_name="自分",
+                    sender_email="me@example.invalid",
+                    to=["customer@example.invalid"],
+                    is_from_me=True,
+                    sent_at="2026-11-10T09:00:00+09:00",
+                    received_at=None,
+                    body="明日送ります。",
+                ),
+                self._notice("other", conversation_id="notice-promise", subject="提出"),
+            ]
+        )
+        self.assertEqual(thread.category, "act")
+        self.assertEqual(thread.reason_code, "open_outbound_promise")
+        self.assertEqual(thread.open_outbound_promises, 1)
+
+    def test_direction_guard_keeps_ai_from_making_notice_act(self):
+        thread = Thread(
+            id="t1",
+            subject="件名",
+            category="act",
+            reason="返信が必要。",
+            reason_code="to_unanswered",
+            messages=[self._notice("other")],
+        )
+        thread.addressed = "to"
+        enforce_direction_guard(thread, CONFIG)
+        self.assertEqual(thread.category, "read")
+        self.assertEqual(thread.reason_code, "ticket_notice_watched")
+        self.assertIn("監視中", thread.reason)
 
 
 class ClassifyTest(unittest.TestCase):
@@ -1354,6 +1505,22 @@ class WaitCardRecipientsTest(unittest.TestCase):
 
 
 class ThreadGroupingTest(unittest.TestCase):
+    def test_only_matching_topics_reach_distinct_id_comparison(self):
+        from situation_board import classify
+
+        rows = [message(id=str(i), conversation_id=str(i), conversation_topic=f"案件{i}")
+                for i in range(80)]
+        rows.extend(message(id=f"r{i}", conversation_id=f"r{i}",
+                            conversation_topic=f"Re: 案件{i}", subject="Re: 確認")
+                    for i in (78, 79))
+        with mock.patch.object(classify, "_thread_group_can_merge_distinct_ids",
+                               wraps=classify._thread_group_can_merge_distinct_ids) as compare:
+            threads = build_threads(rows, CONFIG, AS_OF)
+        self.assertEqual(len(threads), 80)
+        self.assertEqual(sorted(sorted(m.id for m in t.messages) for t in threads
+                                if len(t.messages) > 1), [["78", "r78"], ["79", "r79"]])
+        self.assertEqual(compare.call_count, 2)
+
     """ConversationID がない・混ざる・件名が変わる場合のまとめ方。"""
 
     def _thread_id(self, key: str) -> str:
@@ -1811,6 +1978,15 @@ class ThreadGroupingTest(unittest.TestCase):
         self.assertEqual(len(threads), 1)
         self.assertEqual(threads[0].conversation_key_kind, "merged_conversation_topic")
         self.assertEqual(threads[0].conversation_id_distinct_count, 2)
+
+        # プロジェクトを特定できない場合は、同じ番号でも別の仕事として残す。
+        cfg = {**CONFIG, "sources": {"gitlab": {"enabled": True, "base_url": "https://tickets.test"}}}
+        self.assertEqual(len(build_threads([first, second], cfg, AS_OF)), 2)
+        first.body = "https://tickets.test/a/-/issues/47"
+        second.body = "https://tickets.test/b/-/issues/47"
+        self.assertEqual(len(build_threads([first, second], cfg, AS_OF)), 2)
+        second.body = first.body
+        self.assertEqual(len(build_threads([first, second], cfg, AS_OF)), 1)
 
     def test_changed_subject_reply_uses_references(self):
         parent = message(

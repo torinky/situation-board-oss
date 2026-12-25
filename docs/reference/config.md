@@ -2,7 +2,7 @@
 status: active
 type: reference
 owner: torinky
-updated: 2026-12-11
+updated: 2026-12-20
 applies_to: v0.1.51
 supersedes: []
 superseded_by: null
@@ -109,8 +109,35 @@ Outlook を使うか、AI を使うか、接続先、モデルID、APIキーの�
 | `ticket_system` | 正本にするシステム。`redmine` または `gitlab` | `redmine` |
 | `ticket_id_format` | `prefixed` または `native` | `prefixed` |
 
-v0.1 では外部チケットの API 取得をしない。
-MVP では件名と本文の明示番号だけを拾う。
+「設定」→「連携」で利用するサービスと対象プロジェクトを選ぶ。既定は無効。
+`sources.redmine` と `sources.gitlab` にそれぞれ `project_ids`（数値 ID の配列）、`interval_minutes`（1〜1440、既定15）、`scope` を持つ。
+`assigned` は自分の担当、`related` は確認依頼を含む範囲、`watching` は参照を含む範囲。
+
+返信のコメント投稿は初期状態では無効。「設定」→「連携」で Redmine または GitLab を開く。
+対象プロジェクトを選び、「回答のコメント投稿」で追加を許可するプロジェクトだけを選ぶ。
+保存時に本人と対象を読み取り専用で確認する。保存ではコメントを送らない。
+以下の `comment_target` は設定ダイアログが保存する例。
+
+```json
+{
+  "comment_target": {
+    "base_url": "https://tickets.test",
+    "user_id": 5,
+    "project_ids": [101, 202]
+  }
+}
+```
+
+上記は匿名の例。`base_url` は同じサービスの連携設定と合わせる。`user_id` は API で確認できる本人の数値 ID。
+`project_ids` は投稿を認めるプロジェクトの数値 ID。読み取り対象にも含める。
+[回答の確認手順](../workflow.md)と[権限・取得範囲](sources/redmine-gitlab.md)を参照する。
+選択なし、両方有効、ダミー起動では課題の定期取得を開始しない。
+接続先と環境変数名は導入時に設定した組だけを使う。URL は HTTPS とする。
+追加の組は各サービスの `allowed_connections` に `base_url` と `api_key_env` を持つオブジェクトの配列で指定する。
+画面からこの許可リストや秘密の値は変更できない。接続確認は設定を保存せず、対象別に少量だけ読む。
+「設定」→「Outlook と画面」の期限フラグは、初期値が「読み取りのみ」。
+`sources.outlook.flag_sync` は `read` または `explicit`。後者では本人が指定した1通の期限、完了、取り消しだけを反映する。
+接続確認は読み取り専用。未反映の操作は設定を戻しても再送しない。
 
 `site/config.json` の値が空またはプレースホルダーのときは、
 client-setup の環境変数を読む。
@@ -128,6 +155,7 @@ API キーの値は設定ファイルへ複写しない。
 |---|---|
 | `identity.me_emails` | 自分のメールアドレス。To / CC と社内ドメインの判定に使う |
 | `identity.me_names` | 自分の表示名。アドレスが取れないときの近似に使う |
+| `identity.tracker_accounts` | チケット管理ツールの自分のユーザー名。`{"redmine": [], "gitlab": [], "github": []}`。通知の役割照合だけに使い、ログ、キャッシュ、持ち帰り zip に出さない。Redmine は通知メールの担当者・更新者の照合にだけ使う |
 | `identity.team_emails` | チームのメールアドレス。完全一致だけを `team` の判定に使う |
 | `identity.team_names` | チームの表示名。`team` の判定に使う |
 | `identity.customer_values` | 顧客のドメインまたはメールアドレス。`customer` の判定に使う |
@@ -150,6 +178,13 @@ API キーの値は設定ファイルへ複写しない。
 （大文字小文字を区別しない）で判定する。自分のメールアドレスのドメインは、
 社内が `domain` 方式のときだけ社内として扱う。
 どれにも一致せずドメインがある相手は `external`（他社）にし、顧客やパートナーと推測しない。
+
+Redmine の通知では、`identity.tracker_accounts.redmine` を担当者・更新者の照合に使う。
+`identity.tracker_accounts.redmine` が空で、`sources.redmine.base_url` と API キーが設定されているときは、
+起動時に `/users/current.json` から自分のユーザー名を取得して保存する。
+取得できないときは、`identity.me_emails` の `@` より前を候補として使う。
+どちらもなければ役割は `unknown` になり、通知は「通知」タグだけが付く。
+GitLab と GitHub はヘッダに通知理由が入るため、ユーザー名は使わない。
 
 表示名（ラベル）は1人または1チームを1つの文字列として保存する。
 「山田 太郎」のように空白を含めてよい。設定画面では空白で分割しない。
@@ -206,8 +241,8 @@ client-setup が既にある PC では、その Python を再利用する。
 `python_version`、`pywin32_version` を持つ。
 `source` は配布物の種類で、`bundled`（standalone）か `client-setup` である。
 `python_mode` は実際の扱いで、`copied`（同梱を複写）、`reused`（既存を再利用）、
-`shared`（client-setup の共有 Python）のどれかである。
-`python` は `%LOCALAPPDATA%\EdgeAI\bin\python\python\python.exe` を指す。
+`shared`（共通キットか client-setup の Python を共用）のどれかである。
+`python` は、共通キットの `edgeai-common-v1` の中か、`%LOCALAPPDATA%\EdgeAI\bin\python\python\python.exe` を指す。
 環境変数は起動用 `.cmd` が `setlocal` の中で設定する。
 通常はユーザー環境変数とマシン環境変数を変更しない。
 ただし、初回設定の最後に同意したときだけ、未設定の
@@ -258,8 +293,9 @@ client-setup が同じ変数を使っている場合は消さない。
 | `ai.organize_enabled` | 起動後に7日分を少しずつ整理する。設定画面の「自動整理」で変える | `true` |
 | `ai.organize_days` | 整理する日数 | `7` |
 | `ai.organize_interval_seconds` | 未分類が残っている間の間隔（秒）。0 で自動整理を止める | `60` |
-| `ai.organize_summary_seconds` | 要約を作り直す間隔（秒） | `600` |
+| `ai.organize_summary_seconds` | 要約を作り直す間隔（秒） | `1800` |
 | `ai.organize_diff_seconds` | 整理が終わったあと、新着差分を見る間隔（秒） | `300` |
+| `ai.organize_jitter_seconds` | 起動直後の自動整理と自動 `AI調整` をばらつかせる最大秒数 | `60` |
 | `ai.organize_batch_threads` | 1回に分類するスレッド数 | `10` |
 | `ai.temperature` | 生成の温度 | `0.1` |
 | `ai.json_mode` | `response_format=json_object` を付けるか | `false` |
@@ -269,9 +305,14 @@ client-setup が同じ変数を使っている場合は消さない。
 | `ai.max_tokens_daily` | 日次要約の出力上限 | `2600` |
 | `ai.max_tokens_weekly` | 週次要約の出力上限 | `3200` |
 | `ai.max_tokens_split` | 旧分割候補の出力上限 | `1600` |
-| `ai.max_tokens_split_action` | 1単位の要処置判定の出力上限 | `1000` |
+| `ai.max_tokens_split_action` | 要処置判定のまとまりを返す出力上限 | `1600` |
 | `ai.max_tokens_split_chain` | チェーン完了の補助の出力上限 | `1200` |
-| `ai.split_action_prompt_version` | 要処置判定プロンプトの版 | `split-action-v1` |
+| `ai.max_input_tokens_classify` | 分類1回の system を含む入力上限。0 で上乗せ上限を無効にする | `6000` |
+| `ai.max_input_tokens_daily` | 日次1回の system を含む入力上限。0 で上乗せ上限を無効にする | `5000` |
+| `ai.max_input_tokens_weekly` | 週次1回の system を含む入力上限。0 で上乗せ上限を無効にする | `8000` |
+| `ai.max_input_tokens_split_action` | 要処置判定1回の system を含む入力上限 | `4000` |
+| `ai.max_input_tokens_split_chain` | チェーン補助1回の system を含む入力上限 | `5000` |
+| `ai.split_action_prompt_version` | 要処置判定プロンプトの版 | `split-action-v2` |
 | `ai.split_action_max_threads` | 要処置判定を送るスレッド数の上限 | `3` |
 | `ai.split_action_max_units` | 1回の更新で要処置判定する話題数の上限 | `8` |
 | `ai.split_chain_prompt_version` | チェーン完了の補助プロンプトの版 | `split-chain-v1` |
@@ -285,7 +326,11 @@ client-setup が同じ変数を使っている場合は消さない。
 | `ai.context_probe_max_tokens` | 調べるときに最初に送る入力のトークン数 | `32768` |
 | `ai.profile_ttl_days` | 検査結果を使う日数 | `7` |
 | `ai.retry` | HTTP 5xx と 429 の再試行回数 | `1` |
-| `ai.classify_prompt_version` | 分類プロンプトの版 | `classify-v7` |
+| `ai.retry_backoff_seconds` | 再試行の待ち時間の基準秒。失敗のたびに2倍にする | `1` |
+| `ai.retry_jitter_seconds` | 再試行の待ち時間に足す乱数の最大秒 | `0.5` |
+| `ai.retry_after_max_seconds` | `Retry-After` と再試行の待ち時間の上限秒 | `60` |
+| `ai.overload_pause_seconds` | 再試行しても 429 や 5xx が続いたあと、全処理を止める秒 | `30` |
+| `ai.classify_prompt_version` | 分類プロンプトの版 | `classify-v8` |
 | `ai.daily_prompt_version` | 日次要約プロンプトの版 | `daily-v7` |
 | `ai.weekly_prompt_version` | 週次要約プロンプトの版 | `weekly-v8` |
 | `ai.split_prompt_version` | 分割候補プロンプトの版 | `split-v1` |

@@ -2,8 +2,8 @@
 status: active
 type: reference
 owner: torinky
-updated: 2026-12-12
-applies_to: v0.1.78
+updated: 2026-12-25
+applies_to: v0.1.93
 supersedes: []
 superseded_by: null
 ---
@@ -42,6 +42,7 @@ superseded_by: null
 5. [reference/view-schema.md](reference/view-schema.md)
 6. [reference/subagents.md](reference/subagents.md)
 7. [guides/dev-environment.md](guides/dev-environment.md)
+8. [guides/issue-management.md](guides/issue-management.md)
 
 ## 2. 現在の設計
 
@@ -50,6 +51,7 @@ superseded_by: null
 | [overview.md](overview.md) | 何を、誰のために、なぜ作るか。不変条件と非目標 |
 | [design-decisions.md](design-decisions.md) | 設計判断の要旨。個別の経緯は非公開 |
 | [reference/personas.md](reference/personas.md) | PM、担当者、チームリーダーのペルソナと利用シナリオ |
+| [reference/dashboard-persona.md](reference/dashboard-persona.md) | ボードを主に見る人の利用シナリオ |
 | [architecture.md](architecture.md) | v0.1 の構成、プロセス、データの流れ |
 | [workflow.md](workflow.md) | メールから外部チケット、追跡、予定への流れ |
 
@@ -98,6 +100,7 @@ superseded_by: null
 |---|---|
 | [guides/trial-setup.md](guides/trial-setup.md) | 試行ユーザー向けのセットアップ、ペルソナ別の設定 |
 | [guides/dev-environment.md](guides/dev-environment.md) | 開発の主環境、初回セットアップ、日常の検査 |
+| [guides/issue-management.md](guides/issue-management.md) | issue の作り方、push 済みのコミットを正本にする進捗の同期、機械検査 |
 | [guides/features.md](guides/features.md) | できることの簡単な紹介 |
 | [guides/getting-started.md](guides/getting-started.md) | 起動、設定、画面の見方 |
 | [guides/airgap-deploy.md](guides/airgap-deploy.md) | エアギャップ先への持ち込み、導入、受入、更新、戻す |
@@ -107,6 +110,7 @@ superseded_by: null
 | [guides/ai-setup.md](guides/ai-setup.md) | AI の設定と有効化 |
 | [guides/prompt-tuning.md](guides/prompt-tuning.md) | 基本プロンプト、ペルソナ、追加指示によるプロンプトの調整 |
 | [guides/calendar-setup.md](guides/calendar-setup.md) | 予定表の有効化とログでの確認 |
+| [guides/airgap-verification.md](guides/airgap-verification.md) | 期限の競合、検索と連携の確認手順 |
 | [guides/logging.md](guides/logging.md) | ログの確認と持ち帰り zip |
 | [guides/troubleshooting.md](guides/troubleshooting.md) | 導入、取得、AI、更新の切り分け |
 
@@ -114,6 +118,7 @@ superseded_by: null
 
 | 文書 | 内容 |
 |---|---|
+| [releases/v0.1.93.md](releases/v0.1.93.md) | 0.1.93 の仕事一覧とチケット連携、期限とフラグの反映、画面・検索・分類の改善 |
 | [releases/v0.1.78.md](releases/v0.1.78.md) | 0.1.78 の変更、添付、導入手順 |
 | [releases/v0.1.72.md](releases/v0.1.72.md) | 0.1.72 の変更、添付、導入手順 |
 | [releases/v0.1.54.md](releases/v0.1.54.md) | 0.1.54 の変更、添付、導入手順 |

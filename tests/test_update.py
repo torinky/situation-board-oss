@@ -226,6 +226,23 @@ class UpdateTests(unittest.TestCase):
         log = json.loads(next((home / "logs").glob("update-*.json")).read_text(encoding="utf-8"))
         self.assertEqual(log["app_lifecycle"], lifecycle)
 
+    def test_installed_but_restart_failed_is_a_warning(self):
+        latest, _, _ = make_package(self.base, "1.0.1")
+        home = make_home(self.base, "1.0.0", manifest=latest)
+
+        def runner(**kwargs):
+            (home / "current.txt").write_text("1.0.1\n", encoding="utf-8")
+            return {"app_lifecycle": {"restart": {"ok": False, "reason": "restart_timeout"}}}
+
+        with mock.patch.object(update.install, "write_airgap_update") as airgap:
+            record = update.run(home, yes=True, install_runner=runner)
+        self.assertEqual(record["result"], "warn")
+        self.assertEqual(record["reason"], "restart_timeout")
+        self.assertFalse(record["current_unchanged"])
+        self.assertEqual(airgap.call_args.kwargs["result"], "warn")
+        self.assertEqual(airgap.call_args.kwargs["reason"], "restart_timeout")
+        self.assertEqual(airgap.call_args.kwargs["current_after"], "1.0.1")
+
     def test_same_version_is_noop(self):
         latest, _, _ = make_package(self.base, "1.0.0")
         home = make_home(self.base, "1.0.0", manifest=latest)

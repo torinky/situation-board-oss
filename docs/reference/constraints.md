@@ -158,6 +158,7 @@ Windows でだけ起きる開発上の問題は [windows-dev.md](windows-dev.md)
 - **設計:** `EDGEAI_HOME` は両方の版で読む。
   standalone も `%EDGEAI_HOME%\bin\python\python\python.exe` を使う。
   既に Python があれば複写せず再利用する。
+  共通キット 33 以降の `edgeai-common-v1\python-path.txt` が指す Python を使えるときは、先にそれを選ぶ（ADR-0198）。
   選んだ Python は `runtime.json` に固定する。
   `launcher.cmd` は `setlocal` の中で `SB_*` と `PYTHON*` を設定する。
   通常は `setx`、レジストリ、システム PATH を使わない。

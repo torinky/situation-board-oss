@@ -1,0 +1,19 @@
+{
+  "as_of": "2026-12-09T12:00:00+09:00",
+  "period": {"start": "2026-12-09T00:00:00+09:00", "end": "2026-12-09T12:00:00+09:00"},
+  "messages": [
+    {
+      "id": "act-ownership-cc-1",
+      "subject": "進捗共有 10001",
+      "sender_name": "部下B",
+      "sender_email": "member@example.invalid",
+      "to": ["顧客A <customer@example.invalid>"],
+      "cc": ["me@example.invalid"],
+      "received_at": "2026-12-09T10:00:00+09:00",
+      "folder": "inbox",
+      "is_from_me": false,
+      "conversation_id": "conv-act-ownership-cc",
+      "body": "見積書を共有します。"
+    }
+  ]
+}

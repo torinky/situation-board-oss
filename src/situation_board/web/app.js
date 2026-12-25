@@ -90,14 +90,30 @@
     return e;
   }
 
-  function post(url, body) {
+  function post(url, body, options) {
+    options = options || {};
+    var controller = options.timeoutMs && window.AbortController ? new window.AbortController() : null;
+    var timer = null;
+    var init = {
+      method: 'POST',
+      keepalive: !!body && body.action === 'complete_batch',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body || {})
+    };
+    if (controller) { init.signal = controller.signal; }
+    function done() {
+      if (timer !== null) { clearTimeout(timer); timer = null; }
+    }
     try {
-      return fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body || {})
-      }).then(function (r) { return r.json().then(function (v) { return { ok: r.ok, value: v }; }); });
+      var request = fetch(url, init);
+      if (controller) {
+        timer = setTimeout(function () { controller.abort(); }, options.timeoutMs);
+      }
+      return request.then(function (r) {
+        return r.json().then(function (v) { return { ok: r.ok, value: v }; });
+      }).then(function (result) { done(); return result; }, function (error) { done(); throw error; });
     } catch (e) {
+      done();
       return window.Promise.reject(e);
     }
   }
@@ -213,42 +229,62 @@
     bar.appendChild(el('i'));
     backgroundStatus.appendChild(top);
     backgroundStatus.appendChild(bar);
+    backgroundStatus.appendChild(el('span', 'sb-bg-detail'));
     document.body.appendChild(backgroundStatus);
     return backgroundStatus;
   }
 
-  var archiveDoneAt = 0;
-
-  function renderArchiveStatus(data) {
-    var panel = ensureBackgroundStatus();
-    if (panel.dataset.owner === 'auto' && !panel.hidden) { return; }
-    var running = data && data.running === true;
-    var cursor = (data && data.cursor) || {};
-    var total = Number(cursor.total_folders || 0);
-    var index = Number(cursor.folder_index || 0);
-    var messages = Number((data && data.messages) || 0);
-    var partial = !running && data && data.last && data.last.partial === true;
-    var active = running || partial;
-    if (!data || (!active && !messages && !total)) {
-      panel.hidden = true;
-      return;
+  // 背景処理は同じ枠を使う。操作中の退避は CSS、処理間の優先順位はここだけで決める。
+  var backgroundTasks = new Map();
+  function showBackground(owner, value) {
+    if (value) { backgroundTasks.set(owner, value); }
+    else { backgroundTasks.delete(owner); }
+    var next = Array.from(backgroundTasks.keys()).sort(function (a, b) {
+      return backgroundTasks.get(b).priority - backgroundTasks.get(a).priority;
+    })[0];
+    if (!next) { if (backgroundStatus) { backgroundStatus.hidden = true; } return; }
+    var panel = ensureBackgroundStatus(), task = backgroundTasks.get(next);
+    panel.dataset.owner = next;
+    panel.classList.toggle('sb-archive-progress', next === 'archive');
+    function set(selector, text) {
+      var node = panel.querySelector(selector);
+      if (node.textContent !== text) { node.textContent = text; }
     }
-    if (!active && !archiveDoneAt) { archiveDoneAt = Date.now(); }
-    if (!active && Date.now() - archiveDoneAt > 12000) {
-      panel.hidden = true;
-      return;
-    }
-    if (active) { archiveDoneAt = 0; }
-    var percent = total > 0 ? Math.round((Math.min(index, total) / total) * 100) : 0;
-    if (!active) { percent = 100; }
-    panel.dataset.owner = 'archive';
+    set('.sb-bg-label', task.label); set('.sb-bg-pct', task.count);
+    set('.sb-bg-detail', task.detail || '');
+    panel.querySelector('.sb-bg-bar').hidden = task.percent == null;
+    panel.querySelector('.sb-bg-bar i').style.width = (task.percent || 0) + '%';
+    panel.title = task.title || task.detail || task.label;
     panel.hidden = false;
-    panel.querySelector('.sb-bg-label').textContent =
-      running ? '検索用の保管' : (partial ? '検索用の保管（続き待ち）' : '検索用の保管 完了');
-    panel.querySelector('.sb-bg-pct').textContent = percent + '%';
-    panel.querySelector('.sb-bg-bar i').style.width = percent + '%';
-    panel.title = messages + '件 ・ ' + Math.min(index, total) + '/' + total + 'フォルダ';
   }
+
+  var archiveDoneAt = 0;
+  function renderArchiveStatus(data) {
+    var running = data.running === true, cursor = data.cursor || {}, last = data.last || {};
+    var total = Number(cursor.total_folders || last.folders || 0), index = Number(cursor.folder_index || 0);
+    var pending = Number(data.pending || 0);
+    var complete = !pending && !running && last.ok === true && last.done === true;
+    if (!complete) { archiveDoneAt = 0; }
+    else if (!archiveDoneAt) { archiveDoneAt = Date.now(); }
+    function show(label, count, detail, percent) {
+      showBackground('archive', {priority:1,label:label,count:count,detail:detail,percent:percent});
+    }
+    if (pending && (index >= total || (!running && last.ok === false))) {
+      show('過去メールの一部を保留', '保留 ' + pending + '件', '未取得分は自動で再試行します。');
+    } else if (data.state === 'error' || (!running && last.ok === false && last.error !== 'busy')) {
+      show('過去メールを取得できません', '再試行待ち', 'Outlook の起動を確認してください。');
+    } else if (complete && Date.now() - archiveDoneAt < 12000) {
+      if (data.messages) { show('過去メールの取り込み完了', total + ' / ' + total + ' フォルダ', '保留はありません。', 100); }
+      else { show('過去メールの取り込み', '0件', '対象のメールはありません。'); }
+    } else if (!complete && (running || last.partial || index || cursor.item_offset || pending)) {
+      var detail = total && index < total ? (index + 1) + '番目のフォルダ · ' + (cursor.item_offset || 0) + '件確認済み' : '';
+      if (pending) { detail += ' · 保留 ' + pending + '件'; }
+      show(running ? '過去メールを取り込み中' : '次の取り込みまで待機中',
+        total ? index + ' / ' + total + ' フォルダ' : '準備中', detail,
+        total && index < total ? Math.min(99, Math.round(index * 100 / total)) : null);
+    } else { showBackground('archive', null); }
+  }
+  if (window.SB_PREVIEW) { window.SB.renderArchiveStatus = renderArchiveStatus; }
 
   function maybeOpenFolderSetup() {
     if (typeof window.SB_OPEN_SETTINGS !== 'function') { return; }
@@ -264,7 +300,7 @@
 
   function pollArchive() {
     fetch('/api/archive/status').then(function (r) { return r.json(); }).then(function (data) {
-      if (data && (data.running || data.messages || data.cursor)) {
+      if (data && (data.running || data.last || data.state || data.cursor)) {
         renderArchiveStatus(data);
       }
     }).catch(function () {
@@ -795,10 +831,15 @@
     });
   };
 
-  function useView(data) {
+  function useView(data, completed) {
     if (!data || !window.SB || typeof window.SB.render !== 'function') { return false; }
-    lastViewStamp = data.generated_at || null;
-    window.SB.render(data);
+    if (data.scope && data.scope.days && Number(data.scope.days) !== displayDays) {
+      pollView();
+      return true;
+    }
+    if (requestedDays === null) { viewSequence += 1; }
+    lastViewStamp = viewStamp(data);
+    window.SB.render(data, completed);
     return true;
   }
 
@@ -959,6 +1000,77 @@
     }).then(actionEnd);
   };
 
+  window.SB_RECHECK_TICKETS = function () {
+    return post('/api/work/recheck', {}).then(function (r) {
+      if (!r.ok || !r.value.ok) { throw new Error('work'); }
+      notice('チケットを再確認しています。取得後に一覧を更新します。');
+      window.setTimeout(pollView, 1500);
+    });
+  };
+
+  window.SB_REPLY_COMMENT = function (action, fields) {
+    return post('/api/work/comment/' + action, fields).then(function (r) {
+      if (!r.ok || !r.value.ok) { throw new Error('comment'); }
+      return r.value.result;
+    });
+  };
+
+  window.SB_INSPECT_WORK = function (kind, fields) {
+    return post(kind === 'compare' ? '/api/work/compare' : '/api/work/proposal', fields).then(function (r) {
+      if (!r.ok || !r.value.ok) { throw new Error('work'); }
+      return r.value.result;
+    });
+  };
+
+  window.SB_CHANGE_WORK = function (action, threadId, key, previousKey, fields) {
+    var payload = Object.assign({}, fields, {action:action, thread_id:threadId, key:key, previous_key:previousKey, days:displayDays});
+    return post('/api/work', payload).then(function (r) {
+      if (!r.ok || !r.value.ok || !useView(r.value.view)) { throw new Error('work'); }
+      return r.value.url;
+    });
+  };
+
+  window.SB_CHECK_FLAG = function () {
+    return post('/api/settings/flag-probe', {}).then(function (r) {
+      if (!r.ok || !r.value) { throw new Error('probe'); }
+      return r.value;
+    });
+  };
+
+  window.SB_READ_TODOS = function () {
+    return post('/api/work/todos', {}).then(function (response) {
+      if (!response.ok || !response.value || response.value.status !== 'ok') { throw new Error('todo_view'); }
+      return response.value;
+    });
+  };
+
+  window.SB_COMPLETE_FLAGS = function (items, received) {
+    return post('/api/work/flag', {action:'complete_batch', items:items, days:displayDays}).then(function (r) {
+      if (!r.ok || !r.value.ok || !Array.isArray(r.value.statuses) || r.value.statuses.length !== items.length) {
+        throw new Error('flag');
+      }
+      received();
+      var results = items.map(function (item, i) { return {key:item.key, status:r.value.statuses[i]}; });
+      if (!useView(r.value.view, results)) { throw new Error('flag_view'); }
+      return results;
+    });
+  };
+
+  window.SB_CHANGE_FLAG = function (job, action, due) {
+    return post('/api/work/flag', {action:action, key:job.key, version:job.flag_sync.version,
+      due:due, days:displayDays}, { timeoutMs: 25000 }).then(function (r) {
+      if (!r.ok || !r.value.ok || !useView(r.value.view)) { throw new Error('flag'); }
+      return r.value.view;
+    });
+  };
+
+  window.SB_CHECK_TICKETS = function (options) {
+    return post('/api/settings/tickets', options).then(function (r) {
+      if (!r.ok || !r.value || !r.value.ok) { throw new Error((r.value || {}).error || 'ticket_response'); }
+      return r.value.projects;
+    });
+  };
+
   window.SB_LOAD_SETTINGS = function () {
     return get('/api/settings').then(function (r) {
       if (!r.ok) { throw new Error((r.value && r.value.error) || 'settings'); }
@@ -996,6 +1108,15 @@
     });
   };
 
+  window.SB_FETCH_TRACKER_LOGIN = function (tool) {
+    return post('/api/settings/tracker-account', { tool: tool || 'redmine' }).then(function (r) {
+      if (!r.ok || !r.value.ok) {
+        throw new Error((r.value && r.value.error) || 'tracker_account');
+      }
+      return r.value;
+    });
+  };
+
   window.SB_RESET_DISPLAY = function () {
     return post('/api/settings/reset-display', { confirm: true }).then(function (r) {
       if (!r.ok || !r.value.ok) {
@@ -1007,7 +1128,7 @@
 
   window.SB_SETTINGS = function (payload) {
     actionStart('設定を保存しています');
-    var chain = post('/api/settings', payload || {}).then(function (r) {
+    var chain = post('/api/settings', Object.assign({}, payload || {}, { days: displayDays })).then(function (r) {
       if (!r.ok || !r.value.ok) { throw new Error((r.value && r.value.error) || 'settings'); }
       if (!useView(r.value.view)) { notice('画面を更新できませんでした。もう一度お試しください。'); return true; }
       syncSoon();
@@ -1140,27 +1261,15 @@
   function renderBackground(data) {
     var display = (data && data.display) || 'compact';
     var running = !!(data && data.status === 'running' && !data.manual);
-    if (!running || display !== 'compact') {
-      if (backgroundStatus && backgroundStatus.dataset.owner !== 'archive') {
-        backgroundStatus.hidden = true;
-      }
-      return;
-    }
-    ensureBackgroundStatus();
-    backgroundStatus.dataset.owner = 'auto';
-    backgroundStatus.querySelector('.sb-bg-label').textContent = '自動整理中';
+    if (!running || display !== 'compact') { showBackground('auto', null); return; }
     var steps = data.steps || [];
     var done = 0;
     steps.forEach(function (step) {
       if (step.status === 'done' || step.status === 'warn' || step.status === 'skip') { done += 1; }
     });
     var percent = steps.length ? Math.round((done / steps.length) * 100) : 0;
-    var pct = backgroundStatus.querySelector('.sb-bg-pct');
-    if (pct) { pct.textContent = percent + '%'; }
-    var fill = backgroundStatus.querySelector('.sb-bg-bar i');
-    if (fill) { fill.style.width = percent + '%'; }
-    backgroundStatus.title = '自動整理の進み具合。設定で表示方法を変えられる。';
-    backgroundStatus.hidden = false;
+    showBackground('auto', {priority:2,label:'自動整理中',count:percent + '%',percent:percent,
+      title:'自動整理の進み具合。設定で表示方法を変えられる。'});
   }
 
   function pollBackground() {
@@ -1192,6 +1301,12 @@
 
   var lastViewStamp = null;
   var displayDays = null;
+  var viewSequence = 0;
+  var requestedDays = null;
+
+  function viewStamp(data) {
+    return [data.generated_at, data.search_revision, data.scope && data.scope.days, data.work && data.work.revision].join('|');
+  }
 
   function initialDisplayDays() {
     var fromUrl = parseInt(queryValue('days') || '', 10);
@@ -1203,37 +1318,54 @@
     return fromMeta > 0 ? fromMeta : 7;
   }
 
-  function viewUrl() {
-    return '/api/view?days=' + encodeURIComponent(displayDays);
+  function fetchView(days) {
+    return fetch('/api/view?days=' + encodeURIComponent(days)).then(function (r) {
+      if (!r.ok) { throw new Error('view'); }
+      return r.json();
+    }).then(function (data) {
+      if (!data || !data.generated_at || (data.scope && Number(data.scope.days) !== days)) {
+        throw new Error('range');
+      }
+      return data;
+    });
   }
 
   function pollView() {
-    fetch(viewUrl()).then(function (r) { return r.json(); }).then(function (data) {
-      if (!data || !data.generated_at) { return; }
-      if (lastViewStamp === null) { lastViewStamp = data.generated_at; return; }
-      if (data.generated_at === lastViewStamp) { return; }
-      lastViewStamp = data.generated_at;
-      if (window.SB && typeof window.SB.render === 'function') {
-        window.SB.render(data);
+    if (requestedDays !== null) { return; }
+    var seq = ++viewSequence;
+    fetchView(displayDays).then(function (data) {
+      if (seq !== viewSequence) { return; }
+      if (viewStamp(data) === lastViewStamp) {
+        if (window.SB && window.SB.updateArchive) { window.SB.updateArchive(data.archive_revision); }
+        return;
       }
+      useView(data);
     }).catch(function () {});
   }
 
   window.SB_SET_RANGE = function (days) {
-    displayDays = Math.max(1, parseInt(days, 10) || 7);
-    window.history.replaceState(null, '', window.location.pathname + '?days=' + encodeURIComponent(displayDays));
-    fetch(viewUrl()).then(function (r) { return r.json(); }).then(function (data) {
-      if (window.SB && typeof window.SB.render === 'function') {
-        lastViewStamp = data.generated_at || null;
-        window.SB.render(data);
-      }
-    }).catch(function (e) { notice('表示期間を変えられません: ' + e.message); });
+    var target = Math.min(90, Math.max(1, parseInt(days, 10) || 7));
+    var seq = ++viewSequence;
+    requestedDays = target;
+    fetchView(target).then(function (data) {
+      if (seq !== viewSequence) { return; }
+      requestedDays = null;
+      displayDays = target;
+      post('/api/client-event', {event:'activity', name:'range', days:target}).catch(function () {});
+      window.history.replaceState(null, '', window.location.pathname + '?days=' + displayDays);
+      useView(data);
+    }).catch(function () {
+      if (seq !== viewSequence) { return; }
+      requestedDays = null;
+      post('/api/client-event', {event:'activity', name:'range_error', days:target}).catch(function () {});
+      notice('表示期間を取得できませんでした。もう一度選んでください。');
+    });
   };
 
   function startViewPoll() {
-    displayDays = initialDisplayDays();
-    var initial = window.SB_DATA && window.SB_DATA.generated_at;
-    lastViewStamp = typeof initial === 'string' ? initial : null;
+    var initial = window.SB_DATA || {};
+    displayDays = Number(initial.scope && initial.scope.days) || initialDisplayDays();
+    lastViewStamp = viewStamp(initial);
     window.setInterval(pollView, 30000);
   }
 
@@ -1262,23 +1394,30 @@
 
   function reportBrowser() {
     // どのブラウザで操作が失敗したかを、次のログで分かるようにする。
+    var reduceMotion = false;
+    try {
+      reduceMotion = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+    } catch (e) { reduceMotion = false; }
     var info = {
       user_agent: String(navigator.userAgent || '').slice(0, 240),
       fetch: typeof window.fetch === 'function',
       promise: typeof window.Promise === 'function',
-      url_search_params: typeof window.URLSearchParams === 'function'
+      url_search_params: typeof window.URLSearchParams === 'function',
+      reduced_motion: reduceMotion,
+      animations_enabled: document.documentElement.getAttribute('data-sb-motion') !== 'reduce'
     };
     post('/api/client-info', info).catch(function () {});
   }
 
   function start() {
     reportBrowser();
+    window.addEventListener('sb-motion-change', reportBrowser);
     window.SB_REFRESH = startRefresh;
     firstRunBanner();
     startViewPoll();
     startBackgroundPoll();
     if (queryValue('days')) {
-      window.SB_SET_RANGE(displayDays);
+      window.SB_SET_RANGE(initialDisplayDays());
     }
     resumeProgress();
     pollArchive();

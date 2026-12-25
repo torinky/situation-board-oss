@@ -27,6 +27,12 @@ import app_control  # noqa: E402
 # 「起動できない」と誤って伝える。
 DEFAULT_WAIT_SECONDS = 300.0
 
+JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
+# 画面からの更新は CREATE_BREAKAWAY_FROM_JOB を付けた子プロセスだけ Job の外へ出す。
+# これを許さない Job の中では、古い版を止めたときに更新処理と新しいランチャーまで終了する。
+JOB_OBJECT_LIMIT_BREAKAWAY_OK = 0x800
+JOB_LIMIT_FLAGS = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK
+
 
 class WindowsJob:
     """ランチャーが強制終了しても子プロセスを残さない Job Object。"""
@@ -88,7 +94,7 @@ class WindowsJob:
             if not handle:
                 return
             info = ExtendedLimits()
-            info.BasicLimitInformation.LimitFlags = 0x2000  # KILL_ON_JOB_CLOSE
+            info.BasicLimitInformation.LimitFlags = JOB_LIMIT_FLAGS
             if not kernel32.SetInformationJobObject(
                 handle, 9, ctypes.byref(info), ctypes.sizeof(info)
             ):
@@ -185,15 +191,13 @@ def stop_splash(home: Path, process: subprocess.Popen | None) -> None:
 
 
 def heartbeat_managed(home: Path) -> bool:
-    """アプリウィンドウを追えないときだけ、サーバ側の heartbeat を使う。"""
-    if not browser_enabled(home):
-        return False
-    try:
-        from situation_board import browser
+    """画面を開く環境ではサーバ側の heartbeat を使う。
 
-        return browser.find_app_browser() is None
-    except Exception:  # noqa: BLE001 - 判定できないときは安全側で heartbeat を使う
-        return True
+    ブラウザのプロセスを追えても、既定のブラウザへのフォールバックや
+    プロセスの残存でウィンドウの終了を取りこぼすことがある。
+    画面からの ``/api/leave`` でもサーバが終了できるように常に有効にする。
+    """
+    return browser_enabled(home)
 
 
 def failure_text(reason: str) -> str:
@@ -328,8 +332,7 @@ def start_server(
     extra_args: list[str] | None = None,
 ) -> subprocess.Popen[str] | None:
     env = os.environ.copy()
-    src = app / "src"
-    env["PYTHONPATH"] = str(src) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    env.pop("PYTHONPATH", None)
     env.setdefault("PYTHONUTF8", "1")
     env.setdefault("PYTHONIOENCODING", "utf-8")
     env.setdefault("PYTHONNOUSERSITE", "1")
@@ -339,8 +342,7 @@ def start_server(
         env.pop("SB_MANAGED_WINDOW", None)
     command = [
         sys.executable,
-        "-m",
-        "situation_board",
+        "-X", "utf8", str(app / "run.py"),
         "serve",
         "--no-browser",
         "--config",
@@ -439,18 +441,27 @@ def wait_for_server(server: subprocess.Popen) -> str:
 
 def stop_server(home: Path, server: subprocess.Popen | None) -> bool:
     result = app_control.stop(home, timeout=5.0)
-    if result.get("ok"):
-        app_control.clear_shutdown_request(home)
-        return True
-    terminate_process(server)
-    pid = None
-    try:
-        pid = app_control.read_instance(home).get("pid")
-    except Exception:  # noqa: BLE001 - 後始末を止めない
-        pid = None
-    app_control.clear_instance(home, int(pid) if pid else None)
+    stopped = bool(result.get("ok"))
+    if server is not None and server.poll() is None:
+        try:
+            server.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            pass
+        if server.poll() is None:
+            terminate_process(server)
+    child_stopped = server is None or server.poll() is not None
+    if server is not None:
+        pid = server.pid
+    else:
+        try:
+            pid = app_control.read_instance(home).get("pid")
+        except Exception:  # noqa: BLE001 - 後始末を止めない
+            pid = None
+    if child_stopped:
+        app_control.clear_instance(home, int(pid) if pid else None)
+        app_control.clear_stale_lock(home)
     app_control.clear_shutdown_request(home)
-    return False
+    return stopped and child_stopped
 
 
 def run(
@@ -508,9 +519,12 @@ def run(
     job = WindowsJob()
     splash = start_splash(home)
     job.assign(splash)
+    exit_reason = "launcher_exception"
+    orphan_replaced = False
     try:
         prepared = app_control.prepare(home, current=current, timeout=5.0)
         if not prepared.get("ok"):
+            exit_reason = "server_start_failed"
             record_failure(home, "server_start_failed")
             show_error("server_start_failed", dialog=dialog)
             return 1
@@ -518,12 +532,22 @@ def run(
         state = app_control.inspect(home)
         if state.get("running"):
             if str(state.get("version") or "") == current and state.get("url"):
-                if browser_enabled(home):
-                    open_existing(home, str(state["url"]))
-                return 0
-            record_failure(home, "server_start_failed")
-            show_error("server_start_failed", dialog=dialog)
-            return 1
+                # ランチャーロックを取れているのに同じ版のサーバが動いているなら、
+                # 以前のランチャーが残した孤児である。止めてから管理下で起動し直す。
+                stopped = app_control.stop(home, timeout=5.0)
+                app_control.clear_shutdown_request(home)
+                state = app_control.inspect(home)
+                if not stopped.get("ok") or state.get("running"):
+                    exit_reason = "server_start_failed"
+                    record_failure(home, "server_start_failed")
+                    show_error("server_start_failed", dialog=dialog)
+                    return 1
+                orphan_replaced = True
+            else:
+                exit_reason = "server_start_failed"
+                record_failure(home, "server_start_failed")
+                show_error("server_start_failed", dialog=dialog)
+                return 1
 
         # 画面を開くかと、サーバ側の heartbeat を使うかは別の判断である。
         # heartbeat を切っただけで画面を開かない、という取り違えをしない。
@@ -531,6 +555,7 @@ def run(
         heartbeat = heartbeat_managed(home)
         server = start_server(home, app, managed=heartbeat, extra_args=server_args)
         if server is None:
+            exit_reason = "server_start_failed"
             record_failure(home, "server_start_failed")
             show_error("server_start_failed", dialog=dialog)
             return 1
@@ -539,6 +564,7 @@ def run(
         url = wait_for_endpoint(home, current, server, timeout)
         if not url:
             terminate_process(server)
+            exit_reason = "server_start_failed"
             record_failure(
                 home,
                 "server_start_failed",
@@ -551,10 +577,13 @@ def run(
             stop_splash(home, splash)
             splash = None
             reason = wait_for_server(server)
-            if reason == "server_failed" and not app_control.shutdown_requested(home):
+            requested = app_control.shutdown_requested(home)
+            if reason == "server_failed" and not requested:
+                exit_reason = "server_stopped"
                 record_failure(home, "server_stopped")
                 show_error("server_stopped", dialog=dialog)
                 return 1
+            exit_reason = "shutdown_requested" if requested else "server_stopped"
             app_control.clear_shutdown_request(home)
             return 0
 
@@ -563,6 +592,7 @@ def run(
         stop_splash(home, splash)
         splash = None
         if mode == "none":
+            exit_reason = "window_failed"
             stop_server(home, server)
             record_failure(home, "window_failed")
             record_airgap_window(config, "none")
@@ -572,28 +602,88 @@ def run(
         reason = wait_for_window(home, server, window)
         if reason == "server_stopped":
             if app_control.shutdown_requested(home):
+                exit_reason = "shutdown_requested"
                 app_control.clear_shutdown_request(home)
                 record_window(home, "closed", "shutdown_requested", current)
                 return 0
             if server.returncode == 0:
+                exit_reason = "heartbeat_timeout"
                 record_window(home, "closed", "heartbeat_timeout", current)
                 return 0
+            exit_reason = "server_stopped"
             record_failure(home, "server_stopped")
             show_error("server_stopped", dialog=dialog)
             return 1
+        exit_reason = "window_closed"
         record_window(home, "closed", "window_closed", current)
         if not stop_server(home, server):
+            exit_reason = "stop_failed"
             record_failure(home, "stop_failed")
             show_error("stop_failed", dialog=dialog)
             return 1
         return 0
     finally:
         stop_splash(home, splash)
+        if server is not None:
+            if server.poll() is None:
+                try:
+                    stop_server(home, server)
+                except Exception:  # noqa: BLE001 - 終了処理を止めない
+                    terminate_process(server)
+            if server.poll() is None:
+                terminate_process(server)
+            if server.poll() is not None:
+                try:
+                    pid = int(server.pid)
+                except (AttributeError, TypeError, ValueError):
+                    pid = None
+                try:
+                    app_control.clear_instance(home, pid)
+                    app_control.clear_stale_lock(home)
+                except Exception:  # noqa: BLE001 - 後始末を止めない
+                    pass
         job.close()
         lock.release()
         try:
             (data / "launcher.lock").unlink()
         except OSError:
+            pass
+        try:
+            instance_present = app_control.instance_path(home).is_file()
+            instance_lock_present = app_control.lock_path(home).is_file()
+            shutdown_present = app_control.shutdown_request_path(home).is_file()
+            launcher_lock_present = (data / "launcher.lock").is_file()
+            child_exited = server is None or server.poll() is not None
+            lock_clean = os.name != "nt" or not instance_lock_present
+            launcher_lock_clean = os.name != "nt" or not launcher_lock_present
+            cleanup_ok = bool(
+                child_exited
+                and not instance_present
+                and lock_clean
+                and not shutdown_present
+                and launcher_lock_clean
+            )
+            app_control.record(
+                home,
+                "launcher_exit",
+                {
+                    "ok": cleanup_ok,
+                    "result": "clean" if cleanup_ok else "leftover",
+                    "reason": exit_reason,
+                    "method": "",
+                    "from_version": current,
+                    "to_version": current,
+                    "waited_ms": 0,
+                    "child_exited": child_exited,
+                    "orphan_replaced": orphan_replaced,
+                    "instance_present": instance_present,
+                    "instance_lock_present": instance_lock_present,
+                    "shutdown_request_present": shutdown_present,
+                    "launcher_lock_present": launcher_lock_present,
+                    "cleanup_ok": cleanup_ok,
+                },
+            )
+        except Exception:  # noqa: BLE001 - 記録できなくても終了する
             pass
 
 
@@ -608,6 +698,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--no-dialog", action="store_true", help="失敗時にダイアログを出さない")
     args, extra = parser.parse_known_args(argv)
+    if sys.pycache_prefix:
+        # ショートカットの引数で渡された場所を、子プロセスにも引き継ぐ。
+        os.environ.setdefault("PYTHONPYCACHEPREFIX", sys.pycache_prefix)
     return run(
         Path(args.home).expanduser(),
         timeout=args.timeout,

@@ -5,6 +5,9 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>デザインシステムの見本</title>
 <link rel="stylesheet" href="sb.css">
+<link rel="stylesheet" href="ticket.css">
+<link rel="stylesheet" href="../src/situation_board/web/motion.css">
+<script src="drawer.js"></script>
 <style>
   .sample { max-width: var(--sb-page-max); margin: 0 auto; padding: var(--sb-space-6) var(--sb-space-4) var(--sb-space-6); }
   .sample-head { display: grid; gap: var(--sb-space-2); margin-bottom: var(--sb-space-5); }
@@ -35,7 +38,7 @@
   <header class="sample-head">
     <h1>デザインシステムの見本</h1>
     <p>色、文字、余白、部品を1か所で確認するためのページです。実装前の確認に使います。</p>
-    <p>正本は docs/reference/ui-design-system.md です。数値と名前はこのページと一致させます。</p>
+    <p>このページは docs/reference/ui-design-system.md に合わせています。数値と名前を変えるときは、このページも直します。</p>
   </header>
 
 <section class="sample-section"><h2>色</h2><p class="sample-note">背景とのコントラスト比は文書に書いた。色だけで状態を表さない。</p><div class="sample-swatches">
@@ -64,10 +67,30 @@
 <div><code>--sb-fs-xl 1.25rem</code><span style="font-size:var(--sb-fs-xl)">次の一手を決める 画面の見出し</span></div>
 <div><code>--sb-fs-2xl 1.5rem</code><span style="font-size:var(--sb-fs-2xl)">次の一手を決める 計器の数値</span></div>
 </div></section>
+<section class="sample-section"><h2>パネルとドロワーの開閉</h2>
+<p class="sample-note">右側では左端で幅を、下側では上端で高さを調整できます。矢印キーと Home・End も使えます。</p>
+<div class="sample-row"><button type="button" id="sample-open" class="sb-btn" aria-haspopup="dialog">ドロワーを開く</button></div>
+<details class="sb-panel is-collapsible" data-state-key="sample-motion">
+<summary class="sb-panel-head"><span class="sb-panel-q">内訳を見る</span><span class="sb-caret" aria-hidden="true"></span></summary>
+<p>本文の高さと矢印の向きが一緒に変わります。動きを減らす設定ではすぐに切り替わります。</p>
+</details>
+<dialog class="sb-ticket-drawer" aria-labelledby="sample-heading">
+<div class="sb-ticket-drawer-head"><h2 id="sample-heading">仕事の詳細</h2>
+<button type="button" class="sb-btn sb-drawer-action"><svg class="sb-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg><span>閉じる</span></button></div>
+<div class="sb-ticket-drawer-body"><p>つまみをドラッグして大きさを調整します。「標準に戻す」で元の大きさに戻ります。</p></div>
+</dialog>
+<script>
+  var sample = document.querySelector('.sb-ticket-drawer');
+  document.getElementById('sample-open').addEventListener('click', window.SB_DRAWER(sample));
+  sample.querySelector('.sb-ticket-drawer-head button:last-child').addEventListener('click', function () { sample.close(); });
+</script>
+</section>
 <section class="sample-section"><h2>Button</h2><p class="sample-note">主操作は44px、副操作は40px。コンパクトは見た目32pxで、当たり判定は44px。アイコンだけは、閉じる・前後など形が定着した操作に限る。</p><div class="sample-row">
 <button type="button" class="sb-btn is-primary">保存</button>
-<button type="button" class="sb-btn">Outlook で開く</button>
+<button type="button" class="sb-btn is-compact"><svg class="sb-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h11v10H4zM15 10l5-3v10l-5-3"/></svg><span>Teams で開く</span></button>
+<button type="button" class="sb-btn is-compact"><svg class="sb-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18v12H3zM3 7l9 6 9-6"/></svg><span>Outlook で開く</span></button>
 <button type="button" class="sb-btn is-ghost">キャンセル</button>
+<button type="button" class="sb-btn sb-drawer-action is-back"><svg class="sb-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5l7 7-7 7"/></svg><span>戻る</span></button>
 <button type="button" class="sb-btn is-danger">取り消し</button>
 <button type="button" class="sb-btn"><svg class="sb-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7zM19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1-2.8 2.8-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.6v.2h-4v-.2a1.7 1.7 0 0 0-1-1.6 1.7 1.7 0 0 0-1.9.3l-.1.1L4.2 17l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.6-1H2.8v-4H3a1.7 1.7 0 0 0 1.6-1 1.7 1.7 0 0 0-.3-1.9L4.2 7 7 4.2l.1.1A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1-1.6v-.2h4V3a1.7 1.7 0 0 0 1 1.6 1.7 1.7 0 0 0 1.9-.3l.1-.1L19.8 7l-.1.1a1.7 1.7 0 0 0-.3 1.9 1.7 1.7 0 0 0 1.6 1h.2v4H21a1.7 1.7 0 0 0-1.6 1z"/></svg><span>設定</span></button>
 <button type="button" class="sb-btn is-compact"><svg class="sb-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8.1 8.1 0 0 0-14.5-4.5M4 4v5h5M4 13a8.1 8.1 0 0 0 14.5 4.5M20 20v-5h-5"/></svg><span>更新</span></button>

@@ -1,0 +1,73 @@
+/* 開閉はブラウザの open に従う。閉じる操作とフォーカス復帰に待ち時間を置かない。 */
+:root {
+  --sb-fold-time: 180ms;
+  --sb-drawer-enter: 220ms;
+  --sb-drawer-exit: 160ms;
+  --sb-open-ease: cubic-bezier(.2, .75, .25, 1);
+  --sb-close-ease: cubic-bezier(.4, 0, .8, .45);
+}
+
+:root:not([data-sb-motion="reduce"]) {
+  :is(.sb-ticket-drawer, .sb-job-drawer) {
+    --sb-offscreen: translateX(100%);
+    transition: transform var(--sb-drawer-exit) var(--sb-close-ease),
+      opacity var(--sb-drawer-exit) ease, display var(--sb-drawer-exit) allow-discrete,
+      overlay var(--sb-drawer-exit) allow-discrete;
+  }
+  @media (max-width: 984px) {
+    :is(.sb-ticket-drawer, .sb-job-drawer) { --sb-offscreen: translateY(100%); }
+  }
+  :is(.sb-ticket-drawer, .sb-job-drawer):not([open]) { transform: var(--sb-offscreen); opacity: 0; pointer-events: none; }
+  :is(.sb-ticket-drawer, .sb-job-drawer)[open] {
+    transition-duration: var(--sb-drawer-enter);
+    transition-timing-function: var(--sb-open-ease);
+  }
+  :is(.sb-ticket-drawer, .sb-job-drawer)::backdrop {
+    transition: opacity var(--sb-drawer-exit) ease, display var(--sb-drawer-exit) allow-discrete,
+      overlay var(--sb-drawer-exit) allow-discrete;
+  }
+  :is(.sb-ticket-drawer, .sb-job-drawer):not([open])::backdrop { opacity: 0; }
+  :is(.sb-ticket-drawer, .sb-job-drawer)[open]::backdrop { transition-duration: var(--sb-drawer-enter); }
+  @starting-style {
+    :is(.sb-ticket-drawer, .sb-job-drawer)[open] { transform: var(--sb-offscreen); opacity: 0; }
+    :is(.sb-ticket-drawer, .sb-job-drawer)[open]::backdrop { opacity: 0; }
+  }
+
+  details::details-content {
+    opacity: 0;
+    transition: block-size var(--sb-fold-time) var(--sb-open-ease),
+      opacity var(--sb-fold-time) ease, content-visibility var(--sb-fold-time) allow-discrete;
+  }
+  details[open]::details-content { opacity: 1; }
+  .sb-day-toggle .sb-ico:last-child,
+  .sb-w-fold summary::after,
+  summary :is(.sb-chevron, .sb-caret, .sb-fold-caret) {
+    transition: transform var(--sb-fold-time) var(--sb-open-ease);
+  }
+
+  /* 見積りの入力欄は既存の is-open と display を維持する。 */
+  @supports (interpolate-size: allow-keywords) and (transition-behavior: allow-discrete) {
+    .sb-effort-form {
+      overflow: clip;
+      transition: block-size var(--sb-fold-time) var(--sb-open-ease),
+        padding-block var(--sb-fold-time), margin-block var(--sb-fold-time),
+        opacity var(--sb-fold-time), display var(--sb-fold-time) allow-discrete;
+    }
+    .sb-effort-form:not(.is-open) {
+      block-size: 0;
+      padding-block: 0;
+      margin-block: 0;
+      opacity: 0;
+      pointer-events: none;
+    }
+    @starting-style {
+      .sb-effort-form.is-open { block-size: 0; padding-block: 0; margin-block: 0; opacity: 0; }
+    }
+  }
+}
+
+:root[data-sb-motion="reduce"] {
+  details::details-content, .sb-w-fold summary::after, :is(.sb-ticket-drawer, .sb-job-drawer)::backdrop {
+    transition: none;
+  }
+}

@@ -205,6 +205,24 @@ class SearchIndexTest(unittest.TestCase):
     def test_path_is_under_app_data_dir(self):
         self.assertEqual(self.path(), Path(self.tmp.name) / "search.sqlite3")
 
+    def test_visible_page_uses_ordered_keys_without_repeating_the_search(self):
+        search_module.sync_index(self.config, self.view)
+        for query in ("検収", "検収日程"):
+            statements = []
+            db = search_module._connect(self.path())
+            db.set_trace_callback(statements.append)
+            with mock.patch.object(search_module, "_connect", return_value=db):
+                result = search_module.search(self.config, query, limit=2)
+            self.assertGreater(result["total"], 0)
+            self.assertEqual(self.keys(result), result["keys"][:2])
+            matched_sql = [
+                sql
+                for sql in statements
+                if "JOIN search_document" in sql
+                and (" LIKE " in sql or " MATCH " in sql)
+            ]
+            self.assertEqual(len(matched_sql), 1)
+
     def test_sync_index_and_fts_or_like_search(self):
         synced = search_module.sync_index(self.config, self.view)
         self.assertEqual(synced["state"], "ready")
@@ -214,7 +232,7 @@ class SearchIndexTest(unittest.TestCase):
 
         result = search_module.search(self.config, "検収日程")
         self.assertEqual(result["state"], "ready")
-        self.assertEqual(result["schema_version"], 3)
+        self.assertEqual(result["schema_version"], 4)
         self.assertGreaterEqual(result["count"], 1)
         first = result["results"][0]
         self.assertEqual(first["key"], "mail:mail:thread:001")
@@ -358,21 +376,50 @@ class SearchIndexTest(unittest.TestCase):
         self.assertEqual(result["mode"], "fts5")
         self.assertEqual(result["results"][0]["key"], "mail:mail:thread:002")
 
-    def test_two_character_query_uses_like(self):
+    def test_two_character_query_uses_short_fts(self):
         search_module.sync_index(self.config, self.view)
         result = search_module.search(self.config, "検収")
-        self.assertEqual(result["mode"], "like")
+        self.assertEqual(result["mode"], "fts5")
         self.assertGreaterEqual(result["count"], 1)
         self.assertIn("mail:mail:thread:001", self.keys(result))
 
-    def test_short_term_with_long_term_uses_like(self):
+    def test_short_term_with_long_term_uses_short_fts(self):
         search_module.sync_index(self.config, self.view)
         result = search_module.search(self.config, "A 検収日程")
-        self.assertEqual(result["mode"], "like")
+        self.assertEqual(result["mode"], "fts5")
         self.assertEqual(self.keys(result), ["mail:mail:thread:001"])
 
+    def test_short_query_never_scans_all_columns_with_like(self):
+        search_module.sync_index(self.config, self.view)
+        statements: list[str] = []
+        real_connect = search_module._connect
+
+        def traced(path):
+            connection = real_connect(path)
+            connection.set_trace_callback(statements.append)
+            return connection
+
+        queries = [
+            ("検収", {}),
+            ("検収", {"fields": ["subject"]}),
+            ("A 検収日程", {}),
+            ("検収 OR 完了 -下書き", {}),
+            ("-検収", {}),
+        ]
+        with mock.patch.object(search_module, "_connect", side_effect=traced):
+            for query, options in queries:
+                with self.subTest(query=query, options=options):
+                    result = search_module.search(self.config, query, **options)
+                    self.assertEqual(result["state"], "ready")
+                    if result["count"]:
+                        self.assertEqual(result["mode"], "fts5")
+        self.assertFalse(
+            any(" LIKE " in sql for sql in statements),
+            [sql for sql in statements if " LIKE " in sql],
+        )
+
     def test_query_parser_handles_spaces_quotes_or_and_exclusion(self):
-        parsed = search_module._parse_query('見積　検収 OR "完了" -下書き')
+        parsed = search_module.parse_query('見積　検収 OR "完了" -下書き')
         self.assertEqual(
             [(term.text, term.phrase) for term in parsed.groups[0]],
             [("見積", False), ("検収", False)],
@@ -383,7 +430,7 @@ class SearchIndexTest(unittest.TestCase):
         )
         self.assertEqual([term.text for term in parsed.excluded], ["下書き"])
 
-        phrases = search_module._parse_query('-"見積 書" "B案件 見積"')
+        phrases = search_module.parse_query('-"見積 書" "B案件 見積"')
         self.assertEqual([term.text for term in phrases.excluded], ["見積 書"])
         self.assertEqual([term.text for term in phrases.groups[0]], ["B案件 見積"])
 
@@ -509,6 +556,9 @@ class SearchIndexTest(unittest.TestCase):
         result = search_module.search(self.config, "検収日程")
         self.assertEqual(result["mode"], "fts5")
         self.assertEqual(self.keys(result), ["mail:mail:thread:001"])
+        short = search_module.search(self.config, "検収")
+        self.assertEqual(short["mode"], "fts5")
+        self.assertIn("mail:mail:thread:001", self.keys(short))
 
     def test_like_searches_sender_and_folder(self):
         search_module.sync_index(self.config, self.view)
@@ -658,9 +708,9 @@ class SearchIndexTest(unittest.TestCase):
 
     def test_fts_query_is_quoted_and_escaped(self):
         self.assertEqual(search_module._fts_quote('a"b'), '"a""b"')
-        parsed = search_module._parse_query("見積 OR 検収")
+        parsed = search_module.parse_query("見積 OR 検収")
         self.assertEqual(
-            search_module._fts_match_query(parsed),
+            search_module.fts_match_query(parsed),
             '("見積") OR ("検収")',
         )
         search_module.sync_index(self.config, self.view)
@@ -792,6 +842,7 @@ class SearchApiTest(unittest.TestCase):
                 return self.view
 
         self.state = FakeState()
+        self.state.search_source = server_module._SearchSource()
         handler = type(
             "SearchHandler",
             (server_module.Handler,),
@@ -945,6 +996,42 @@ class SearchApiTest(unittest.TestCase):
         )
         self.assertEqual(status, 400)
 
+    def test_search_index_is_reused_until_documents_change_or_database_disappears(self):
+        server_module.write_view(self.config, self.view)
+        with mock.patch.object(search_module, "sync_index", wraps=search_module.sync_index) as sync:
+            for query in ("alpha", "beta", "beta&offset=1"):
+                self.assertEqual(self.get("/api/search?q=" + query)[0], 200)
+            self.assertEqual(sync.call_count, 1)
+            self.view["generated_at"] = "2026-11-21T09:30:00+09:00"
+            server_module.write_view(self.config, self.view)
+            self.get("/api/search?q=alpha")
+            self.assertEqual(sync.call_count, 1)
+            self.view["threads"][0]["subject"] = "delta"
+            server_module.write_view(self.config, self.view)
+            result = json.loads(self.get("/api/search?q=delta")[2])
+            self.assertEqual(result["total"], 1)
+            self.assertEqual(sync.call_count, 2)
+            search_module.search_db_path(self.config).unlink()
+            self.assertEqual(json.loads(self.get("/api/search?q=delta")[2])["total"], 1)
+            self.assertEqual(sync.call_count, 3)
+
+    def test_search_empty_selection_never_expands_to_all(self):
+        for kind in ("fields", "scopes"):
+            status, _, _ = self.get("/api/search?q=abc&" + kind + "=")
+            self.assertEqual(status, 400)
+
+    def test_archive_honors_fields_or_exclusion_and_pagination(self):
+        mail_archive.upsert_messages(mail_archive.archive_path(self.config), [
+            dict(self._archive_row(1), subject="orbit", body="extra"),
+            dict(self._archive_row(2), subject="north", body="orbit"),
+            dict(self._archive_row(3), subject="orbit block", body="extra"),
+        ])
+        for query, field, expected in (("orbit", "subject", 2), ("orbit", "excerpt", 1),
+                                        ("orbit OR north -block", "subject", 2), ("orbit", "due", 0)):
+            status, _, body = self.get("/api/search?q=" + quote(query) + "&scopes=mail&fields=" + field)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body)["total"], expected)
+
     def test_api_search_returns_json(self):
         status, content_type, body = self.get(
             "/api/search?q=" + quote("検収日程") + "&limit=5"
@@ -953,7 +1040,7 @@ class SearchApiTest(unittest.TestCase):
         self.assertIn("application/json", content_type)
         data = json.loads(body)
         self.assertEqual(data["query"], "検収日程")
-        self.assertEqual(data["schema_version"], 3)
+        self.assertEqual(data["schema_version"], 4)
         self.assertEqual(data["state"], "ready")
         self.assertEqual(data["sort"], "relevance")
         self.assertGreaterEqual(data["count"], 1)
@@ -993,6 +1080,17 @@ class SearchApiTest(unittest.TestCase):
         self.assertGreaterEqual(event["hits"], 1)
         self.assertEqual(event["sort"], "relevance")
         self.assertIn("duration_ms", event)
+        for field in (
+            "lock_wait_ms",
+            "prepare_ms",
+            "index_sync_ms",
+            "index_search_ms",
+            "archive_search_ms",
+        ):
+            self.assertIn(field, event)
+            self.assertIsInstance(event[field], int)
+            self.assertGreaterEqual(event[field], 0)
+        self.assertIn(event["archive_mode"], ("none", "fts5", "like", "skipped"))
         self.assertNotIn("query", event)
         self.assertNotIn("検収日程", str(event))
 
@@ -1009,11 +1107,11 @@ class SearchApiTest(unittest.TestCase):
         self.assertEqual(len(data["results"]), 1)
         self.assertIn("keys", data)
 
-    def test_api_search_short_query_uses_like(self):
+    def test_api_search_short_query_uses_short_fts(self):
         status, _, body = self.get("/api/search?q=" + quote("検収"))
         self.assertEqual(status, 200)
         data = json.loads(body)
-        self.assertEqual(data["mode"], "like")
+        self.assertEqual(data["mode"], "fts5")
         self.assertGreaterEqual(data["count"], 1)
 
     def test_api_search_accepts_or_and_exclusion(self):
@@ -1153,6 +1251,34 @@ class SearchApiTest(unittest.TestCase):
         keys = [key for page in pages for key in page]
         self.assertEqual(len(set(keys)), 14)
 
+    def test_hidden_is_a_separate_choice_including_when_combined_with_other_kinds(self):
+        self.state.view = make_view(
+            make_thread("t1", "orbit", ""),
+            make_thread("t2", "orbit", "", hidden=True),
+        )
+        for q in ("orbi", "bi"):
+            for scopes in ("hidden", "hidden,brief"):
+                with self.subTest(query=q, scopes=scopes):
+                    result = json.loads(self.get(f"/api/search?q={q}&scopes={scopes}")[2])
+                    self.assertEqual(result["keys"], ["mail:t2"])
+
+    def test_archive_respects_hidden_and_excludes_duplicates_beyond_returned_keys(self):
+        threads = [make_thread(f"t{i}", "orbit", "", hidden=i == 2) for i in range(3)]
+        for i, thread in enumerate(threads):
+            thread["messages"] = [{"id": f"archive-{i}"}]
+        self.state.view = make_view(*threads)
+        mail_archive.upsert_messages(mail_archive.archive_path(self.config),
+                                     [self._archive_row(i, "orbit") for i in range(4)])
+        with mock.patch.object(search_module, "MAX_KEYS", 1):
+            for offset in range(3):
+                result = json.loads(self.get(f"/api/search?q=orbit&scopes=mail&limit=1&offset={offset}")[2])
+                self.assertEqual(result["archive_total"], 1)
+                self.assertEqual(result["total"], 3)
+                self.assertTrue(result["keys_truncated"])
+                self.assertEqual(len(result["keys"]), 1)
+                self.assertEqual(len(result["results"]), 1)
+            self.assertEqual(result["results"][0]["key"], "archive:archive-3")
+
     def test_api_search_does_not_repeat_matching_index_threads_from_archive(self):
         thread = make_thread("mail:thread:103", "検収 重複", "索引の本文。")
         thread["messages"] = [{"id": "dup-1"}, {"id": "dup-2"}]
@@ -1194,6 +1320,54 @@ class SearchApiTest(unittest.TestCase):
         self.assertEqual(status, 500)
         self.assertIn("application/json", content_type)
         self.assertEqual(json.loads(body), {"error": "search_failed"})
+
+    def test_api_search_failure_logs_phase_timings_without_query_text(self):
+        with mock.patch.object(
+            server_module.search_store, "search", side_effect=RuntimeError("boom")
+        ):
+            status, _, body = self.get("/api/search?q=" + quote("検収"))
+        self.assertEqual(status, 500)
+        self.assertEqual(json.loads(body), {"error": "search_failed"})
+        events = [
+            fields
+            for name, fields in self.httpd.RequestHandlerClass.state.events.records
+            if name == "search"
+        ]
+        self.assertTrue(events)
+        event = events[-1]
+        self.assertEqual(event["index_state"], "error")
+        self.assertEqual(event["index_mode"], "error")
+        self.assertEqual(event["error"], "RuntimeError")
+        for field in (
+            "lock_wait_ms",
+            "prepare_ms",
+            "index_sync_ms",
+            "index_search_ms",
+            "archive_search_ms",
+        ):
+            self.assertIn(field, event)
+            self.assertIsInstance(event[field], int)
+            self.assertGreaterEqual(event[field], 0)
+        self.assertIn("archive_mode", event)
+        self.assertNotIn("検収", str(event))
+
+    def test_api_search_logs_archive_mode_when_archive_search_fails(self):
+        with mock.patch.object(
+            server_module.mail_archive, "search", side_effect=RuntimeError("archive")
+        ):
+            status, _, body = self.get("/api/search?q=" + quote("検収"))
+        self.assertEqual(status, 200)
+        data = json.loads(body)
+        self.assertTrue(data["partial"])
+        events = [
+            fields
+            for name, fields in self.httpd.RequestHandlerClass.state.events.records
+            if name == "search"
+        ]
+        event = events[-1]
+        self.assertEqual(event["archive_mode"], "error")
+        self.assertIsInstance(event["archive_search_ms"], int)
+        self.assertNotIn("検収", str(event))
 
 
 if __name__ == "__main__":

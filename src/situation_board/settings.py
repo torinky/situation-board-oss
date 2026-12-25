@@ -7,6 +7,8 @@ API キーは画面へ返さず、利用者が入力したときだけ書く。
 
 from __future__ import annotations
 
+from . import ticket_source
+
 import copy
 import json
 import os
@@ -16,7 +18,7 @@ import unicodedata
 from pathlib import Path
 from typing import Any
 
-from . import config_defaults, prompt_settings
+from . import config_defaults, prompt_settings, tracker_identity
 from .config import LEGACY_IDENTITY_DOMAIN_KEYS
 from .categories import (
     BUILTIN_IDS,
@@ -72,6 +74,7 @@ def settings_view(config: dict[str, Any]) -> dict[str, Any]:
         "default_effort_model": default_effort_model_id(config),
         "prompts": prompt_settings.view(config),
         "identity": _identity_view(config),
+        "integrations": ticket_source.settings_view(config),
         "connection": {
             "outlook": bool(outlook.get("enabled", True)),
             "port": int(app.get("port") or 8765),
@@ -83,6 +86,7 @@ def settings_view(config: dict[str, Any]) -> dict[str, Any]:
                 if isinstance(value, str) and value.strip()
             ],
             "folder_setup_done": bool(outlook.get("folder_setup_done", False)),
+            "flag_sync": "explicit" if outlook.get("flag_sync") == "explicit" else "read",
         },
         "ai": {
             "enabled": bool(ai.get("enabled", False)),
@@ -128,8 +132,15 @@ def save_settings(config: dict[str, Any], payload: dict[str, Any]) -> dict[str, 
         updates["ai"] = validate_prompts(payload.get("prompts"), config)
     if "identity" in payload:
         updates["identity"] = validate_identity(payload.get("identity"))
+    if "integrations" in payload:
+        updates["sources"].update(ticket_source.updates(config, payload["integrations"]))
     if "connection" in payload:
         connection = validate_connection(payload.get("connection"))
+        if "flag_sync" in payload["connection"]:
+            sync = payload["connection"]["flag_sync"]
+            if sync not in ("read", "explicit"):
+                raise ValueError("flag_sync")
+            connection["sources"]["outlook"]["flag_sync"] = sync
         updates.setdefault("app", {}).update(connection["app"])
         # 同じ outlook_calendar を丸ごと置き換えると workday が消える。
         # 項目ごとに重ねる。
@@ -154,6 +165,7 @@ def save_settings(config: dict[str, Any], payload: dict[str, Any]) -> dict[str, 
         "default_effort_model": default_effort_model_id(merged),
         "prompts": prompt_settings.view(merged),
         "identity": _identity_view(merged),
+        "integrations": ticket_source.settings_view(merged),
         "connection": settings_view(merged)["connection"],
         "ai": settings_view(merged)["ai"],
         "logging": settings_view(merged)["logging"],
@@ -194,7 +206,7 @@ def validate_prompts(value: Any, config: dict[str, Any]) -> dict[str, Any]:
                 raise ValueError("prompt_base_length")
             if prompt_settings.has_control(text):
                 raise ValueError("prompt_control")
-            missing = prompt_settings.missing_keys(task, text)
+            missing = prompt_settings.missing_keys(task, text, version)
             if missing:
                 raise ValueError("prompt_contract:" + ",".join(missing))
             if not version or version != prompt_settings.base_version(config, task):
@@ -270,7 +282,9 @@ def _merged_config(config: dict[str, Any], updates: dict[str, Any]) -> dict[str,
     workflow = merged.setdefault("workflow", {})
     workflow.update(copy.deepcopy(updates.get("workflow") or {}))
     sources = merged.setdefault("sources", {})
-    for name in ("outlook", "outlook_calendar"):
+    for name in ("outlook", "outlook_calendar", "redmine", "gitlab"):
+        if name not in (updates.get("sources") or {}) and name in ticket_source.SERVICES:
+            continue
         section = sources.setdefault(name, {})
         section.update(copy.deepcopy((updates.get("sources") or {}).get(name) or {}))
     for name in ("identity", "app", "logging", "ai"):
@@ -318,6 +332,7 @@ def _identity_view(config: dict[str, Any]) -> dict[str, Any]:
         }
         if group in MATCH_MODE_KEYS:
             view[group]["match_mode"] = _match_mode(identity.get(MATCH_MODE_KEYS[group]))
+    view["tracker_accounts"] = tracker_identity.tracker_accounts_view(config)
     return view
 
 
@@ -448,6 +463,34 @@ def validate_identity(value: Any) -> dict[str, Any]:
         result[IDENTITY_KEYS[group][0]] = addresses
         result[IDENTITY_KEYS[group][1]] = names
         result[MATCH_MODE_KEYS[group]] = mode
+    if "tracker_accounts" in value:
+        result["tracker_accounts"] = _validate_tracker_accounts(
+            value.get("tracker_accounts")
+        )
+    return result
+
+
+def _validate_tracker_accounts(value: Any) -> dict[str, list[str]]:
+    """チケット通知の照合に使うユーザー名。各ツール最大10件。"""
+    if not isinstance(value, dict):
+        raise ValueError("identity_tracker_accounts")
+    result: dict[str, list[str]] = {}
+    for source in ("redmine", "gitlab", "github"):
+        raw = value.get(source, [])
+        if not isinstance(raw, list):
+            raise ValueError("identity_tracker_accounts")
+        cleaned: list[str] = []
+        for item in raw:
+            text = str(item or "").strip()
+            if not text:
+                continue
+            if CONTROL_RE.search(text) or len(text) > 254 or re.search(r"\s", text):
+                raise ValueError("identity_tracker_value")
+            if text not in cleaned:
+                cleaned.append(text)
+        if len(cleaned) > 10:
+            raise ValueError("identity_tracker_limit")
+        result[source] = cleaned
     return result
 
 
@@ -492,7 +535,7 @@ def _organize_view(config: dict[str, Any]) -> dict[str, Any]:
         "enabled": bool(ai.get("organize_enabled", True)),
         "days": number("organize_days", 7, 1, 30),
         "interval": number("organize_interval_seconds", 60, 0, 3600),
-        "summary": number("organize_summary_seconds", 600, 0, 86400),
+        "summary": number("organize_summary_seconds", 1800, 0, 86400),
         "diff": number("organize_diff_seconds", 300, 0, 86400),
         "batch": number("organize_batch_threads", 10, 1, 50),
         "display": display,
@@ -784,7 +827,15 @@ def _section(config: dict[str, Any], name: str) -> dict[str, Any]:
 def write_user_config(path: Path, updates: dict[str, Any]) -> None:
     """ユーザー設定だけを、バックアップと原子的な置換で更新する。"""
     path.parent.mkdir(parents=True, exist_ok=True)
-    existing = _read_existing(path)
+    if path.is_file():
+        try:
+            existing = json.loads(path.read_text(encoding="utf-8-sig"))
+        except ValueError:
+            raise ValueError("settings_existing") from None
+        if not isinstance(existing, dict):
+            raise ValueError("settings_existing")
+    else:
+        existing = {}
     merged = copy.deepcopy(existing)
     workflow = merged.get("workflow") if isinstance(merged.get("workflow"), dict) else {}
     workflow = copy.deepcopy(workflow)
@@ -792,7 +843,9 @@ def write_user_config(path: Path, updates: dict[str, Any]) -> None:
     merged["workflow"] = workflow
     sources = merged.get("sources") if isinstance(merged.get("sources"), dict) else {}
     sources = copy.deepcopy(sources)
-    for name in ("outlook", "outlook_calendar"):
+    for name in ("outlook", "outlook_calendar", "redmine", "gitlab"):
+        if name not in (updates.get("sources") or {}) and name in ticket_source.SERVICES:
+            continue
         section = sources.get(name)
         section = copy.deepcopy(section) if isinstance(section, dict) else {}
         section.update(copy.deepcopy((updates.get("sources") or {}).get(name) or {}))
@@ -805,6 +858,7 @@ def write_user_config(path: Path, updates: dict[str, Any]) -> None:
         allowed = {key for pair in IDENTITY_KEYS.values() for key in pair}
         allowed.update(MATCH_MODE_KEYS.values())
         allowed.add("address_aliases")
+        allowed.add("tracker_accounts")
         # 旧形式の値は、新しいキーが空のときだけ一度移す。
         for group, legacy_keys in LEGACY_IDENTITY_DOMAIN_KEYS.items():
             new_key = IDENTITY_KEYS[group][0]
@@ -874,10 +928,7 @@ def write_user_config(path: Path, updates: dict[str, Any]) -> None:
         logging["retention_days"] = logging_updates["retention_days"]
         merged["logging"] = logging
     if path.is_file():
-        try:
-            shutil.copy2(path, path.with_name(path.name + ".bak"))
-        except OSError:
-            pass
+        shutil.copy2(path, path.with_name(path.name + ".bak"))
     tmp = path.with_name(path.name + ".tmp")
     with tmp.open("w", encoding="utf-8", newline="\n") as handle:
         json.dump(merged, handle, ensure_ascii=False, indent=2)

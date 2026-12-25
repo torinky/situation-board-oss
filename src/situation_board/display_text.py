@@ -30,6 +30,20 @@ _CUSTOM_ID_RE = re.compile(
 _GENERIC_LABEL_RE = re.compile(
     r"^(?:AI\s*の\s*)?(?:見立て|判定|分類|判断|理由|状態)(?:は|が)?$"
 )
+# AI が判断理由に、入力のキー名をそのまま書くことがある。
+# 日本語の文に英字のキーが混ざると意味が通らないため、ルールの理由へ戻す。
+_INTERNAL_KEY_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_])(?:"
+    r"open_items(?:\.owner)?|inbound_requests|outbound_promises|outbound_requests|"
+    r"latest_received|latest_outbound|my_last_sent_at|completion_rule|"
+    r"due_basis|completion_basis|counterpart_type|effort_model|default_effort_model|"
+    r"as_of|notice(?:\.(?:source|role|reason))?"
+    r")(?![A-Za-z0-9_])"
+)
+_INTERNAL_ROLE_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_])(?:owner|role)\s*(?:が|は|=|:|：)?\s*"
+    r"(?:me|other|own|none)(?![A-Za-z0-9_])"
+)
 # キーの直前に付きやすい見出し。キーごと消して、見出しだけを残さない。
 _LABEL_PREFIX = (
     r"(?:(?:AI\s*の\s*)?(?:見立て|判定|分類|判断|理由|状態)"
@@ -88,6 +102,8 @@ def sanitize_display_text(
     `fallback` を返す。件名や本文には使わない。
     """
     text = unicodedata.normalize("NFKC", str(value or "")).strip()
+    if _INTERNAL_KEY_RE.search(text) or _INTERNAL_ROLE_RE.search(text):
+        return fallback
     pattern = _term_re(_terms(reserved, config))
     had_term = bool(pattern.search(text) or _CUSTOM_ID_RE.search(text))
     if not had_term:

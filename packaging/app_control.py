@@ -11,6 +11,7 @@ PID のフォールバックを使う。URL と起動トークンはログに残
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import signal
@@ -27,6 +28,8 @@ LOCK_NAME = "instance.lock"
 STILL_ACTIVE = 259
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 PROCESS_TERMINATE = 0x0001
+# 更新処理から起動し直すとき、古いランチャーの Job Object の外へ出す。
+CREATE_BREAKAWAY_FROM_JOB = 0x01000000
 
 
 def now_iso() -> str:
@@ -57,6 +60,67 @@ def data_dir(home: Path) -> Path:
 
 def instance_path(home: Path) -> Path:
     return data_dir(home) / INSTANCE_NAME
+
+
+def lock_path(home: Path) -> Path:
+    return data_dir(home) / LOCK_NAME
+
+
+def clear_stale_lock(home: Path) -> bool:
+    """ロックを取得できる、残った ``instance.lock`` だけを片付ける。
+
+    生きたサーバがロックを持っているときは取得できないので、ファイルを消さない。
+    POSIX ではロックファイルを残すので、取得できたことだけを返す。
+    """
+    path = lock_path(home)
+    if not path.is_file():
+        return False
+    try:
+        handle = open(path, "r+b")
+    except OSError:
+        return False
+    try:
+        handle.seek(0, os.SEEK_END)
+        if handle.tell() == 0:
+            handle.write(b"0")
+            handle.flush()
+        handle.seek(0)
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        handle.close()
+        return False
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            try:
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass
+            handle.close()
+            try:
+                path.unlink()
+            except OSError:
+                return False
+            return True
+        import fcntl
+
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        return True
+    finally:
+        if not handle.closed:
+            handle.close()
 
 
 def read_instance(home: Path) -> dict[str, Any]:
@@ -383,6 +447,7 @@ def stop_instance(
         mark_shutdown_requested(home)
         if wait_pid_gone(pid, timeout):
             clear_instance(home, pid)
+            clear_stale_lock(home)
             return _result(
                 ok=True,
                 result="stopped",
@@ -405,6 +470,19 @@ def stop_instance(
     matched, mismatch = process_matches(pid, instance_path(home))
     if not matched:
         clear_shutdown_request(home)
+        if mismatch == "stale_instance":
+            # 待っている間にプロセスが自分で終了した。後始末だけをして成功とする。
+            clear_instance(home, pid)
+            clear_stale_lock(home)
+            return _result(
+                ok=True,
+                result="stopped",
+                reason=reason,
+                method="pid",
+                from_version=from_version,
+                to_version=to_version,
+                waited_ms=int((time.monotonic() - started) * 1000),
+            )
         return _result(
             ok=False,
             result="fail",
@@ -435,6 +513,7 @@ def stop_instance(
             waited_ms=int((time.monotonic() - started) * 1000),
         )
     clear_instance(home, pid)
+    clear_stale_lock(home)
     return _result(
         ok=True,
         result="stopped",
@@ -455,6 +534,7 @@ def prepare(home: Path, *, current: str | None = None, timeout: float = 5.0) -> 
     if not state["running"]:
         if state["reason"] == "stale_instance":
             clear_instance(home, state.get("pid"))
+        clear_stale_lock(home)
         result = _result(
             ok=True,
             result="skip",
@@ -485,32 +565,93 @@ def stop(home: Path, *, timeout: float = 5.0) -> dict[str, Any]:
     if not state["running"]:
         if state["reason"] == "stale_instance":
             clear_instance(home, state.get("pid"))
+        clear_stale_lock(home)
         return _result(ok=True, result="skip", reason=str(state["reason"]))
     result = stop_instance(home, state, timeout=timeout)
     record(home, "stop", result)
     return result
 
 
-def start(home: Path) -> dict[str, Any]:
+def _server_version(url: str) -> str:
+    """起動トークンは送らず、ローカルの版数だけを読む。転送先は追わない。"""
+    try:
+        parsed = parse.urlsplit(url)
+        if parsed.scheme != "http" or parsed.hostname not in {"127.0.0.1", "localhost"} or not parsed.port:
+            return ""
+        connection = http.client.HTTPConnection("127.0.0.1", parsed.port, timeout=1.0)
+        try:
+            connection.request("GET", "/versionz")
+            response = connection.getresponse()
+            if response.status != 200:
+                return ""
+            data = json.loads(response.read(1024))
+            return str(data.get("version") or "") if isinstance(data, dict) else ""
+        finally:
+            connection.close()
+    except (OSError, ValueError, http.client.HTTPException):
+        return ""
+
+
+def _restart_ready(home: Path, current: str) -> bool:
+    state = inspect(home)
+    return bool(
+        state["running"] and state["version"] == current
+        and _server_version(state["url"]) == current
+    )
+
+
+def start(home: Path, *, timeout: float = 300.0) -> dict[str, Any]:
+    started = time.monotonic()
+    current = read_current(home)
+
+    def finish(reason: str) -> dict[str, Any]:
+        ok = reason == "started"
+        result = _result(
+            ok=ok, result="started" if ok else "fail", reason=reason, to_version=current,
+            waited_ms=int((time.monotonic() - started) * 1000),
+        )
+        record(home, "start", result)
+        return result
+
     launcher = home / "SituationBoard.cmd"
     if not launcher.is_file():
-        return _result(ok=False, result="fail", reason="launcher_missing")
+        return finish("launcher_missing")
+    if not current:
+        return finish("current_missing")
     if os.name != "nt":
-        return _result(ok=False, result="fail", reason="unsupported_platform")
+        return finish("unsupported_platform")
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
-    try:
-        subprocess.Popen(
-            ["cmd", "/c", str(launcher)],
+
+    def launch(creationflags: int) -> subprocess.Popen:
+        # DETACHED_PROCESS にはコンソールがない。標準ハンドルを渡さないと
+        # cmd の set /p が current.txt を読み込めず、ランチャーに届かない。
+        return subprocess.Popen(
+            ["cmd.exe", "/d", "/c", launcher.name],
             cwd=str(home),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
             close_fds=True,
-            creationflags=flags,
+            creationflags=creationflags,
         )
-    except OSError:
-        result = _result(ok=False, result="fail", reason="restart_failed")
-    else:
-        result = _result(ok=True, result="started", reason="started")
-    record(home, "start", result)
-    return result
+
+    try:
+        try:
+            process = launch(flags | CREATE_BREAKAWAY_FROM_JOB)
+        except OSError:
+            # Job がブレークアウェイを許さない環境では、通常の子プロセスとして起動する。
+            process = launch(flags)
+        if process.wait(timeout=15) != 0:
+            return finish("restart_failed")
+    except (OSError, subprocess.TimeoutExpired):
+        return finish("restart_failed")
+
+    deadline = time.monotonic() + timeout
+    while not _restart_ready(home, current):
+        if time.monotonic() >= deadline:
+            return finish("restart_timeout")
+        time.sleep(0.25)
+    return finish("started")
 
 
 def record(home: Path, event: str, result: dict[str, Any]) -> None:
@@ -525,6 +666,18 @@ def record(home: Path, event: str, result: dict[str, Any]) -> None:
         "to_version": result.get("to_version") or None,
         "waited_ms": result.get("waited_ms"),
     }
+    for key in (
+        "child_exited",
+        "orphan_replaced",
+        "instance_present",
+        "instance_lock_present",
+        "shutdown_request_present",
+        "launcher_lock_present",
+        "cleanup_ok",
+    ):
+        value = result.get(key)
+        if isinstance(value, bool):
+            entry[key] = value
     logs = home / "logs"
     try:
         logs.mkdir(parents=True, exist_ok=True)

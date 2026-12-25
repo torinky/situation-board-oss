@@ -2,8 +2,8 @@
 status: active
 type: guide
 owner: torinky
-updated: 2026-12-11
-applies_to: v0.1.72
+updated: 2026-12-25
+applies_to: v0.1.93
 supersedes: []
 superseded_by: null
 ---
@@ -21,7 +21,7 @@ client-setup 版と単体版の2つを作るが、アプリのファイルは同
 
 ## 2. 一回の作成
 
-パッケージを作る前に、`retrospective` スキルを実行し、学びを GitHub の issue か `docs/design-decisions.md` に残す。
+パッケージを作る前に、`retrospective` スキルを実行し、非公開リポジトリでは振り返りを `docs/retrospectives/` に残す。公開リポジトリでは GitHub の issue に記録する。
 版数と schema のずれは `python3 scripts/retro_evidence.py --since <開始点>` で確認する。
 大規模改修の後は、AI 要約の保持を固定した
 `tests/test_build.py::BuildViewTest::test_ai_summary_survives_hidden_case_and_all_ranges`
@@ -248,6 +248,7 @@ standalone はさらに `runtime/runtime-manifest.json` と
 zip 作成、zip を開き直しての再照合、実行時データの混入確認を行う。
 振り返りの `covers_commit` が現在の HEAD を覆っていないとき、または未コミットのコード変更があるときは止まる。
 両プロファイルの `app/` が同じ SHA-256 かもテストで確認する。
+配布前の全テストは最大15分待つ。時間を超えた場合は処理を中断し、完了していない検査を確認する。
 テスト、UI テキスト、`compileall`、再照合のどれかが失敗したら zip を出荷しない。
 `--skip-tests` は開発中の確認だけに使い、その場合 `precheck.tests` は偽になる。
 UI テキストの検査は `--skip-tests` でも省略しない。
@@ -338,7 +339,8 @@ API キーは `site/config.json` へ複写しない。
 導入は止めない。Outlook や AI が無くてもデモデータで動くためである。
 
 `verify.cmd` は現在の release に対して、`doctor --json` を `logs/doctor.json` に書き、
-`build --dummy` と `logs --bundle` を実行して結果を画面に出す。
+`build --dummy --no-write` と `logs --bundle` を実行して結果を画面に出し、入力を待たずに終了する。
+`--no-write` を付けるため、確認のためのダミー描画で `data/view.json` の実データを書き換えない。
 
 ## 10. ログと持ち帰り
 
@@ -404,7 +406,7 @@ README（日本語と英語）の実装状況、`docs/guides/features.md`、`doc
 CHANGELOG は、前回の公開版との差分だけを書く。最初の公開版より前の内部の修正は書かない。
 
 ```bash
-python3 scripts/check_release_notes.py <版数>
+python3 scripts/check_release_notes.py
 ```
 
 パッケージの前に、最新の振り返りが現在のコード変更を説明しているか確認する。
@@ -438,13 +440,17 @@ python3 scripts/package.py --version <版数>
 ハッシュは `certutil -hashfile <zip> SHA256` でも確認できる。
 
 作った zip が実際に展開して導入できることを、一時領域で確かめる。
+毎回、共通キットの開発元で現在の配布先を確認する。以前の搬入用コピーは使わない。
+配布元の版別フォルダーが並ぶ場所を `--common-latest` に指定する。共通キットはボードの `dist` に含めない。
 `install.cmd` と `setup.cmd` を cmd.exe から実行する。実データ、実メール、実 AI は使わない。
 
 ```bat
-python scripts\e2e_setup.py --profile all
+python scripts\e2e_setup.py --profile all --common-latest "<共通キットの配布元>\dist\latest"
 ```
 
-この検査は `dist` の最新 zip を展開し、次を確かめる。
+この検査は共通版の番号を日付と連番で比較する。最新版の ZIP と業務用 Python の整合性を確認し、一時領域でだけ使う。
+最新版を確認できないときは前の版で代用しない。配布元を指定しない開発用の検査では共通版との互換性は未確認となる。
+ボードの `dist` の最新 zip を展開し、次を確かめる。
 
 - `Package:` の行に配布種別が出る。
 - 日本語の完了要約と Python の扱いが出る。
@@ -456,7 +462,7 @@ python scripts\e2e_setup.py --profile all
 - client-setup を、standalone の `runtime` が残るフォルダへ重ねて展開しても、配布種別を `profile.json` で決める。
 
 `NG` が1つでもあれば配布しない。
-client-setup だけを先に確かめるときは、共有 Python が要るため `--profile all` を使う。
+client-setup だけを先に確かめるときも、`--common-latest` に配布元を指定する。
 この検査が通っても、Outlook の実メール取得、エアギャップ機での起動、設定対話の内容は未確認のままである。
 
 更新は、実 zip を2版作って `scripts\e2e_update.py` で確かめる。

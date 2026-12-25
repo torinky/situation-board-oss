@@ -174,7 +174,8 @@ thinking と JSON の対応、検査日時だけ。プロンプトと出力は�
 
 | ファイル | 用途 | 主な制約 |
 |---|---|---|
-| `classify-v7.md` | 分類 | 入力の id だけ、evidence は excerpt の部分文字列、期限は根拠の引用とメッセージ日付、完了は `completion_rule` と根拠の引用で検査。`latest_received`、`latest_outbound`、`open_items` で方向と残件を見る |
+| `classify-v8.md` | 分類 | 入力の id だけ、evidence は excerpt の部分文字列、期限は根拠の引用とメッセージ日付、完了は `completion_rule` と根拠の引用で検査。`latest_received`、`latest_outbound`、`open_items` で方向と残件を見て、`notice` の役割が自分以外なら `read` にする |
+| `classify-v7.md` | 分類（旧） | チケット通知の `notice` を使わない |
 | `classify-v6.md` | 分類（旧） | 方向別の最新メールと開いた項目を使わない |
 | `daily-v6.md` | 1日要約（旧） | 案件の束を先に読み、最大7件、4状態の work、件数だけの文を書かない |
 | `daily-v7.md` | 1日要約 | `daily-v6` に今日の予定と空きを足した。予定は件名と件数と空きだけ使い、場所と主催者は書かない。時間の割当を提案しない |
@@ -182,11 +183,13 @@ thinking と JSON の対応、検査日時だけ。プロンプトと出力は�
 | `weekly-v7.md` | 1週間要約（旧） | 予定の件数、空き、期限の件数だけを使う。会議名は書かない |
 | `weekly-v8.md` | 1週間要約 | 予定の件数、空き、期限、今日と7日分の会議名を使う。非公開は「予定あり」。場所、主催者、URL は書かない。時間の割当を提案しない |
 | `split-v1.md` | 旧分割候補（表示には未使用） | 最大4話題、確定しない、excerpt は入力の部分文字列 |
-| `split-action-v1.md` | 1単位の要処置判定 | action_needed、who_acts、kind、due_hint、reason、confidence、evidence |
+| `split-action-v2.md` | 複数話題の要処置判定 | items と results の配列、item_id をそのまま返す、evidence は各項目の text の部分文字列 |
+| `split-action-v1.md` | 1単位の要処置判定（旧） | action_needed、who_acts、kind、due_hint、reason、confidence、evidence |
 | `split-chain-v1.md` | チェーン全体の完了補助 | 決定済みの単位だけを done/open/unknown にし、新しい話題を作らない。根拠は入力の部分文字列 |
 
-チェーンメールの分割はルールで行い、`split-action-v1.md` は
-分割後の1単位だけを見る。全体を分割させるプロンプトではない。
+チェーンメールの分割はルールで行い、`split-action-v2.md` は
+分割後の複数話題をまとめて判定する。全体を分割させるプロンプトではない。
+旧 `split-action-v1.md` を明示している設定は、1話題ずつ送る。
 
 プロンプトを変えるときは、ファイル名の版を上げ、`config` の `*_prompt_version` を変える。
 古い版を消すと、キャッシュのキーとログの再現性が落ちるため、しばらく残す。

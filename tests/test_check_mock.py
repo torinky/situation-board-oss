@@ -36,6 +36,11 @@ def _dump(data: object) -> str:
 
 
 class ExternalRefTest(unittest.TestCase):
+    def test_svg_namespace_and_scheme_help_are_not_resource_requests(self):
+        text = "document.createElementNS('http://www.w3.org/2000/svg', 'circle');"
+        self.assertEqual(cm.check_external_refs(text + "\nhttp:// または https:// で始めてください。"), [])
+        self.assertEqual(len(cm.check_external_refs(text + '<img src="http://www.w3.org/2000/svg">')), 1)
+
     def test_absolute_url_is_detected(self):
         vs = cm.check_external_refs('<a href="https://bad.example.com/x">link</a>\n')
         self.assertEqual(len(vs), 1)

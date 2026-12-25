@@ -9,23 +9,30 @@ Quality and security checks are described in [docs/reference/assurance.md](docs/
 
 A personal situation dashboard for air-gapped Windows clients.
 It indexes mail locally and uses AI for classification, splitting, and summaries.
-Reading Redmine and GitLab is planned.
+The work list brings together Outlook To Do, Redmine and GitLab. You can also use it for personal tasks without a ticket service.
 External systems remain the source of truth for tickets; SituationBoard stays a personal entry point and workbench.
 
-- Status: v0.1.72 is being prepared for release. Since v0.1.54, folder scope settings, an archive for search, and mail display fixes were added.
+- [Version 0.1.93](docs/releases/v0.1.93.md). If the board fails to reopen after an update or you are upgrading from 0.1.85 or earlier, close the board and run `setup.cmd` from the new ZIP once.
 - Target: air-gapped Windows clients (standard user, Office Classic, no Copilot).
 - Primary user: a technical project manager who reviews several projects in five minutes each morning. The trial covers P1 to P3.
-- Non-goals: a general AI agent, a chat UI, writes to external systems, local ticket numbers, a resident service.
+- Non-goals include a general AI agent, a chat UI, local ticket numbers and a resident service.
+
+## Mockup
+
+[![Sorting mail and opening a new ticket screen](assets/mock/ticket-integration.png)](mock/index.html)
+
+Open [mock/index.html](mock/index.html) to try sorting mail and opening the new-ticket screen for Redmine or GitLab with anonymous sample data.
 
 ## Status
 
 | Area | Items |
 |---|---|
 | Implemented | Anonymous fixtures; Outlook COM in a separate process; three-way classification; daily and weekly summaries; split candidates; full-text search with sorting; free time against estimated effort; one-screen UI; settings; folder-scope selection; archive search outside the display window; logs; startup token; CI on Linux, macOS, and Windows; public-scope checks; distribution and manual update |
-| Design only | Redmine / GitLab reads; migration to SQLite as the source of truth; semantic search; self-update from the app |
+| Work and integrations | Outlook flags, multiple Redmine and GitLab projects, reviewed comments from email replies and user-initiated updates |
+| Design only | SQLite migration and semantic search |
 | Unverified | COM body reading and Object Model Guard on a Windows machine; JSON stability with a real AI model; a real MCP server; shared folders; completion time for full-folder archiving; folder list loading with many folders |
 
-"Implemented" means checked by the CI tests and, for the main flows, on an air-gapped Windows machine.
+Development tests use anonymous examples. Follow the [verification guide](docs/guides/airgap-verification.md) for checks on an air-gapped device.
 Anything that can only be checked on a Windows machine is listed as unverified.
 
 ## Why
@@ -117,7 +124,7 @@ See [docs/guides/logging.md](docs/guides/logging.md) for details.
 
 ## Invariants
 
-1. Sources are read-only. Mail, Redmine, and GitLab are never modified.
+1. Integrations are read-only by default. With explicit permissions, users can sync Outlook flags and post a reviewed comment on an existing issue.
 2. The work layer is local and writable. It holds only classifications, summaries, work items, and drafts.
 3. Ticket numbers come from external systems only. No local numbers such as `SB-` are issued.
 4. AI only classifies, proposes splits, summarizes, annotates, and drafts. Fetching, saving, ranking, sending, and external updates are done by deterministic code and people.

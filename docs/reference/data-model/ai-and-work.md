@@ -2,7 +2,7 @@
 status: active
 type: reference
 owner: torinky
-updated: 2026-11-30
+updated: 2026-12-20
 applies_to: v0.1.45
 supersedes: []
 superseded_by: null
@@ -126,6 +126,28 @@ CREATE INDEX idx_split_source ON split_suggestion(source_record_id);
 
 ## 6. `work_item`
 
+検討ブランチの `work.py` では `work.sqlite3` に本人の選択だけを記録する。
+個人の手動登録は `personal_key` にメールの格納先と項目の組をハッシュした値を使う。
+外部の仕事は以下の3項目で一意にする。表示名や件名をキーにしない。
+`work_item_link` は仕事とメールのハッシュに対して `auto`、`manual`、`removed` のいずれかを記録する。
+解除した行を残し、次の通知取り込みで同じ関連を自動復活させない。
+`replace` は同じ会話の変更元 `previous_key` と変更先 `key` を照合する。
+変更元に結んだ各メールを同じトランザクションで変更先に結び、元の関連だけ `removed` にする。
+変更元が既に外れた場合や、変更先が同じ会話にある場合は変更しない。
+外部の作成画面を開くとき、`work_share` に元の1通のハッシュ、接続と本人を識別するハッシュ、対象プロジェクト ID、
+担当を続けるか引き渡すかの区分と、元の手動登録の有無を保管する。課題 ID が空の間は番号待ち。
+外部の確認が取れたら同じトランザクションで個人の作業を移し、既存の外部参照がある場合はそこへまとめる。
+共有の確定後は、同じ会話で結び先が1件だけなら、番号なしの続きに同じ期限候補を重ねない。
+別の番号や新たな個人タスクがあれば区別する。続きのメールに関連を自動保存しない。
+元メールとの関連を残し、解除時に本人の元の手動登録を復元する。担当変更、完了操作は外部に送らない。
+返信の承認は一時的な照合キーで、接続、本人、課題、元メール、回答、履歴、最終文面を照合する。
+`work_comment` は送信前に回答のハッシュを一意に確保し、状態、対象の仕事と文案のハッシュ、照合済み履歴のハッシュだけを残す。
+結果不明を含め、同じ回答を別タブ、再起動、文面変更で再送しない。原文と案は保存しない。
+`work_follow` は仕事ごとに追跡方法、個人の確認時刻、確認した回答のハッシュを管理する。
+`work_triage` は端末内であとで見るメールと対象外のメールを区別する。
+外部フォームの URL、件名、本文、認証情報、提案はこの DB に保存しない。
+以下の SQL は注釈、分割、下書きを含めた設計案である。
+
 ローカルの作業単位。チケットそのものではなく、外部チケットへの個人の注釈である。
 人間が見る番号は持たない。`id` は内部 ID であり、画面にもメールにも出さない。
 
@@ -133,7 +155,8 @@ CREATE INDEX idx_split_source ON split_suggestion(source_record_id);
 CREATE TABLE work_item (
   id INTEGER PRIMARY KEY,
   external_system TEXT,              -- redmine | gitlab | NULL
-  external_id TEXT,                  -- 12345, 45
+  connection_id TEXT,
+  external_id TEXT,                  -- 課題の API id
   external_url TEXT,
   title TEXT NOT NULL,
   local_status TEXT NOT NULL,        -- inbox | open | waiting | blocked | done | archived
@@ -148,15 +171,18 @@ CREATE TABLE work_item (
   updated_at TEXT NOT NULL,
   closed_at TEXT,
   CHECK (
-    (external_system IS NULL AND external_id IS NULL) OR
-    (external_system IS NOT NULL AND external_id IS NOT NULL)
+    (external_system IS NULL AND connection_id IS NULL AND external_id IS NULL) OR
+    (external_system IS NOT NULL AND connection_id IS NOT NULL AND external_id IS NOT NULL)
   ),
-  UNIQUE(external_system, external_id)
+  UNIQUE(external_system, connection_id, external_id)
 );
 CREATE INDEX idx_work_item_status_due ON work_item(local_status, due_at);
 CREATE INDEX idx_work_item_updated ON work_item(updated_at DESC);
-CREATE INDEX idx_work_item_external ON work_item(external_system, external_id);
 ```
+
+個人の仕事は外部参照の3項目をすべて NULL にする。
+外部の仕事は [課題キャッシュ](../data-model.md) と同じキーを使い、同じ課題に2件の作業単位を作らない。
+キャッシュの削除を作業単位へ連鎖させない。
 
 `source_excerpt` は、選択部分から作ったときの短い抜粋である。
 本文全体を保存しない。
@@ -196,8 +222,10 @@ CREATE INDEX idx_work_item_link_source ON work_item_link(source, source_id);
 CREATE TABLE draft (
   id INTEGER PRIMARY KEY,
   work_item_id INTEGER REFERENCES work_item(id) ON DELETE SET NULL,
-  external_system TEXT,              -- redmine | gitlab
-  external_id TEXT,                  -- 件名に載せる番号
+  external_system TEXT NOT NULL,     -- redmine | gitlab
+  connection_id TEXT NOT NULL,
+  external_id TEXT NOT NULL,         -- 課題の API id
+  display_no TEXT NOT NULL,          -- 件名に載せる番号
   source_message_id TEXT,
   kind TEXT NOT NULL,                -- ack | answer | request | status | decline | schedule
   subject TEXT NOT NULL,
@@ -213,7 +241,8 @@ CREATE INDEX idx_draft_item ON draft(work_item_id, created_at DESC);
 `body` はローカルの DB にだけ保存する。
 ログに全文を残さない。
 `status='created_in_outlook'` は、`Display()` に成功したときだけ付ける。
-`external_system` と `external_id` が空の下書きは作らない。
+接続先、課題と表示番号を確認できたときだけ返信の下書きを作る。
+件名に内部 ID は載せない。
 
 ## 9. `work_item_event`
 
@@ -302,3 +331,10 @@ CREATE TABLE app_meta (
 - `installed_version`: 実行中の版。
 - `ticket_system`: `redmine` または `gitlab`。
 - `ticket_id_format`: `prefixed` または `native`。
+
+## 個人タスクの期限と完了
+
+`work_flag` は元のストアとメールの識別子から算出したハッシュをキーにする。
+本人の希望、最後の確認値、完了前の印と期限、端末の完了、処理結果、理由と時刻を区別する。
+生の識別子、件名、本文を入れない。フラグの状態は未設定、期限あり、期限なし、完了、取得不能を区別する。
+希望の確定後に通信する。再起動後の結果不明は読み直しから始める。

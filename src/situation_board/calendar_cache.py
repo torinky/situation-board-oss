@@ -16,7 +16,15 @@ from typing import Any
 
 from . import calendar_links, sources
 from .config import app_data_dir, source_config
-from .models import CalendarEvent, CalendarLoadResult, now_local, parse_dt, to_iso
+from .models import (
+    CalendarEvent,
+    CalendarLoadResult,
+    calendar_categories,
+    calendar_show_as,
+    now_local,
+    parse_dt,
+    to_iso,
+)
 
 CACHE_NAME = "calendar-cache.json"
 CACHE_VERSION = 3
@@ -36,6 +44,8 @@ def _event_dict(event: CalendarEvent) -> dict[str, Any]:
         "all_day": bool(event.all_day),
         "private": bool(event.private),
         "tentative": bool(event.tentative),
+        "show_as": event.show_as,
+        "categories": [] if event.private else list(event.categories),
         "location": event.location,
         "ticket_refs": [] if event.private else list(event.ticket_refs),
         "online_meeting_provider": meeting["provider"] if meeting else None,
@@ -70,6 +80,8 @@ def _event_from(raw: dict[str, Any]) -> CalendarEvent | None:
         all_day=bool(raw.get("all_day")),
         private=private,
         tentative=bool(raw.get("tentative")),
+        show_as=calendar_show_as(raw.get("show_as"), bool(raw.get("tentative"))),
+        categories=[] if private else calendar_categories(raw.get("categories")),
         location=raw.get("location") if isinstance(raw.get("location"), str) else None,
         ticket_refs=calendar_links.clean_ticket_refs(raw.get("ticket_refs"), subject, private),
         online_meeting=meeting,
@@ -140,13 +152,17 @@ def save(config: dict[str, Any], result: CalendarLoadResult) -> dict[str, Any]:
     try:
         _write(config, data)
     except OSError:
-        pass
+        # 書けなかった予定を保存済みとして扱わない。
+        return _read(config)
     return data
 
 
 def load(config: dict[str, Any]) -> dict[str, Any]:
     """保存済みの予定を返す。無いときは status=na。"""
-    data = _read(config)
+    return _snapshot(_read(config))
+
+
+def _snapshot(data: dict[str, Any]) -> dict[str, Any]:
     if data and data.get("version") != CACHE_VERSION:
         # 古い版の項目は、利用者に見せない。次の取得で作り直す。
         data = {}
@@ -167,9 +183,8 @@ def refresh(
     force_dummy: bool = False,
 ) -> dict[str, Any]:
     """予定を読み直す。失敗しても前回の予定を返す。"""
-    data = load(config)
     if not bool(_cfg(config).get("enabled")):
-        return {**data, "status": "disabled", "stale": False}
+        return _snapshot({"version": CACHE_VERSION, "status": "disabled"})
     try:
         result = sources.load_calendar(config, force_dummy=force_dummy)
     except sources.SourceError as exc:
@@ -189,6 +204,5 @@ def refresh(
             "stale": bool(previous["events"]),
         }
     if result.status == "disabled":
-        return {**data, "status": "disabled", "stale": False}
-    save(config, result)
-    return {**load(config), "stale": False}
+        return _snapshot({"version": CACHE_VERSION, "status": "disabled"})
+    return _snapshot(save(config, result))

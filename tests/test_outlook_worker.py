@@ -3,14 +3,27 @@
 from __future__ import annotations
 
 import json
+import io
 import sys
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
 from situation_board import outlook_worker  # noqa: E402
+
+
+class WorkerTimingTest(unittest.TestCase):
+    def test_read_workers_measure_process_time_without_opening_outlook(self):
+        for mode, name in (("collect", "_collect"), ("calendar", "_calendar"), ("archive", "_archive_collect")):
+            with self.subTest(mode=mode), mock.patch.object(outlook_worker, name, return_value={"ok": True}), \
+                    mock.patch.object(sys, "stdin", io.StringIO(json.dumps({"mode": mode}))), \
+                    mock.patch.object(sys, "stdout", io.StringIO()) as out, \
+                    mock.patch.object(outlook_worker.time, "process_time_ns", return_value=42_123_456):
+                self.assertEqual(outlook_worker.main(), 0)
+                self.assertEqual(json.loads(out.getvalue()), {"ok": True, "worker_cpu_ms": 42})
 
 
 class _Accessor:
@@ -132,6 +145,199 @@ class ThreadHeaderTest(unittest.TestCase):
         rendered = json.dumps(outlook_worker._thread_headers(item, sentinel))
 
         self.assertNotIn(sentinel, rendered)
+
+    def test_redmine_watcher_notice_is_not_mine(self):
+        item = _Item(
+            {
+                outlook_worker._PROPERTY_TRANSPORT_HEADERS: (
+                    "X-Redmine-Issue-Id: 123\r\n"
+                    "X-Redmine-Issue-Assignee: other-login\r\n"
+                    "X-Redmine-Sender: other-login\r\n"
+                )
+            }
+        )
+
+        headers = outlook_worker._thread_headers(
+            item, "チケット更新", {"redmine": ["my-login"]}
+        )
+
+        self.assertEqual(headers["notice_source"], "redmine")
+        self.assertEqual(headers["notice_role"], "other")
+        self.assertEqual(headers["notice_reason"], "watched")
+
+    def test_redmine_assignee_matches_my_login_without_case(self):
+        item = _Item(
+            {
+                outlook_worker._PROPERTY_TRANSPORT_HEADERS: (
+                    "X-Redmine-Issue-Assignee: My-Login\r\n"
+                    "X-Redmine-Sender: other-login\r\n"
+                )
+            }
+        )
+
+        headers = outlook_worker._thread_headers(
+            item, "チケット更新", {"redmine": ["my-login"]}
+        )
+
+        self.assertEqual(headers["notice_role"], "me")
+        self.assertEqual(headers["notice_reason"], "assigned")
+
+    def test_redmine_own_action_wins_over_assignee(self):
+        item = _Item(
+            {
+                outlook_worker._PROPERTY_TRANSPORT_HEADERS: (
+                    "X-Redmine-Issue-Assignee: other-login\r\n"
+                    "X-Redmine-Sender: my-login\r\n"
+                )
+            }
+        )
+
+        headers = outlook_worker._thread_headers(
+            item, "チケット更新", {"redmine": ["my-login"]}
+        )
+
+        self.assertEqual(headers["notice_role"], "own")
+        self.assertEqual(headers["notice_reason"], "own_activity")
+
+    def test_redmine_without_my_login_stays_unknown(self):
+        item = _Item(
+            {
+                outlook_worker._PROPERTY_TRANSPORT_HEADERS: (
+                    "X-Redmine-Issue-Assignee: other-login\r\n"
+                )
+            }
+        )
+
+        headers = outlook_worker._thread_headers(item, "チケット更新", {})
+
+        self.assertEqual(headers["notice_role"], "unknown")
+
+    def test_redmine_forum_post_by_someone_else_is_other(self):
+        item = _Item(
+            {
+                outlook_worker._PROPERTY_TRANSPORT_HEADERS: (
+                    "X-Mailer: Redmine\r\n"
+                    "X-Redmine-Project: sample\r\n"
+                    "X-Redmine-Topic-Id: 42\r\n"
+                    "X-Redmine-Sender: other-login\r\n"
+                )
+            }
+        )
+
+        headers = outlook_worker._thread_headers(
+            item, "フォーラム更新", {"redmine": ["my-login"]}
+        )
+
+        self.assertEqual(headers["notice_source"], "redmine")
+        self.assertEqual(headers["notice_role"], "other")
+        self.assertEqual(headers["notice_reason"], "forum_posted")
+
+    def test_redmine_forum_post_by_me_is_own(self):
+        item = _Item(
+            {
+                outlook_worker._PROPERTY_TRANSPORT_HEADERS: (
+                    "X-Redmine-Project: sample\r\n"
+                    "X-Redmine-Topic-Id: 42\r\n"
+                    "X-Redmine-Sender: My-Login\r\n"
+                )
+            }
+        )
+
+        headers = outlook_worker._thread_headers(
+            item, "フォーラム更新", {"redmine": ["my-login"]}
+        )
+
+        self.assertEqual(headers["notice_role"], "own")
+        self.assertEqual(headers["notice_reason"], "own_activity")
+
+    def test_redmine_forum_post_without_my_login_is_unknown(self):
+        item = _Item(
+            {
+                outlook_worker._PROPERTY_TRANSPORT_HEADERS: (
+                    "X-Redmine-Project: sample\r\n"
+                    "X-Redmine-Topic-Id: 42\r\n"
+                    "X-Redmine-Sender: other-login\r\n"
+                )
+            }
+        )
+
+        headers = outlook_worker._thread_headers(item, "フォーラム更新", {})
+
+        self.assertEqual(headers["notice_role"], "unknown")
+
+    def test_redmine_unassigned_issue_without_assignee_stays_unknown(self):
+        item = _Item(
+            {
+                outlook_worker._PROPERTY_TRANSPORT_HEADERS: (
+                    "X-Redmine-Issue-Id: 123\r\n"
+                    "X-Redmine-Sender: other-login\r\n"
+                )
+            }
+        )
+
+        headers = outlook_worker._thread_headers(
+            item, "チケット更新", {"redmine": ["my-login"]}
+        )
+
+        self.assertEqual(headers["notice_role"], "unknown")
+
+    def test_gitlab_notification_reason_sets_role(self):
+        cases = {
+            "subscribed": "other",
+            "assigned": "me",
+            "review_requested": "me",
+            "mentioned": "me",
+            "own_activity": "own",
+        }
+        for reason, role in cases.items():
+            with self.subTest(reason=reason):
+                item = _Item(
+                    {
+                        outlook_worker._PROPERTY_TRANSPORT_HEADERS: (
+                            f"X-GitLab-NotificationReason: {reason}\r\n"
+                        )
+                    }
+                )
+                headers = outlook_worker._thread_headers(item, "チケット更新")
+                self.assertEqual(headers["notice_source"], "gitlab")
+                self.assertEqual(headers["notice_role"], role)
+
+    def test_github_manual_notice_is_not_mine(self):
+        item = _Item(
+            {
+                outlook_worker._PROPERTY_TRANSPORT_HEADERS: (
+                    "List-Id: <repo.example.github.com>\r\n"
+                    "Cc: user <manual@noreply.github.com>\r\n"
+                )
+            }
+        )
+
+        headers = outlook_worker._thread_headers(item, "チケット更新")
+
+        self.assertEqual(headers["notice_source"], "github")
+        self.assertEqual(headers["notice_role"], "other")
+        self.assertEqual(headers["notice_reason"], "manual")
+
+    def test_tracker_logins_are_not_returned(self):
+        item = _Item(
+            {
+                outlook_worker._PROPERTY_TRANSPORT_HEADERS: (
+                    "X-Redmine-Issue-Assignee: private-assignee\r\n"
+                    "X-Redmine-Sender: private-sender\r\n"
+                )
+            }
+        )
+
+        rendered = json.dumps(
+            outlook_worker._thread_headers(
+                item,
+                "チケット更新",
+                {"redmine": ["private-assignee", "private-sender"]},
+            )
+        )
+
+        self.assertNotIn("private-assignee", rendered)
+        self.assertNotIn("private-sender", rendered)
 
     def test_message_id_uses_the_same_digest_as_references(self):
         message = "same@example.invalid"

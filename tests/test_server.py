@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import re
 import sqlite3
 import sys
 import tempfile
@@ -27,12 +28,26 @@ from situation_board.config import load_config  # noqa: E402
 from situation_board.logging_util import close_logs, logs_dir  # noqa: E402
 
 
+class CpuSampleTest(unittest.TestCase):
+    def test_cpu_sample_uses_interval_deltas_and_survives_log_failure(self):
+        stop, events = mock.Mock(), mock.Mock()
+        stop.wait.side_effect = [False, False, True]
+        events.event.side_effect = [OSError(), None]
+        with mock.patch.object(time, "monotonic_ns", side_effect=[0, 60_000_000_000, 120_000_000_000]), \
+                mock.patch.object(time, "process_time_ns", side_effect=[0, 6_000_000, 8_000_000]):
+            server._wait_with_cpu_samples(stop, events)
+        events.event.assert_called_with("cpu_sample", elapsed_ms=60000, server_cpu_ms=2)
+        self.assertEqual(stop.wait.call_args_list, [mock.call(60)] * 3)
+
+
 class ServerTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.config = load_config(ROOT / "config" / "config.example.json", root=ROOT)
         self.config["app"]["data_dir"] = self.tmp.name
         self.config["sources"]["outlook"]["mode"] = "dummy"
+        # サーバのテストでは外部の AI 接続先を呼ばない。
+        self.config["ai"]["enabled"] = False
         self.state = server.ViewState(self.config, force_dummy=True)
         self.heartbeat_touches: list[str] = []
         self.heartbeat_leaves: list[str] = []
@@ -62,12 +77,23 @@ class ServerTest(unittest.TestCase):
         close_logs()
         self.tmp.cleanup()
 
+    def _open(self, request: urllib.request.Request):
+        # Windows の一時サーバで、接続だけが切れることがある。応答を読む前だけやり直す。
+        for attempt in range(3):
+            try:
+                return urllib.request.urlopen(request, timeout=5)
+            except (ConnectionAbortedError, ConnectionResetError):
+                if attempt == 2:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
+        raise RuntimeError("unreachable")
+
     def get(self, path: str):
         request = urllib.request.Request(
             self.base + path,
             headers={"X-SituationBoard-Token": "test-token"},
         )
-        with urllib.request.urlopen(request, timeout=5) as response:
+        with self._open(request) as response:
             return response.status, response.read().decode("utf-8")
 
     def raw_get(self, path: str, headers: dict | None = None):
@@ -114,13 +140,51 @@ class ServerTest(unittest.TestCase):
             },
             method="POST",
         )
-        with urllib.request.urlopen(request, timeout=5) as response:
+        with self._open(request) as response:
             return response.status, response.read().decode("utf-8")
 
     def test_healthz(self):
         status, body = self.get("/healthz")
         self.assertEqual(status, 200)
         self.assertEqual(body, "ok")
+
+    def test_warm_search_state_prepares_index_and_short_index(self):
+        with (
+            mock.patch.object(self.state.search_source, "prepare", return_value={}) as prepare,
+            mock.patch.object(server.mail_archive, "warm_short_index", return_value=True) as warm,
+        ):
+            server.warm_search_state(self.state)
+        prepare.assert_called_once_with(self.state)
+        warm.assert_called_once_with(self.config)
+
+    def test_warm_search_state_continues_after_prepare_failure(self):
+        with (
+            mock.patch.object(
+                self.state.search_source, "prepare", side_effect=RuntimeError("boom")
+            ),
+            mock.patch.object(server.mail_archive, "warm_short_index", return_value=True) as warm,
+        ):
+            server.warm_search_state(self.state)
+        warm.assert_called_once_with(self.config)
+
+    def test_index_busts_cached_scripts_with_server_nonce(self):
+        status, body = self.get("/")
+        self.assertEqual(status, 200)
+        match = re.search(r'<script src="/app\.js\?v=([^"]+)"></script>', body)
+        self.assertIsNotNone(match)
+        script_status, script_body = self.get(f"/app.js?v={match.group(1)}")
+        self.assertEqual(script_status, 200)
+        self.assertIn("window.SB_LOAD_SETTINGS", script_body)
+        self.assertIn("window.SB_SHOW_LOGS", script_body)
+
+    def test_board_loads_shared_motion_styles(self):
+        _, html = self.get("/")
+        self.assertRegex(html, r'<link rel="stylesheet" href="/motion\.css(?:\?v=[^"]+)?">')
+        result = self.raw_get("/motion.css", {"X-SituationBoard-Token": "test-token"})
+        self.assertEqual(result["status"], 200)
+        self.assertIn("text/css", result["headers"]["Content-Type"])
+        self.assertIn("--sb-drawer-enter", result["body"])
+        self.assertIn("--sb-fold-time", result["body"])
 
     def test_favicon_is_served_without_token(self):
         with urllib.request.urlopen(self.base + "/favicon.ico", timeout=5) as response:
@@ -797,11 +861,21 @@ class ServerTest(unittest.TestCase):
             "fetch": False,
             "promise": False,
             "url_search_params": False,
+            "reduced_motion": True,
+            "animations_enabled": True,
         })
         self.assertEqual(status, 200)
         self.assertIn('"ok": true', body)
         events = logs_dir(self.config) / "events.jsonl"
-        self.assertIn('"event":"browser"', events.read_text(encoding="utf-8"))
+        text = events.read_text(encoding="utf-8")
+        self.assertIn('"event":"browser"', text)
+        self.assertIn('"reduced_motion":true', text)
+        self.assertIn('"animations_enabled":true', text)
+
+    def test_organize_settings_use_spacing_defaults(self):
+        settings = self.state._organize_settings()
+        self.assertEqual(settings["summary"], 1800)
+        self.assertEqual(settings["jitter"], 60)
 
     def test_organizer_loop_repeats_after_timeout(self):
         calls = []
@@ -924,6 +998,24 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(sorted(result["moved"]), ["ai-cache.json", "view.json"])
         self.assertTrue(result["refresh_started"])
 
+    def test_tracker_account_fetch_returns_login_without_logging_it(self):
+        with mock.patch.object(
+            server.tracker_identity, "fetch_redmine_username", return_value="my-login"
+        ), mock.patch.object(self.state.events, "event") as event:
+            status, body = self.post_json(
+                "/api/settings/tracker-account", {"tool": "redmine"}
+            )
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body), {"ok": True, "login": "my-login"})
+        self.assertNotIn("my-login", repr(event.call_args))
+
+    def test_tracker_account_fetch_rejects_unknown_tool(self):
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            self.post_json("/api/settings/tracker-account", {"tool": "other"})
+        self.assertEqual(caught.exception.code, 400)
+        body = caught.exception.read().decode("utf-8")
+        self.assertEqual(json.loads(body)["error"], "unsupported_tool")
+
     def test_account_detection_rejects_dummy_data(self):
         with mock.patch.object(server, "is_windows", return_value=True):
             with self.assertRaises(urllib.error.HTTPError) as caught:
@@ -946,6 +1038,9 @@ class ServerTest(unittest.TestCase):
 
     def test_organizer_wait_backs_off_when_nothing_progresses(self):
         settings = {"interval": 60, "diff": 300, "summary": 600}
+        self.assertEqual(
+            server.organizer_wait(settings, backlog=False, stagnant=0, summary_age=650.0), 30
+        )
         self.assertEqual(
             server.organizer_wait(settings, backlog=True, stagnant=0, summary_age=0.0), 60
         )

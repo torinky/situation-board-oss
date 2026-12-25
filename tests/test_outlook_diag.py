@@ -104,12 +104,46 @@ class OutlookDiagTest(unittest.TestCase):
             prompt_version="classify-v7",
         )
         self.assertEqual(diag["prompt_version"], "classify-v7")
+        self.assertIsNone(diag["notice_source"])
+        self.assertIsNone(diag["notice_role"])
         self.assertTrue(diag["latest_inbound_present"])
         self.assertTrue(diag["latest_outbound_present"])
         self.assertTrue(diag["latest_outbound_closed"])
         text = json.dumps(diag, ensure_ascii=False)
         for secret in ("SECRET", "secret@"):
             self.assertNotIn(secret, text)
+    def test_thread_decision_diag_reports_notice_role_without_login(self):
+        notice = MailMessage(
+            id="m1",
+            subject="SECRET SUBJECT",
+            sender_name="Redmine",
+            sender_email="redmine@example.invalid",
+            received_at="2026-11-12T09:00:00+09:00",
+            body="SECRET BODY",
+            folder="inbox",
+            notice_source="redmine",
+            notice_role="other",
+            notice_reason="watched",
+        )
+        thread = Thread(
+            id="t1",
+            subject="SECRET SUBJECT",
+            messages=[notice],
+            excerpt="SECRET BODY",
+            message_count=1,
+        )
+        diag = outlook_diag.thread_decision_diag(
+            thread,
+            self.config,
+            outlook_diag.get_salt(self.config),
+            as_of="2026-11-13",
+        )
+        self.assertEqual(diag["notice_source"], "redmine")
+        self.assertEqual(diag["notice_role"], "other")
+        text = json.dumps(diag, ensure_ascii=False)
+        self.assertNotIn("SECRET", text)
+        self.assertNotIn("redmine@example.invalid", text)
+
     def test_thread_decision_diag_reports_signals_without_content(self):
         first = MailMessage(
             id="m1",
@@ -476,6 +510,7 @@ class OutlookCalendarTest(unittest.TestCase):
             self.StoreID = values.get("store_id", "store")
             self.Subject = values.get("subject", "A案件 定例")
             self.Location = values.get("location", "会議室A")
+            self.Categories = values.get("categories", "")
             self.Body = values.get("body", "")
             self.Start = values.get("start", datetime(2026, 11, 11, 9, 30))
             self.End = values.get("end", datetime(2026, 11, 11, 11, 0))
@@ -538,6 +573,44 @@ class OutlookCalendarTest(unittest.TestCase):
         self.assertEqual(len(result["events"]), 1)
         self.assertEqual(result["events"][0]["subject"], "A案件 定例")
 
+    def test_working_elsewhere_is_kept_with_its_show_as(self):
+        result = self._run(
+            [
+                self.Item(key="busy"),
+                self.Item(key="elsewhere", BusyStatus=4, location="顧客先"),
+            ]
+        )
+        self.assertEqual(len(result["events"]), 2)
+        elsewhere = result["events"][1]
+        self.assertEqual(elsewhere["show_as"], "working_elsewhere")
+        self.assertFalse(elsewhere["tentative"])
+        self.assertEqual(elsewhere["location"], "顧客先")
+        self.assertEqual(result["working_elsewhere_count"], 1)
+
+    def test_show_as_follows_busy_status(self):
+        result = self._run(
+            [
+                self.Item(key="busy", BusyStatus=2),
+                self.Item(key="tentative", BusyStatus=1),
+                self.Item(key="away", BusyStatus=3),
+            ]
+        )
+        self.assertEqual(
+            [event["show_as"] for event in result["events"]],
+            ["busy", "tentative", "out_of_office"],
+        )
+        self.assertEqual(result["out_of_office_count"], 1)
+
+    def test_categories_are_split_and_dropped_when_private(self):
+        result = self._run(
+            [
+                self.Item(key="tagged", Categories="顧客, 社内 ; 顧客"),
+                self.Item(key="private", Sensitivity=2, Categories="顧客"),
+            ]
+        )
+        self.assertEqual(result["events"][0]["categories"], ["顧客", "社内"])
+        self.assertEqual(result["events"][1]["categories"], [])
+
     def test_private_event_hides_subject_and_location(self):
         result = self._run([self.Item(key="private", Sensitivity=2, BusyStatus=1)])
         event = result["events"][0]
@@ -584,6 +657,19 @@ class OutlookCalendarTest(unittest.TestCase):
         self.assertEqual(event["ticket_refs"], [])
         self.assertIsNone(event["online_meeting"])
         self.assertEqual(result["teams_url_count"], 0)
+
+    def test_event_reads_start_and_fallback_id_once(self):
+        class Item(self.Item):
+            pass
+
+        item = Item(key="")
+        start = mock.PropertyMock(return_value=item.Start)
+        entry = mock.PropertyMock(return_value=item.EntryID)
+        Item.Start = start
+        Item.EntryID = entry
+        self.assertEqual(len(self._run([item])["events"]), 1)
+        start.assert_called_once()
+        entry.assert_called_once()
 
     def test_event_id_is_hashed_and_stable(self):
         first = self._run([self.Item(key="same")])["events"][0]["id"]
@@ -771,6 +857,43 @@ class OutlookCollectAuditTest(unittest.TestCase):
             ),
             5: _FakeFolder(_FakeItems([], count=0, restrict_count=0), name="例の送信", path="\\例\\送信"),
         }
+
+    def test_duplicate_skips_body_and_recipients_and_scan_continues(self):
+        class Duplicate(_FakeItem):
+            pass
+
+        duplicate = Duplicate(EntryID="same")
+        body = mock.PropertyMock()
+        recipients = mock.PropertyMock()
+        Duplicate.Body = body
+        Duplicate.Recipients = recipients
+        items = [_FakeItem(EntryID="same"), duplicate, _FakeItem(EntryID="next")]
+        result = self._run(self._payload(), self._folders(items))
+        self.assertEqual([m["entry_id"] for m in result["messages"]], ["same", "next"])
+        self.assertEqual(result["audit"]["totals"]["duplicates"], 1)
+        body.assert_not_called()
+        recipients.assert_not_called()
+
+    def test_mail_reads_shared_properties_once_and_keeps_headers(self):
+        class Item(_FakeItem):
+            pass
+
+        item = Item(EntryID="one")
+        accessor = mock.Mock()
+        accessor.GetProperty.side_effect = lambda tag: {
+            outlook_worker._PROPERTY_IN_REPLY_TO: "<parent>",
+        }.get(tag)
+        props = {
+            "PropertyAccessor": mock.PropertyMock(return_value=accessor),
+            "Sensitivity": mock.PropertyMock(return_value=0),
+            "SenderName": mock.PropertyMock(return_value="A"),
+        }
+        for name, prop in props.items():
+            setattr(Item, name, prop)
+        result = self._run(self._payload(), self._folders([item]))
+        self.assertTrue(result["messages"][0]["in_reply_to_hash"])
+        for prop in props.values():
+            prop.assert_called_once()
 
     def test_counts_omissions_without_stopping(self):
         items = [

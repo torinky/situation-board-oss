@@ -40,13 +40,15 @@ def main() -> int:
         print("Git hooks: Git リポジトリではないため、設定しません。")
         return 0
 
-    hook = ROOT / HOOKS_DIR / "pre-commit"
-    if not hook.is_file():
-        print(f"Git hooks: {hook} がないため、設定しません。", file=sys.stderr)
+    hooks = [ROOT / HOOKS_DIR / name for name in ("pre-commit", "commit-msg", "pre-push")]
+    missing = [hook for hook in hooks if not hook.is_file()]
+    if missing:
+        print(f"Git hooks: {missing[0]} がないため、設定しません。", file=sys.stderr)
         return 1
 
     if os.name != "nt":
-        hook.chmod(hook.stat().st_mode | 0o111)
+        for hook in hooks:
+            hook.chmod(hook.stat().st_mode | 0o111)
 
     current = _git(ROOT, "config", "--local", "--get", "core.hooksPath")
     if current is not None and current.returncode == 0:
@@ -60,7 +62,7 @@ def main() -> int:
     if result is None or result.returncode != 0:
         print("Git hooks: core.hooksPath を設定できませんでした。", file=sys.stderr)
         return 1
-    print(f"Git hooks: {HOOKS_DIR}/pre-commit を有効にしました。")
+    print(f"Git hooks: {HOOKS_DIR}/pre-commit, commit-msg, pre-push を有効にしました。")
     return 0
 
 

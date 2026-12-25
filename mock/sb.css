@@ -69,6 +69,7 @@
   --sb-container-narrow: 28rem;
   --sb-container-wide: 44rem;
   --sb-page-max: 105rem;
+  --sb-drawer-width: clamp(26rem, 40vw, 40rem);
   --sb-rail-left: 16rem;
   --sb-rail-right: 20rem;
   --sb-gutter: 1.5rem;
@@ -135,7 +136,7 @@ p, li { text-wrap: pretty; }
       "weekly cols"
       "split  cols"
       "foot   foot";
-    grid-template-rows: auto auto auto auto auto 1fr auto auto;
+    grid-template-rows: auto auto auto auto 1fr auto auto auto;
   }
 }
 
@@ -1554,6 +1555,13 @@ details[open] > summary .sb-when-closed { display: none; }
 .sb-settings-identity-empty b { color: var(--sb-text); font-size: .8rem; }
 .sb-settings-identity-field { margin-top: 0.4rem; }
 .sb-settings-identity-label { display: block; margin-bottom: 0.2rem; color: var(--sb-dim); font-size: .75rem; }
+.sb-settings-tracker { margin-top: 0.85rem; padding-top: 0.7rem; border-top: 1px dashed var(--sb-line); }
+.sb-settings-tracker-list { display: grid; gap: 0.5rem; margin-top: 0.45rem; }
+.sb-settings-tracker-row { display: grid; grid-template-columns: 8.6rem minmax(0, 1fr) auto; align-items: center; gap: 0.35rem 0.5rem; }
+.sb-settings-tracker-label { color: var(--sb-dim); font-size: .82rem; white-space: nowrap; }
+.sb-settings-tracker-input { width: 100%; min-width: 0; }
+.sb-settings-tracker-help { grid-column: 2 / -1; display: flex; align-items: center; flex-wrap: wrap; gap: 0.25rem 0.45rem; color: var(--sb-dim); font-size: .75rem; line-height: 1.4; }
+.sb-settings-tracker-help .sb-live-btn { min-height: 30px; }
 .sb-settings-tags { display: flex; flex-wrap: wrap; gap: 0.22rem; min-height: 1.4rem; }
 .sb-settings-tags-empty { color: var(--sb-dim); font-size: .8125rem; }
 .sb-settings-tag { display: inline-flex; align-items: center; gap: 0.18rem; padding: 0.1rem 0.2rem 0.1rem 0.35rem; border: 1px solid var(--sb-line); background: rgba(5, 8, 13, 0.55); color: var(--sb-text); font: .75rem/1.3 var(--sb-mono); overflow-wrap: anywhere; }
@@ -1623,6 +1631,8 @@ details[open] > summary .sb-when-closed { display: none; }
   .sb-settings-identity-grid { grid-template-columns: minmax(0, 1fr); }
   .sb-settings-identity-card-head { align-items: flex-start; }
   .sb-settings-identity-title { flex: 1 1 100%; }
+  .sb-settings-tracker-row { grid-template-columns: minmax(0, 1fr); }
+  .sb-settings-tracker-help { grid-column: 1; }
   .sb-settings-mode { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); width: 100%; margin-left: 0; }
   .sb-settings-mode-caption { grid-column: 1 / -1; }
   .sb-settings-mode-btn + .sb-settings-mode-btn { margin-left: 0; }
@@ -1689,6 +1699,23 @@ details[open] > summary .sb-when-closed { display: none; }
 .sb-sched2-badge b { font-family: var(--sb-mono); font-weight: 700; }
 .sb-sched2-badge .sb-ico { width: .7rem; height: .7rem; }
 .sb-sched2-badge.is-question { display: inline-grid; place-items: center; min-width: 15px; min-height: 15px; padding: 0 2px; border-radius: 50%; color: var(--sb-warn); border-color: rgba(255, 179, 71, .65); font-weight: 700; }
+.sb-sched2-event .sb-chip.is-dup { max-width: 10.5em; overflow: hidden; text-overflow: ellipsis; font-size: .68rem; padding: 0 3px; }
+.sb-sched2-event .sb-chip.is-out { border-color: rgba(255, 179, 71, .55); color: var(--sb-warn); font-size: .68rem; padding: 0 3px; }
+.sb-dup-short { display: none; }
+@media (max-width: 760px) {
+  /* 同時刻の予定が並ぶと1枚のカードは 100px 前後になる。関係の言葉は詳細と読み上げに残す。 */
+  .sb-sched2-event .sb-dup-long { display: none; }
+  .sb-sched2-event .sb-dup-short { display: inline; }
+  .sb-sched2-event .sb-sched2-cat { display: none; }
+}
+.sb-sched2-cat { display: inline-flex; align-items: center; gap: 2px; min-width: 0; max-width: 6.5em; padding: 0 3px; border: 1px solid rgba(95, 212, 255, .45); background: rgba(95, 212, 255, .08); color: var(--sb-cyan); font-size: .7rem; line-height: 1.25; white-space: nowrap; }
+.sb-sched2-cat span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.sb-sched2-cat .sb-ico { width: .65rem; height: .65rem; }
+.sb-sched2-places { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 7px; padding: 2px 0; border-bottom: 1px solid var(--sb-line); }
+.sb-sched2-place { display: inline-flex; align-items: center; gap: 3px; max-width: 100%; padding: 0 4px; border: 1px dashed rgba(95, 212, 255, .5); border-left: 2px solid rgba(95, 212, 255, .65); background: rgba(95, 212, 255, .08); color: var(--sb-cyan); font-family: var(--sb-mono); font-size: .7rem; white-space: nowrap; }
+.sb-sched2-place .sb-ico { width: .7rem; height: .7rem; }
+.sb-sched2-place b { min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--sb-text); font-weight: 600; }
+.sb-sched2-overlap-meta { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: 3px; min-width: 0; }
 .sb-sched2-teams { display: inline-grid; place-items: center; flex: none; width: 20px; height: 20px; padding: 0; border: 1px solid var(--sb-line); color: var(--sb-dim); text-decoration: none; }
 .sb-sched2-teams:hover { color: var(--sb-cyan); border-color: var(--sb-cyan); }
 .sb-sched2-teams .sb-ico { width: .6rem; height: .6rem; }
@@ -3331,6 +3358,8 @@ details[open] > summary .sb-when-closed { display: none; }
 .sb-focus-panel {
   min-height: calc(100vh - 9rem);
   view-transition-name: sb-focus-page;
+}
+.sb-focus-panel.is-enter {
   animation: sb-focus-enter 180ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
 }
 @keyframes sb-focus-enter {
@@ -3765,11 +3794,11 @@ html[data-focus-dir="prev"]::view-transition-new(sb-focus-page) {
   .sb-moment,
   .sb-moment *,
   .sb-result-progress,
-  .sb-focus-panel,
   .sb-cards.is-page-in {
     animation-duration: 1ms !important;
     animation-delay: 0ms !important;
   }
+  .sb-focus-panel.is-enter { animation: none !important; }
   .sb-moment-grid { display: none; }
   ::view-transition-old(sb-focus-page),
   ::view-transition-new(sb-focus-page),
@@ -3794,11 +3823,15 @@ html[data-focus-dir="prev"]::view-transition-new(sb-focus-page) {
 .sb-focus-row.is-leaving-case { animation: sb-exit-done 360ms cubic-bezier(.2,.8,.2,1) both; pointer-events: none; }
 .sb-card.is-leaving-spam,
 .sb-focus-row.is-leaving-spam { animation: sb-exit-spam 300ms cubic-bezier(.2,.8,.2,1) both; pointer-events: none; }
+@keyframes sb-exit-fade {
+  0% { opacity: 1; }
+  100% { opacity: 0; }
+}
 @media (prefers-reduced-motion: reduce) {
   .sb-card.is-leaving-done, .sb-focus-row.is-leaving-done,
   .sb-card.is-leaving-case, .sb-focus-row.is-leaving-case,
   .sb-card.is-leaving-spam, .sb-focus-row.is-leaving-spam {
-    animation-duration: 120ms !important;
+    animation: sb-exit-fade 120ms ease-out both !important;
   }
 }
 
@@ -3851,6 +3884,7 @@ html[data-focus-dir="prev"]::view-transition-new(sb-focus-page) {
 .sb-settings-open.is-update-alert.is-pulsing::before,
 .sb-settings-nav-btn.is-update-alert.is-pulsing::before {
   animation: sb-update-bg-pulse 2.4s ease-in-out infinite;
+  animation-delay: var(--sb-update-pulse-delay, 0ms);
 }
 
 @keyframes sb-update-bg-pulse {

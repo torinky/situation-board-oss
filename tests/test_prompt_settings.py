@@ -87,13 +87,20 @@ class PromptDefaultsTest(PromptSettingsTestCase):
         in_use = {item["id"]: item["in_use"] for item in view["tasks"]}
         self.assertFalse(in_use["split"])
         self.assertTrue(all(value for key, value in in_use.items() if key != "split"))
-        self.assertEqual(view["tasks"][0]["base_version"], "classify-v7")
+        self.assertEqual(view["tasks"][0]["base_version"], "classify-v8")
         self.assertEqual(view["tasks"][1]["base_version"], "daily-v7")
         self.assertEqual(view["tasks"][2]["base_version"], "weekly-v8")
-    def test_classify_v7_prompt_exposes_direction_and_open_items(self):
-        text = prompt_settings.load_prompt("classify-v7")
-        for key in ("latest_outbound", "latest_received", "open_items", "owner"):
+    def test_classify_v8_prompt_exposes_direction_open_items_and_notice(self):
+        text = prompt_settings.load_prompt("classify-v8")
+        for key in (
+            "latest_outbound",
+            "latest_received",
+            "open_items",
+            "owner",
+            "notice",
+        ):
             self.assertIn(key, text)
+        self.assertNotIn("`notice`", prompt_settings.load_prompt("classify-v7"))
 
     def test_persona_presets_exist_only_for_persona_tasks(self):
         view = prompt_settings.view(self.config)
@@ -265,7 +272,7 @@ class PromptContractTest(PromptSettingsTestCase):
             "daily": ["bullets", "headline"],
             "weekly": ["bullets", "headline"],
             "split": ["splits"],
-            "split_action": ["action_needed", "kind", "reason", "who_acts"],
+            "split_action": ["results"],
             "split_chain": ["chain_completed", "units"],
         }
         for task, keys in expected.items():
@@ -278,7 +285,15 @@ class PromptContractTest(PromptSettingsTestCase):
             self.assertEqual(prompt_settings.required_keys(task), sorted(keys))
             self.assertEqual(prompt_settings.missing_keys(task, text), [])
         self.assertEqual(
-            prompt_settings.missing_keys("split_action", '"action_needed" "who_acts" "kind"'),
+            prompt_settings.missing_keys("split_action", '"results"'),
+            [],
+        )
+        self.assertEqual(
+            prompt_settings.missing_keys(
+                "split_action",
+                '"action_needed" "who_acts" "kind"',
+                "split-action-v1",
+            ),
             ["reason"],
         )
         self.assertEqual(

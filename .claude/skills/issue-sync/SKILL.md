@@ -13,18 +13,40 @@ description: コード、テスト、ドキュメント、GitHub の issue と�
 - 計画と issue 番号の対応は `docs/plans/roadmap.md` に置く。
 - 決定は `docs/decisions/` に置く。
 - 進捗の一覧やチェックリストを docs に複製しない（ADR-0093）。
+- 進捗の正本は、push 済みのブランチのコミットにする。手順は
+  [issue-management](../../../docs/guides/issue-management.md) に従う。
 
 ## 1. スナップショットを取る
 
 ```bash
-python3 scripts/issue_audit.py --days 30
+python3 scripts/check.sh --fast
+python3 scripts/issue_audit.py --strict
+python3 scripts/issue_drift.py
 git log --oneline --decorate -40
 ```
+
+`scripts/check.sh --fast` は、Lint、unittest、docs、ハーネス、Windows 制約、issue 監査を手元で回す。
+重い検査は `scripts/check.sh` で回す。Windows は `scripts\check.cmd` を使う。
+`pre-push` は `--fast` を呼ぶ。push の前に、少なくともこの範囲を通す。
+
+`scripts/issue_drift.py` は、前回の照合から正本に入ったコミットと open issue を突き合わせ、
+番号なし、本文の遅れ、基準文書の変化、全チェック済みで open、30日動かない「進行中」を出す。
+週に1回、`--update-state` を付けて回す。GitHub Actions には載せない。
+
+`scripts/issue_audit.py` は、既定で `@{upstream}` を正本にする。
+上流が無ければ終了コード 1 で止まる。push するか `--ref` で正本を明示する。
+`--local` は確認用で、結果を issue に書かない。
+
+先頭に、正本の ref、未 push の数、遅れの数が出る。
+未 push の参照コミットは `unpushed_with_refs` に出し、進捗の証拠に数えない。
+チェック済みなのに正本にコミットがない issue は `checked_without_commits` に出る。
 
 `scripts/issue_audit.py` は、マイルストーンなし、area ラベルなし、受け入れ条件なし、
 全チェック済みなのに open、チェックが 0 件、点検コメントなし、コード変更があるのに open、
 issue を参照しない feat/fix、30 日以上更新のない issue を一覧にする。
 `--json` で機械可読、`--strict` で issue の作業漏れを終了コード 1 にする。
+未 push を失敗にするときは `--require-pushed` を付ける。
+証拠のないチェックを失敗にするときは `--fail-on-unbacked-checks` を付ける。
 コミットの issue 参照も失敗にしたいときは、期間を絞って `--fail-on-commits` を付ける。
 リリース前は `--require-review` で、全 open issue に点検コメントがあることを確かめる。
 
@@ -94,7 +116,11 @@ issue ごとに次を並べる。
 ## 5. 作業漏れを検査する
 
 - open の全 issue にマイルストーン、area ラベル、受け入れ条件がある。
-- 期間内の feat/fix コミットが issue を参照している。
+- open の issue に状態ラベルが1つだけ付いている。`status:blocked` には待ち先がある。
+- 未 push のコミットを、進捗の証拠に数えていない。
+- `checked_without_commits` が 0 か、残す理由が issue にある。
+- 期間内の feat/fix/perf/refactor コミットが issue を参照している。
+- `scripts/issue_drift.py --update-state` の5つのずれが、説明できるか解消している。
 - close した issue に証拠コメントがある。
 - 全チェック済みで open のままの issue がない。
 - チェックが 0 件の issue が、未着手か実機待ちか説明できる。
@@ -106,8 +132,13 @@ issue ごとに次を並べる。
 - `docs/plans/roadmap.md` の `applies_to` が現在の版に合う。
 
 `python3 scripts/issue_audit.py --strict` が 0 で終わるまで直す。
+push 後は `--require-pushed` を付け、未 push のコミットが残っていないことを確かめる。
 実機待ちと保留は残してよいが、残す理由を issue に書く。
 リリース前は `--require-review` を付け、全 open issue に点検コメントがあることを確かめる。
+
+週に1回は `python3 scripts/issue_drift.py --update-state` を回し、5つのずれを確認する。
+ずれの判定だけを機械が行う。本文の書き換え、close、起票は人が決める。
+PR の CI は Linux 3.12 の1ジョブだけにし、5OS のマトリクスはタグ付けと手動実行に残す。
 
 ## 6. 同時作業
 

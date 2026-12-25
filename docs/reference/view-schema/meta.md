@@ -20,7 +20,7 @@ fixture の決まりの詳細を決める。
 | `model` | 文字列または `null` | 必須 | 要約に使ったモデルの名前 |
 | `embed_model` | 文字列または `null` | 必須 | 埋め込みのモデルの名前 |
 | `prompt_version` | 文字列または `null` | 必須 | 例 `daily-v7+member+preset:9ab12c34`。基本プロンプトを編集したときは `daily-v7+base:3f2a91cd+member+preset:9ab12c34` |
-| `prompt_versions` | オブジェクト | 必須 | 6つのタスクの実効プロンプトの識別子。値は `classify-v7+pm+preset:9ab12c34` の形 |
+| `prompt_versions` | オブジェクト | 必須 | 6つのタスクの実効プロンプトの識別子。値は `classify-v8+pm+preset:9ab12c34` の形 |
 | `classify_mode` | 文字列 | 必須 | `rule`、`llm`（表示中のスレッドに AI 分類の結果があるか） |
 | `coverage_note` | 文字列 | 必須 | 対象の範囲の注記 |
 | `organized` | オブジェクト | 必須 | `threads`、`total`、`remaining`、`days`、`partial`、`oldest` |

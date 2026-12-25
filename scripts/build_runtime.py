@@ -45,6 +45,7 @@ from typing import Any
 RUNTIME_PREFIX = "bin/python/python/"
 CORE_FILE_PATTERNS = (
     re.compile(r"^python\d*\.exe$"),
+    re.compile(r"^pythonw\.exe$"),
     re.compile(r"^python\d*\.dll$"),
     re.compile(r"^python3\.dll$"),
     re.compile(r"^vcruntime\d+.*\.dll$"),
@@ -68,6 +69,7 @@ SITE_FILES = ("pywin32.pth", "pywin32.version.txt", "pythoncom.py")
 SITE_EXCLUDE_DIRS = {"test", "tests", "include", "libs", "Demos", "scripts", "__pycache__"}
 REQUIRED = (
     "bin/python/python/python.exe",
+    "bin/python/python/pythonw.exe",
     "bin/python/python/Lib/site-packages/win32com/client/__init__.py",
     "bin/python/python/Lib/site-packages/win32/lib/pywintypes.py",
     "bin/python/python/Lib/site-packages/pywin32_system32/pywintypes314.dll",

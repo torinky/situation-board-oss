@@ -70,7 +70,8 @@ MVP は、メールの3分類、チェーンメール分割の候補、1日要�
   決定は `docs/decisions/`、振り返りは `docs/retrospectives/` に置く。
   共有する文書から履歴を外すときは、消す前に非公開の文書へ移す。
 - issue の一覧、進捗、チェックリストを docs に置かない。issue は GitHub で管理し、
-  docs は仕様、決定、振り返りを管理する。
+  docs は仕様、決定、振り返りを管理する。issue の作り方と進捗の同期は
+  `docs/guides/issue-management.md` に従い、進捗の正本は push 済みのブランチのコミットにする。
 
 ## 実装の順序
 
@@ -80,8 +81,8 @@ MVP は、メールの3分類、チェーンメール分割の候補、1日要�
 3. データ契約を変えるときは `docs/reference/data-model.md` を先に更新する。
 4. メールの取得は、COM を別プロセスに隔離する。サーバプロセスから直接 COM を呼ばない。
 5. 外部チケット番号の解析と紐づけは、DB のトランザクションで行う。ローカル番号を採番しない。
-6. 開発の主環境は Windows ネイティブとする。変更したら `scripts\check.cmd` を1回実行し、unittest、check_mock、check_ui_text、check_ui_state、docs_check、check_harness、check_windows_constraints を CI と同じ順に通す。
-   Linux と macOS では `PYTHONPATH=src python3 -m unittest discover -s tests`、`python3 scripts/check_mock.py`、`python3 scripts/check_ui_text.py`、`python3 scripts/check_ui_state.py`、`python3 scripts/docs_check.py`、`python3 scripts/check_harness.py`、`python3 scripts/check_windows_constraints.py` を通す。
+6. 開発の主環境は Windows ネイティブとする。変更したら `scripts\check.cmd` を1回実行し、CI と同じ検査を通す。
+   Linux と macOS では `scripts/check.sh` を実行する。push 前は `scripts/check.sh --fast`、リリース前は `scripts/check.sh` を使う。
    UI を変えたときは `mock-review` スキルに従い、`python3 scripts/build_mock.py` で
    `mock/dist/situation-board-mock.html` を作り、320 / 390 / 985 / 1440 / 1920px で
    保存、リセット、開閉、文言を確認する。契約テストと `check_mock.py` だけを確認済みと呼ばない。
@@ -92,11 +93,15 @@ MVP は、メールの3分類、チェーンメール分割の候補、1日要�
 9. 配布パッケージは `scripts\build.cmd` を引数なしで実行する。既定で client-setup と standalone（Python 同梱）の両方ができる。
    片方だけ要るときは `-Profile client-setup` または `-Profile standalone` を使う。client-setup が既にある配布先には Python を置かない。
 10. 配布パッケージを作ったら、変更をコミットする。プッシュは、利用者に確認して同意を得てから行う。
-    CI はプッシュごとに走り、予算を消費する。作業中はローカルにコミットをまとめ、区切りでプッシュの時期を相談する。
+    CI は、PR と main への push で Linux 3.12 の1ジョブだけを回す。5OS のマトリクスは、タグ付けと手動実行のときだけにする。
+    issue のずれ照合は GitHub Actions に載せず、週1回 `python3 scripts/issue_drift.py --update-state` をローカルで回す。
     プッシュ後は CI と Public sync の結果を確認する。失敗が環境要因なら、理由を振り返りに残す。
     エアギャップ検証用の配布パッケージには、従来どおりバージョンを含める。タグ付けと Public sync は別に確認する。
 
 ## 共有キットと共有する変更
+
+- 配布検証のたびに Windows の `onprem-ai-client` の `dist/latest` で最新の共通キットを確認する。手順は `docs/guides/release.md` の
+  `--common-latest` に従う。ボードの `dist` に共通キットを含めない。
 
 - 共有キットの Python の場所、環境変数、更新順序を変えるときは、
   共有キットの配布 zip の `scripts/Invoke-DistSetup.ps1` と
@@ -155,4 +160,5 @@ MVP は、メールの3分類、チェーンメール分割の候補、1日要�
 - サブエージェントに書き込み、コミット、プッシュ、`site/`、`data/`、`logs/` の読み取りをさせない。MCP と Web 取得も使わせない。
 - AI 環境の構成、正本、MCP とプラグインの方針は `docs/reference/harness.md` に置く。
 - AI 環境を変えたら `scripts\check.cmd` を1回実行する。`scripts/check_harness.py` が MCP、エージェント、スキル、権限のずれを検査する。
+- 仕事の画面は `docs/reference/harness.md` の操作比較も通す。差分の記録だけで動作確認を代替しない。
 - プロジェクト固有の設定を変えるときは、この節と `CLAUDE.md` も更新する。

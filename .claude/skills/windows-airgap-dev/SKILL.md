@@ -67,6 +67,13 @@ IDE などの場合は、そのプロセスを再起動する。
 
 ## 7. 模擬できないもの
 
+- Job Object で束ねたプロセスからの脱出。ランチャーのように
+  `KILL_ON_JOB_CLOSE` で子を束ねる仕組みでは、古いランチャーの終了後も
+  生きてほしい子（更新処理、再起動）に `JOB_OBJECT_LIMIT_BREAKAWAY_OK`（0x800）と
+  子の側の `CREATE_BREAKAWAY_FROM_JOB`（0x01000000）が要る。
+  `DETACHED_PROCESS` だけでは Job から抜けない。
+  `BREAKAWAY_OK` の無い古いランチャー配下では抜けられないため、一度だけ手動で更新する。
+  Job を閉じた後も子が生き残ることを Windows 上のテストで確認する。
 - Outlook Classic の COM 呼び出しと Object Model Guard。
 - PowerShell の実行ポリシーとアプリ実行制御。
 - 実際の `%LOCALAPPDATA%` の権限とウイルス対策の遅延。

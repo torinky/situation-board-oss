@@ -90,6 +90,12 @@ superseded_by: null
 日次要約は `data/digests.json` に日付ごとに保存し、14日分だけ残す。
 日次には `work` の4状態（`done`、`received`、`doing`、`blocked`）を入れ、
 週次はこの4状態を7日分から重複なくまとめる。
+週次の入力からは `generated_at` などの生成時刻を除き、内容が同じならキャッシュを使う。
+日次と週次の入力は `ai.max_input_tokens_daily` と `ai.max_input_tokens_weekly`、
+モデルのコンテキスト窓、`ai-fit.json` の実測のうち小さい上限に収まるよう、
+件数と抜粋を段階的に減らす。案件の束（`cases`）は選んだスレッドに対応するものだけに絞り、
+予定が上限を圧迫するときは予定を外す。週次は日次要約を直近の日だけに減らし、
+最後は日次要約を外してスレッドだけで作る。
 
 `workflow.calendar_compare` が true のときは、今日と7日分の予定の件数、空き、期限、
 会議名を渡す（`weekly-v8`）。会議名は活動とメールを結ぶためにだけ使い、予定の一覧を

@@ -14,6 +14,24 @@ SPEC.loader.exec_module(harness)
 
 
 class HarnessCheckTest(unittest.TestCase):
+    def test_task_baseline_cannot_approve_missing_steps_or_relabel_the_primary_action(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tests").mkdir()
+            path = root / "tests/task-parity.json"
+            for kind, label in (("見出し", "仕事の詳細"), ("主操作", "変更"),
+                                ("モックのみ", "関連案件に戻る"), ("本体のみ", "この内容で投稿する"),
+                                ("無効", "投稿内容を確認する"), ("モックのみ", "このチケットに結び付ける")):
+                with self.subTest(kind=kind, label=label):
+                    path.write_text(json.dumps({"画面": {kind: [label]}}), encoding="utf-8")
+                    errors = []
+                    harness.check_task_parity(root, errors)
+                    self.assertEqual(len(errors), 1)
+            path.write_text("{}", encoding="utf-8")
+            errors = []
+            harness.check_task_parity(root, errors)
+            self.assertFalse(errors)
+
     def test_repository_is_consistent(self):
         errors, warnings = harness.check_repository(ROOT)
         self.assertEqual(errors, [])

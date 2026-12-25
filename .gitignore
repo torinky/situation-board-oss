@@ -1,4 +1,5 @@
 # 実行時データ
+/debug.log
 data/
 site/
 logs/

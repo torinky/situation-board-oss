@@ -108,6 +108,61 @@ class AuditTest(unittest.TestCase):
         )
         self.assertEqual(report["all_unchecked"], [2])
 
+    def test_checked_without_commits(self):
+        issues = [
+            issue(1, body="- [x] done"),
+            issue(2, body="- [x] done"),
+            issue(3, body="- [ ] not yet"),
+        ]
+        commits = [Commit("a" * 40, "2026-12-09", "fix: one", "refs #1")]
+        report = audit(issues, commits, date(2026, 12, 9))
+        self.assertEqual(report["checked_without_commits"], [2])
+
+    def test_unpushed_refs_do_not_count_as_evidence(self):
+        issues = [issue(7, body="- [x] done")]
+        unpushed = [Commit("u" * 40, "2026-12-09", "feat: seven", "refs #7")]
+        report = audit(
+            issues,
+            [],
+            date(2026, 12, 9),
+            unpushed_commits=unpushed,
+            ahead=1,
+        )
+        self.assertEqual(report["checked_without_commits"], [7])
+        self.assertEqual(
+            report["unpushed_with_refs"],
+            [{"number": 7, "commits": ["u" * 12]}],
+        )
+        self.assertEqual(report["ahead"], 1)
+
+    def test_unreferenced_code_uses_recent_commits(self):
+        old = [Commit("a" * 40, "2026-01-01", "feat: old", "")]
+        report = audit(
+            [issue(1)],
+            old,
+            date(2026, 12, 9),
+            recent_commits=[],
+        )
+        self.assertEqual(report["commits_without_issue"], [])
+
+    def test_render_shows_reference_and_unpushed(self):
+        report = audit(
+            [issue(1, body="- [x] done")],
+            [],
+            date(2026, 12, 9),
+            unpushed_commits=[
+                Commit("u" * 40, "2026-12-09", "feat: x", "refs #1")
+            ],
+            ref="origin/main",
+            ahead=1,
+            behind=2,
+        )
+        text = render(report)
+        self.assertIn("正本: origin/main", text)
+        self.assertIn("未push 1", text)
+        self.assertIn("遅れ 2", text)
+        self.assertIn("未pushの参照コミット", text)
+
     def test_review_marker_freshness(self):
         fresh = [{"createdAt": "2026-12-08T00:00:00Z", "body": "<!-- issue-sync:2026-12-08 -->"}]
         old = [{"createdAt": "2026-11-01T00:00:00Z", "body": "<!-- issue-sync:2026-11-01 -->"}]

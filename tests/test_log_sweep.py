@@ -57,6 +57,7 @@ def _fixture() -> dict[str, str]:
     airgap = [
         {
             "event": "airgap.update",
+            "ts": "2026-12-12T09:00:05+09:00",
             "result": "ok",
             "reason": "installed",
             "app_version": "0.1.78",
@@ -160,6 +161,16 @@ def _fixture() -> dict[str, str]:
             ensure_ascii=False,
         ),
         "events.jsonl": "".join(_line(row) for row in events),
+        "lifecycle-history.jsonl": _line({
+            "ts": "2026-12-12T09:00:04+09:00", "event": "start", "result": "started",
+            "to_version": "0.1.78", "waited_ms": 930,
+        }) + _line({
+            "ts": "2026-12-12T09:05:00+09:00", "event": "launcher_exit",
+            "result": "clean", "reason": "window_closed", "cleanup_ok": True,
+            "child_exited": True, "orphan_replaced": False,
+            "instance_present": False, "instance_lock_present": False,
+            "shutdown_request_present": False, "launcher_lock_present": False,
+        }),
         "airgap-history.jsonl": "".join(_line(row) for row in airgap),
         "outlook-diagnostics.jsonl": "".join(_line(row) for row in diag),
         "doctor-latest.json": json.dumps(
@@ -184,6 +195,25 @@ def _fixture() -> dict[str, str]:
 
 
 class LogSweepTest(unittest.TestCase):
+    def test_cpu_samples_keep_the_last_session_and_missing_worker_times(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._write_dir(root)
+            self.assertIsNone(build_digest(root)["signals"]["cpu"]["server_cpu_ms"])
+            (root / "events.jsonl").write_text("".join(
+                _line({"event": "cpu_sample", "session": session,
+                       "elapsed_ms": 60000, "server_cpu_ms": cpu})
+                for session, cpu in (("a", 60000), ("b", 730), ("b", 0))
+            ), encoding="utf-8")
+            (root / "outlook-diagnostics.jsonl").write_text(
+                _line({"event": "collect", "worker_cpu_ms": 60}), encoding="utf-8")
+            cpu = build_digest(root)["signals"]["cpu"]
+            self.assertEqual(cpu["samples"], 2)
+            self.assertEqual(cpu["elapsed_ms"], 120000)
+            self.assertEqual(cpu["server_cpu_ms"], 730)
+            self.assertEqual(cpu["last_worker_cpu_ms"],
+                             {"collect": 60, "calendar": None, "archive_collect": None})
+
     def _write_dir(self, root: Path) -> None:
         for name, text in _fixture().items():
             (root / name).write_text(text, encoding="utf-8")
@@ -212,8 +242,17 @@ class LogSweepTest(unittest.TestCase):
         self.assertEqual(threads["hidden"]["reason_codes"], {"peer": 2})
         self.assertEqual(threads["last_collect_error"]["code"], "com_timeout")
         self.assertEqual(digest["signals"]["runtime"]["client_error_count"], 1)
+        lifecycle = digest["signals"]["lifecycle"]
+        self.assertEqual(lifecycle["exits"], 1)
+        self.assertEqual(lifecycle["clean_runs"], 1)
+        self.assertEqual(lifecycle["leftover_runs"], 0)
+        self.assertEqual(lifecycle["orphan_replaced_runs"], 0)
+        self.assertTrue(lifecycle["last"]["cleanup_ok"])
+        self.assertFalse(lifecycle["last"]["instance_present"])
+        self.assertFalse(lifecycle["last"]["instance_lock_present"])
         actions = {(item["issue"], item["action"]) for item in digest["candidates"]}
         self.assertIn(("120", "close-candidate"), actions)
+        self.assertIn(("153", "close-candidate"), actions)
         self.assertIn(("111", "close-candidate"), actions)
         self.assertIn(("110", "close-candidate"), actions)
         self.assertIn(("123", "verify"), actions)
@@ -222,6 +261,55 @@ class LogSweepTest(unittest.TestCase):
         self.assertIn(("75", "verify"), actions)
         self.assertIn(("new", "new-issue-candidate"), actions)
         self.assertNotIn("collect-error", {item["issue"] for item in digest["candidates"]})
+
+    def test_lifecycle_leftover_marks_verify(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "lifecycle-history.jsonl").write_text(
+                _line({
+                    "ts": "2026-12-12T09:05:00+09:00", "event": "launcher_exit",
+                    "result": "leftover", "reason": "stop_failed", "cleanup_ok": False,
+                    "child_exited": False, "orphan_replaced": False,
+                    "instance_present": True, "instance_lock_present": True,
+                    "shutdown_request_present": False, "launcher_lock_present": False,
+                }),
+                encoding="utf-8",
+            )
+            digest = build_digest(root)
+        lifecycle = digest["signals"]["lifecycle"]
+        self.assertEqual(lifecycle["exits"], 1)
+        self.assertEqual(lifecycle["clean_runs"], 0)
+        self.assertEqual(lifecycle["leftover_runs"], 1)
+        self.assertFalse(lifecycle["last"]["cleanup_ok"])
+        self.assertTrue(lifecycle["last"]["instance_present"])
+        self.assertIn(("153", "verify"),
+                      {(item["issue"], item["action"]) for item in digest["candidates"]})
+
+    def test_update_distinguishes_launch_from_version_response(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._write_dir(root)
+            path = root / "lifecycle-history.jsonl"
+            for version, time, result, expected in (
+                (None, "09:00:03", "started", "launch_only"),
+                ("0.1.77", "09:00:03", "started", "unknown"),
+                ("0.1.78", "08:30:00", "started", "unknown"),
+                ("0.1.78", "09:00:06", "started", "unknown"),
+                ("0.1.78", "09:00:03", "fail", "failed"),
+                ("0.1.78", "09:00:03", "started", "responding"),
+            ):
+                with self.subTest(version=version, time=time, result=result):
+                    start = {"ts": f"2026-12-12T{time}+09:00", "event": "start",
+                             "result": result, "to_version": version, "waited_ms": 0}
+                    window = {"ts": "2026-12-12T09:01:00+09:00", "event": "window",
+                              "result": "opened", "to_version": "0.1.78"}
+                    path.write_text(_line(start) + _line(window), encoding="utf-8")
+                    digest = build_digest(root)
+                    self.assertEqual(digest["signals"]["update"]["restart"], expected)
+                    self.assertEqual([r["action"] for r in digest["candidates"] if r["issue"] == "120"],
+                                     ["close-candidate" if expected == "responding" else "verify"])
+            path.unlink()
+            self.assertEqual(build_digest(root)["signals"]["update"]["restart"], "unknown")
 
     def test_digest_does_not_carry_real_values(self):
         with tempfile.TemporaryDirectory() as tmp:

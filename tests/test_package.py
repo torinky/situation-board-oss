@@ -56,6 +56,7 @@ def build_package(
 def fake_runtime_files() -> dict[str, bytes]:
     return {
         "bin/python/python/python.exe": b"exe",
+        "bin/python/python/pythonw.exe": b"windowed",
         "bin/python/python/python3.dll": b"dll",
         "bin/python/python/python314.dll": b"dll314",
         "bin/python/python/vcruntime140.dll": b"vcruntime",
@@ -170,6 +171,19 @@ class PackageTests(unittest.TestCase):
     def tearDownClass(cls) -> None:
         cls.tmp.cleanup()
 
+    def test_offline_help_covers_permissions_and_release_notes(self):
+        with zipfile.ZipFile(self.zip) as zf:
+            guide = zf.read("README.md").decode("utf-8")
+            self.assertIn("この内容で投稿する", guide)
+            self.assertIn("自分の操作を反映", guide)
+            self.assertIn("0.1.85 以前", guide)
+            self.assertNotIn("API を使わず", guide)
+            self.assertIn("app/docs/guides/airgap-verification.md", zf.namelist())
+            for line in zf.read("app/docs/README.md").decode("utf-8").splitlines():
+                if "](releases/" in line:
+                    target = line.split("](", 1)[1].split(")", 1)[0]
+                    self.assertIn("app/docs/" + target, zf.namelist())
+
     def test_zip_contains_required_files(self):
         with zipfile.ZipFile(self.zip) as zf:
             names = set(zf.namelist())
@@ -268,6 +282,9 @@ class PackageTests(unittest.TestCase):
         launcher = (home / "launcher.cmd").read_text(encoding="ascii")
         self.assertIn("app_control.py", launcher)
         self.assertIn("--prepare", launcher)
+        verify = (home / "verify.cmd").read_text(encoding="ascii")
+        self.assertIn("build --dummy --no-write", verify)
+        self.assertNotRegex(verify, r"(?m)^pause\s*$")
         airgap = json.loads((home / "logs" / "airgap-setup.json").read_text(encoding="utf-8"))
         self.assertEqual(airgap["event"], "airgap.setup")
         self.assertEqual(airgap["details"]["mode"], "first_install")
@@ -281,6 +298,25 @@ class PackageTests(unittest.TestCase):
         history = (home / "logs" / "install-history.jsonl").read_text(encoding="utf-8")
         self.assertNotIn(str(home), history)
         self.assertIn("%SB_HOME%", history)
+
+    def test_installed_updater_refreshes_tools_from_verified_zip(self):
+        home = self.base / "home-old-tools"
+        proc = run_install(self.pkg, home, "--no-selftest", "--version", "9.9.0")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        names = ("launcher.py", "app_control.py", "update.py", "install.py", "configure.py", "splash.py")
+        for name in names:
+            with (home / "tools" / name).open("ab") as handle:
+                handle.write(b"\n# previous version\n")
+        proc = subprocess.run(
+            [sys.executable, str(home / "tools/update.py"), "--home", str(home),
+             "--manifest", str(self.out / "latest.json"), "--yes"],
+            cwd=home, capture_output=True, text=True, timeout=180,
+            env={**os.environ, "SB_SKIP_PYTHON_PROBE": "1", "PYTHONUTF8": "1"},
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual((home / "current.txt").read_text().strip(), "9.9.1")
+        for name in names:
+            self.assertTrue((home / "tools" / name).read_bytes() == (self.pkg / name).read_bytes(), name)
 
     def test_install_selftest(self):
         home = self.base / "home-selftest"
@@ -428,7 +464,8 @@ class PackageTests(unittest.TestCase):
             self.assertIn("%SB_HOME%\\current.txt", text, name)
             self.assertIn("%SB_HOME%\\releases", text, name)
         quiet = (home / "SituationBoard.cmd").read_text(encoding="ascii")
-        self.assertIn("pythonw.exe is missing", quiet)
+        self.assertIn('if not exist "%PYW%" set "PYW=%PY%"', quiet)
+        self.assertIn("exit /b %ERRORLEVEL%", quiet)
         diagnostic = (home / "launcher.cmd").read_text(encoding="ascii")
         self.assertIn("pause >nul", diagnostic)
 
@@ -450,7 +487,7 @@ class PackageTests(unittest.TestCase):
         for line in launcher.read_text(encoding="ascii").splitlines():
             if line.startswith('set "PY='):
                 line = f'set "PY={sys.executable}"'
-            elif line.startswith('"%PY%" -m situation_board serve'):
+            elif line.startswith(r'"%PY%" -X utf8 "%APP%\run.py" serve'):
                 line = "exit /b 0"
             lines.append(line)
         launcher.write_text("\r\n".join(lines) + "\r\n", encoding="ascii", newline="")
@@ -675,6 +712,7 @@ class PackageTests(unittest.TestCase):
         self.assertEqual(profile["profile"], "standalone")
         self.assertIn("runtime/runtime-manifest.json", names)
         self.assertIn("runtime/bin/python/python/python.exe", names)
+        self.assertIn("runtime/bin/python/python/pythonw.exe", names)
         self.assertIn("runtime/bin/python/python/Lib/site-packages/win32com/client/__init__.py", names)
 
         pkg = extract(zip_path, self.base / "pkg-standalone")

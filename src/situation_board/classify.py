@@ -38,6 +38,25 @@ REQUEST_MARKERS = (
 )
 # 依頼と質問の判定。話題の名詞（見積、提出、期限など）は依頼の形ではないので入れない。
 # 回答の判定は従来どおり request_body_text を使い、この判定は送信の意図と開いた項目に使う。
+REQUEST_SIGNAL_MARKERS = (
+    "ください",
+    "下さい",
+    "お願い",
+    "ご確認",
+    "ご回答",
+    "ご返信",
+    "ご対応",
+    "ご検討",
+    "ご承認",
+    "ご教示",
+    "至急",
+    "急ぎ",
+    "回答を",
+    "回答ください",
+    "確認を",
+    "教えて",
+    "送って",
+)
 REQUEST_FORM_MARKERS = (
     "ください",
     "下さい",
@@ -264,7 +283,7 @@ DUE_MARKERS = ("期限", "締切", "締め切", "まで", "迄", "必着", "厳�
 DUE_MARKER_GAP = 12
 DUE_PAST_DAYS = 180
 DUE_FUTURE_DAYS = 400
-TICKET_RE = re.compile(r"(?<![A-Z0-9-])((?:REDMINE|GITLAB|SUPPORT)-\d{1,8}|#\d{1,8})(?![0-9])", re.I)
+TICKET_RE = re.compile(r"(?<![A-Z0-9_-])((?:REDMINE|GITLAB|SUPPORT)-\d{1,8}|#\d{1,8})(?![A-Z0-9_-])", re.I)
 WEEKDAYS = {"月": 0, "火": 1, "水": 2, "木": 3, "金": 4, "土": 5, "日": 6}
 
 
@@ -614,6 +633,13 @@ def is_request_or_question(text: str) -> bool:
     )
 
 
+def has_request_signal(text: str) -> bool:
+    """依頼の印があるか。件名・本文の話題の名詞だけでは依頼にしない。"""
+    return is_request_or_question(text) or any(
+        marker in text for marker in REQUEST_SIGNAL_MARKERS
+    )
+
+
 def sent_last_intent(body: str, *, reply: str | None = None) -> str:
     """自分の送信が、約束・依頼・共有のどれかを返す。
 
@@ -681,6 +707,9 @@ def apply_open_item_ledger(
     promises = 0
     outbound = 0
     for message in ordered:
+        # 監視中・自分の操作の通知は、依頼として数えず、開いた項目も閉じない。
+        if not message.is_from_me and message.notice_role in {"other", "own"}:
+            continue
         # 各メッセージ自身の引用だけを除く。他のメッセージとの比較はしない。
         # 比較すると、後続の返信が引用した元の依頼まで消してしまう。
         reply = latest_body_text(message.body)
@@ -767,6 +796,43 @@ def _message_completion(
     return reply, evidence
 
 
+def _notice_guard_applies(thread: Thread) -> bool:
+    """監視中・自分の操作の通知を READ にしてよいか。
+
+    同じスレッドに開いた依頼や約束が残るなら、通知だけでは閉じない。
+    """
+    last = thread.last_message
+    if last is None or last.is_from_me:
+        return False
+    if last.notice_role not in {"other", "own"}:
+        return False
+    return not (
+        thread.open_inbound_requests
+        or thread.open_outbound_promises
+        or thread.open_outbound_requests
+    )
+
+
+def _apply_notice_read(thread: Thread) -> None:
+    """通知を、返信不要の READ にする。理由は画面に出す日本語にする。"""
+    last = thread.last_message
+    role = last.notice_role if last is not None else ""
+    thread.category = "read"
+    thread.closed_by_reply = False
+    thread.completion_source = None
+    thread.completion_basis = None
+    reason = last.notice_reason if last is not None else ""
+    if role == "own":
+        thread.reason_code = "ticket_notice_own_activity"
+        thread.reason = "自分の操作によるチケットの通知。対応は不要。"
+    elif reason == "forum_posted":
+        thread.reason_code = "ticket_notice_watched"
+        thread.reason = "Redmine のフォーラム投稿の通知。担当は自分ではない。対応は不要。"
+    else:
+        thread.reason_code = "ticket_notice_watched"
+        thread.reason = "監視中のチケットの更新。担当は自分ではない。対応は不要。"
+
+
 def _set_guard_category(thread: Thread, category: str, code: str, reason: str) -> bool:
     # ACT / WAIT に補正したら、AI やキャッシュの完了の印は残さない。
     # 分類が同じでも、古い完了の印だけが残っている場合はここで消す。
@@ -799,13 +865,22 @@ def enforce_direction_guard(thread: Thread, config: dict[str, Any] | None = None
     thread.sent_last_intent = intent
     state = apply_open_item_ledger(thread, config)
     owner = state["unresolved_owner"]
+    # 監視中・自分の操作の通知は、依頼語があっても READ にする。
+    # ただし同じスレッドに開いた項目が残るなら、通知では閉じない。
+    if _notice_guard_applies(thread):
+        changed = thread.category != "read"
+        _apply_notice_read(thread)
+        thread.direction_guard_applied = thread.direction_guard_applied or changed
+        return changed
     # CC の共有は、質問が含まれても READ のままにする。
     if (
         thread.addressed == "cc"
         and not last.is_from_me
         and not any(marker in f"{last.subject}\n{body}" for marker in CC_ACTION_MARKERS)
     ):
-        return False
+        return _set_guard_category(
+            thread, "read", "ai_direction_cc_share", "CC で受けた共有。"
+        )
     if owner == "me":
         if intent == "promise":
             code = "ai_direction_promise"
@@ -815,6 +890,29 @@ def enforce_direction_guard(thread: Thread, config: dict[str, Any] | None = None
             reason = "相手の依頼か自分の約束が残っている。対応する。"
         return _set_guard_category(thread, "act", code, reason)
     if not last.is_from_me:
+        if thread.closed_by_reply:
+            return False
+        # 自分の送信がない初回メールは、依頼か質問があるときだけ ACT にする。
+        if (
+            not any(message.is_from_me for message in thread.messages)
+            and not thread.answered_by_reply
+        ):
+            if thread.addressed == "to":
+                if has_request_signal(f"{last.subject}\n{body}"):
+                    return _set_guard_category(
+                        thread, "act", "ai_direction_request", "自分宛で、依頼の語がある。"
+                    )
+                return _set_guard_category(
+                    thread, "read", "ai_direction_to_no_request", "自分宛だが、依頼の語がない。"
+                )
+            if thread.addressed is None:
+                if thread.counterpart != "unknown":
+                    return _set_guard_category(
+                        thread, "read", "ai_direction_not_to_me", "自分宛の依頼ではない。"
+                    )
+                return _set_guard_category(
+                    thread, "unknown", "ai_direction_unknown_addressed", "宛先を判定できない。"
+                )
         return False
     if thread.closed_by_reply:
         return False
@@ -1254,12 +1352,12 @@ def classify_thread(thread: Thread, config: dict[str, Any], as_of: str) -> Threa
     text = f"{last.subject}\n{reply}"
     normalized_text = unicodedata.normalize("NFKC", text).lower()
     lowered = normalized_text
-    # ACT の判定は従来どおり件名と本文の両方を使う。
-    has_request = any(marker in text for marker in REQUEST_MARKERS)
+    # ACT の判定は件名と本文の両方を使う。話題の名詞だけでは ACT にしない。
+    has_request = has_request_signal(text)
     # 回答の判定は本文だけを使う。件名の依頼語で回答を打ち消さない。
-    thread.request_subject = any(marker in (last.subject or "") for marker in REQUEST_MARKERS)
+    thread.request_subject = has_request_signal(last.subject or "")
     request_body = request_body_text(reply)
-    thread.request_body = any(marker in request_body for marker in REQUEST_MARKERS)
+    thread.request_body = has_request_signal(request_body)
     has_outbound = any(message.is_from_me for message in thread.messages)
     cc_action = any(marker in text for marker in CC_ACTION_MARKERS)
 
@@ -1310,7 +1408,12 @@ def classify_thread(thread: Thread, config: dict[str, Any], as_of: str) -> Threa
 
     thread.sent_last_intent = sent_last_intent(last.body, reply=reply) if last.is_from_me else None
     apply_open_item_ledger(thread, config)
-    closing = bool(completion["closed"]) and thread.unresolved_owner == "none"
+    notice_guard = _notice_guard_applies(thread)
+    closing = (
+        bool(completion["closed"])
+        and thread.unresolved_owner == "none"
+        and not notice_guard
+    )
     thread.direction_guard_applied = False
 
     noise = any(marker in lowered for marker in NOISE_MARKERS)
@@ -1325,7 +1428,10 @@ def classify_thread(thread: Thread, config: dict[str, Any], as_of: str) -> Threa
     thread.ticket_refs = list(dict.fromkeys([*last.ticket_refs, *extract_ticket_refs(text)]))
     thread.tags = []
 
-    if noise:
+    if notice_guard:
+        # 監視中・自分の操作の通知。依頼語があっても ACT にしない。
+        _apply_notice_read(thread)
+    elif noise:
         thread.category = "read"
         thread.reason = "自動配信・広告。返信は不要。"
         thread.reason_code = "noise"
@@ -1434,6 +1540,7 @@ def classify_thread(thread: Thread, config: dict[str, Any], as_of: str) -> Threa
         and has_outbound
         and thread.addressed == "to"
         and not noise
+        and not notice_guard
         and not auto_reply
         and reply.strip()
         and not closing
@@ -1447,6 +1554,8 @@ def classify_thread(thread: Thread, config: dict[str, Any], as_of: str) -> Threa
         thread.answer_block_reason = None
     elif last.is_from_me:
         thread.answer_block_reason = "outbound_last"
+    elif notice_guard:
+        thread.answer_block_reason = "notice"
     elif not has_outbound:
         thread.answer_block_reason = "no_outbound"
     elif thread.addressed == "cc":
@@ -1482,6 +1591,10 @@ def classify_thread(thread: Thread, config: dict[str, Any], as_of: str) -> Threa
         thread.tags.append("返信待ち")
     elif thread.category == "read":
         thread.tags.append("完了" if closing and not noise else "共有")
+    # チケット通知は、分類が READ でも ACT でも「通知」と分かるようにする。
+    if getattr(last, "notice_source", None):
+        thread.tags = [tag for tag in thread.tags if tag != "共有"]
+        thread.tags.append("通知")
     if due:
         thread.tags.append("期限あり")
     if thread.importance == "high":
@@ -1751,13 +1864,28 @@ def _thread_group_ticket_refs(messages: list[MailMessage]) -> set[str]:
 
 
 def _thread_group_tickets_compatible(
-    left: list[MailMessage], right: list[MailMessage]
+    left: list[MailMessage], right: list[MailMessage], config: dict[str, Any]
 ) -> bool:
     left_refs = _thread_group_ticket_refs(left)
     right_refs = _thread_group_ticket_refs(right)
     if not left_refs or not right_refs:
         return True
-    return bool(left_refs & right_refs)
+    common = left_refs & right_refs
+    gitlab = (config.get("sources") or {}).get("gitlab") or {}
+    if not gitlab.get("enabled") or not common:
+        return bool(common)
+    # GitLab の表示番号は、両方で同じプロジェクトの URL を確認できた場合だけ使う。
+    if any(ref.startswith(("REDMINE-", "SUPPORT-")) for ref in common):
+        return True
+    base = str(gitlab.get("base_url") or "").rstrip("/").removesuffix("/api/v4")
+    if not base:
+        return False
+    pattern = re.compile(re.escape(base) + r"/[\w./-]+/-/issues/(\d+)(?!\d)")
+    def locators(group):
+        return {m[0] for mail in group for m in pattern.finditer(latest_body_text(mail.body))
+                if "GITLAB-" + m[1] in common or "#" + m[1] in common}
+    keys = locators(left)
+    return len(keys) == 1 and keys == locators(right)
 
 
 def _thread_group_lists_compatible(
@@ -1812,7 +1940,7 @@ def _thread_group_can_merge_message(
     if not candidate_tokens or not (candidate_tokens & _thread_group_all_tokens(group, config)):
         return False
 
-    if not _thread_group_tickets_compatible([message], group):
+    if not _thread_group_tickets_compatible([message], group, config):
         return False
 
     if not _thread_group_lists_compatible([message], group):
@@ -1915,7 +2043,7 @@ def _thread_group_can_merge_distinct_ids(
         or _thread_group_is_simple_reply_pair(left, right, config)
     ):
         return False
-    if not _thread_group_tickets_compatible(left, right):
+    if not _thread_group_tickets_compatible(left, right, config):
         return False
     return _thread_group_can_merge_groups(left, right, config)
 
@@ -1930,7 +2058,7 @@ def _thread_group_can_attach_by_reference(
         return False
     if not _thread_group_lists_compatible([message], group):
         return False
-    if not _thread_group_tickets_compatible([message], group):
+    if not _thread_group_tickets_compatible([message], group, config):
         return False
     candidate_tokens = _thread_group_message_tokens(message, config)
     if not candidate_tokens or not (candidate_tokens & _thread_group_all_tokens(group, config)):
@@ -2083,6 +2211,40 @@ def _thread_group_apply_manual(
         )
 
 
+def _merge_distinct_topics(groups: list[dict[str, Any]], config: dict[str, Any]) -> None:
+    # 統合には空でない同一の話題が必要。統合後も先頭の話題と最古の日時は変わらない。
+    # 話題ごとに従来と同じ日時順で判定し、再比較は統合があった話題に限る。
+    topics: dict[str, list[dict[str, Any]]] = {}
+    for group in groups:
+        topic = _thread_group_topic_key(group["messages"])
+        if topic:
+            topics.setdefault(topic, []).append(group)
+    for topic, ordered in topics.items():
+        if len(ordered) < 2:
+            continue
+        ordered.sort(key=lambda group: _thread_group_first_dt(group["messages"]) or datetime.min)
+        changed = True
+        while changed:
+            changed = False
+            for index, left in enumerate(ordered):
+                for right in ordered[index + 1 :]:
+                    if not _thread_group_can_merge_distinct_ids(
+                        left["messages"], right["messages"], config
+                    ):
+                        continue
+                    left["messages"].extend(right["messages"])
+                    left["merged_from_count"] += right["merged_from_count"]
+                    left["kind"] = "merged_conversation_topic"
+                    left["key"] = "topic:" + topic
+                    left["merge_guard"] = _THREAD_MERGE_GUARD_DISTINCT
+                    groups.remove(right)
+                    ordered.remove(right)
+                    changed = True
+                    break
+                if changed:
+                    break
+
+
 def build_threads(
     messages: list[MailMessage],
     config: dict[str, Any],
@@ -2181,28 +2343,7 @@ def build_threads(
             if changed:
                 break
 
-    changed = True
-    while changed:
-        changed = False
-        ordered = sorted(
-            groups, key=lambda group: _thread_group_first_dt(group["messages"]) or datetime.min
-        )
-        for index, left in enumerate(ordered):
-            for right in ordered[index + 1 :]:
-                if not _thread_group_can_merge_distinct_ids(
-                    left["messages"], right["messages"], config
-                ):
-                    continue
-                left["messages"].extend(right["messages"])
-                left["merged_from_count"] += right["merged_from_count"]
-                left["kind"] = "merged_conversation_topic"
-                left["key"] = "topic:" + _thread_group_topic_key(left["messages"])
-                left["merge_guard"] = _THREAD_MERGE_GUARD_DISTINCT
-                groups.remove(right)
-                changed = True
-                break
-            if changed:
-                break
+    _merge_distinct_topics(groups, config)
 
     threads: list[Thread] = []
     _thread_group_apply_manual(groups, message_threads or {})

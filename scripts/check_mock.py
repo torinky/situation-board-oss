@@ -90,6 +90,8 @@ def _allowed_doc_link(line: str, url: str) -> bool:
 # ---------------------------------------------------------------- 検査1 外部参照
 
 _ABS_URL = re.compile(r"https?://([^/\s\"'<>)\\]*)", re.IGNORECASE)
+# SVG の名前空間は DOM の識別子。画像やスクリプトの読み込み先は引き続き検査する。
+_SVG_NAMESPACE = re.compile(r"""\bdocument\.createElementNS\(\s*(['"])http://www\.w3\.org/2000/svg\1\s*,""")
 _PROTO_REL = re.compile(
     r"""(?:\bsrc\s*=|\bhref\s*=|\burl\(|@import\b)\s*(?:url\(\s*)?["']?\s*//([^/\s"'<>)]*)""",
     re.IGNORECASE,
@@ -99,7 +101,11 @@ _PROTO_REL = re.compile(
 def check_external_refs(text: str) -> list[Violation]:
     out: list[Violation] = []
     for lineno, line in _enumerate_lines(text):
-        for m in _ABS_URL.finditer(line):
+        # 入力エラーの説明にあるスキーム単体は URL ではない。
+        refs = _SVG_NAMESPACE.sub("", line)
+        for m in _ABS_URL.finditer(refs):
+            if not m.group(1) and refs[m.end():m.end() + 1] == " ":
+                continue
             if _allowed_external_host(m.group(1)) or _allowed_doc_link(line, m.group(0)):
                 continue
             out.append(Violation(lineno, KIND_EXTERNAL,

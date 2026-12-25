@@ -6,8 +6,8 @@
 出力:
     mock/dist/situation-board-mock.html
 
-標準ライブラリだけを使う。入力は mock/index.html、mock/sb.css、mock/sb.js と、
-fixtures/mock/ の状態ごとの JSON である。
+本体の画面とモックの差分を index.html の順で連結する。
+表示するデータは fixtures/mock/ の匿名 JSON から作る。
 """
 
 from __future__ import annotations
@@ -27,6 +27,7 @@ STATES = [
     ("mail_down", "Outlook が落ちている"),
     ("calendar_down", "予定が取れない"),
     ("calendar_empty", "予定なし"),
+    ("overlap_proposal", "予定の重なり"),
     ("empty", "新着なし"),
     ("low_confidence", "確信度が低い"),
 ]
@@ -37,6 +38,8 @@ SWITCHER_CSS = """
   color: var(--sb-dim); font-size: 12px; }
 .sb-demo-switch select { background: var(--sb-bg); color: var(--sb-text);
   border: 1px solid var(--sb-line); font: inherit; }
+body.sb-ticket-mode .sb-demo-switch { position: static; margin: 12px 8px 24px; }
+body.sb-ticket-mode .sb-moment-demo { display: none; }
 """
 
 SWITCHER_JS = """
@@ -52,8 +55,9 @@ SWITCHER_JS = """
     o.textContent = pair[1];
     sel.appendChild(o);
   });
+  sel.value = window.SB_INITIAL_STATE || 'normal';
   sel.addEventListener('change', function () {
-    window.SB.render(window.SB_FIXTURES[sel.value]);
+    window.SB_PREVIEW.select(window.SB_FIXTURES[sel.value]);
   });
   box.appendChild(sel);
   document.body.appendChild(box);
@@ -67,29 +71,48 @@ def _script_json(value: object) -> str:
     return text.replace("</", "<\\/").replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
 
 
-def build(root: Path) -> Path:
+def build_html(root: Path) -> str:
     mock = root / "mock"
     fixtures_dir = root / "fixtures" / "mock"
     html = (mock / "index.html").read_text(encoding="utf-8")
-    css = (mock / "sb.css").read_text(encoding="utf-8")
-    js = (mock / "sb.js").read_text(encoding="utf-8")
+    if str(root / "src") not in sys.path:
+        sys.path.insert(0, str(root / "src"))
+    from situation_board.view_range import RANGE_OPTIONS, filter_view
 
     fixtures: dict[str, object] = {}
     names: list[list[str]] = []
     for key, label in STATES:
         path = fixtures_dir / f"{key}.json"
         if path.is_file():
-            fixtures[key] = json.loads(path.read_text(encoding="utf-8"))
+            data = json.loads(path.read_text(encoding="utf-8"))
+            # 同じ匿名 fixture から本体の絞り込みと優先順位を作る。
+            # スレッドと本文は期間ごとに複製せず、表示する ID だけを持つ。
+            ranges = {}
+            for days in RANGE_OPTIONS:
+                view = filter_view(data, days)
+                ranges[days] = {
+                    "ids": [thread["id"] for thread in view["threads"]],
+                    "period": view["period"],
+                    "counts": view["counts"],
+                    "actions": view["actions"],
+                    "report_lines": view["report_lines"],
+                }
+            data["mock_ranges"] = ranges
+            fixtures[key] = data
             names.append([key, label])
     if "normal" not in fixtures:
         raise SystemExit("fixtures/mock/normal.json がない")
 
-    link = '<link rel="stylesheet" href="sb.css">'
+    # チケット連携は独立した状態にせず、通常のダッシュボードに重ねる。
+    ticket_path = fixtures_dir / "ticket.json"
+    if ticket_path.is_file() and isinstance(fixtures.get("normal"), dict):
+        ticket = json.loads(ticket_path.read_text(encoding="utf-8"))
+        if isinstance(ticket, dict) and isinstance(ticket.get("ticket_demo"), dict):
+            fixtures["normal"]["ticket_demo"] = ticket["ticket_demo"]
+
     data_tag = '<script src="data.sample.js"></script>'
-    code_tag = '<script src="sb.js"></script>'
-    for needle in (link, data_tag, code_tag):
-        if needle not in html:
-            raise SystemExit(f"mock/index.html に想定の行がない: {needle}")
+    if data_tag not in html:
+        raise SystemExit(f"mock/index.html に想定の行がない: {data_tag}")
 
     init_text = (root / "src" / "situation_board" / "__init__.py").read_text(encoding="utf-8")
     match = re.search(r'__version__\s*=\s*"([^"]+)"', init_text)
@@ -97,17 +120,38 @@ def build(root: Path) -> Path:
     data_js = (
         "window.SB_FIXTURES = " + _script_json(fixtures) + ";\n"
         "window.SB_FIXTURE_NAMES = " + _script_json(names) + ";\n"
-        "window.SB_DATA = window.SB_FIXTURES.normal;\n"
+        "window.SB_INITIAL_STATE = (function () {\n"
+        "  var m = /[?&]state=([^&]+)/.exec(window.location.search);\n"
+        "  var key = m ? decodeURIComponent(m[1]) : 'normal';\n"
+        "  return window.SB_FIXTURES[key] ? key : 'normal';\n"
+        "})();\n"
+        "window.SB_DATA = window.SB_FIXTURES[window.SB_INITIAL_STATE];\n"
         "window.SB_META = " + _script_json({"version": version}) + ";\n"
     )
-    html = html.replace(link, "<style>\n" + css + SWITCHER_CSS + "</style>")
+    # 本体の描画、操作、CSS はコピーを管理せず、毎回同じファイルを読む。
+    web = "../src/situation_board/web/"
+    assets = (web + "sb.css", "ticket.css", "preview.css", "work.css", "reference.css", web + "motion.css",
+              "drawer.js", web + "help.js", "help.js", "connections.js", "work.js", "preview.js", "sb.js", web + "sb.js", web + "app.js")
+    for name in assets:
+        source = (mock / name).read_text(encoding="utf-8")
+        if name.endswith(".css"):
+            tag = f'<link rel="stylesheet" href="{name}">'
+            inline = "<style>\n" + source + "</style>"
+        else:
+            tag = f'<script src="{name}"></script>'
+            inline = "<script>\n" + source.replace("</script", "<\\/script") + "\n</script>"
+        if html.count(tag) != 1:
+            raise SystemExit(f"mock/index.html に1つだけ必要です: {tag}")
+        html = html.replace(tag, inline)
+    html = html.replace("</head>", "<style>" + SWITCHER_CSS + "</style>\n</head>")
     html = html.replace(data_tag, "<script>\n" + data_js + "</script>")
-    html = html.replace(
-        code_tag,
-        "<script>\n" + js.replace("</script", "<\\/script") + "\n</script>\n"
-        "<script>" + SWITCHER_JS + "</script>",
-    )
+    html = html.replace("</body>", "<script>" + SWITCHER_JS + "</script>\n</body>")
+    return html
 
+
+def build(root: Path) -> Path:
+    html = build_html(root)
+    mock = root / "mock"
     out_dir = mock / "dist"
     out_dir.mkdir(parents=True, exist_ok=True)
     out = out_dir / "situation-board-mock.html"

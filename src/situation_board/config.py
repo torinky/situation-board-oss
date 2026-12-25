@@ -254,5 +254,11 @@ def source_config(config: dict[str, Any], name: str) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
+def outlook_worker_command() -> list[str]:
+    """共有の組み込み Python でも、起動中の版と同じワーカーを使う。"""
+    script = Path(__file__).resolve().with_name("outlook_worker.py")
+    return [sys.executable, "-X", "utf8", str(script)]
+
+
 def display_python() -> str:
     return sys.executable

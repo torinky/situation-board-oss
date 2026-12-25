@@ -117,6 +117,28 @@ class MailCacheTest(unittest.TestCase):
         merged = mail_cache.update(self.config, [new], as_of=as_of, days=30)
         self.assertEqual([m.id for m in merged], ["stable"])
 
+    def test_merge_forgets_old_keys_and_keeps_distinct_internet_ids(self):
+        when = "2026-11-14T09:00:00+09:00"
+
+        def make(mid, entry, internet):
+            item = message(mid, when)
+            item.subject = "同一"
+            item.store_id = "store"
+            item.entry_id = entry
+            item.internet_message_id_hash = internet
+            return item
+
+        merged = {"a": make("a", "old", "first")}
+        mail_cache._merge(merged, [
+            make("a", "moved", "second"),
+            make("b", "old", "first"),
+            make("c", "other", None),
+        ])
+        self.assertEqual(list(merged), ["a", "b", "c"])
+        # 1通が保存済みの複数のキーに一致する場合も、該当分をすべて置き換える。
+        mail_cache._merge(merged, [make("d", "moved", "first")])
+        self.assertEqual(list(merged), ["d"])
+
     def test_last_modified_is_cached(self):
         as_of = "2026-11-14T09:00:00+09:00"
         item = message("modified", "2026-11-10T09:00:00+09:00")
@@ -135,6 +157,9 @@ class MailCacheTest(unittest.TestCase):
         item.auto_submitted = True
         item.precedence_bulk = True
         item.forwarded = True
+        item.notice_source = "redmine"
+        item.notice_role = "other"
+        item.notice_reason = "watched"
         mail_cache.update(self.config, [item], as_of=as_of, days=30)
 
         loaded = mail_cache.load_messages(self.config, as_of=as_of, days=30)
@@ -146,6 +171,9 @@ class MailCacheTest(unittest.TestCase):
         self.assertTrue(loaded[0].auto_submitted)
         self.assertTrue(loaded[0].precedence_bulk)
         self.assertTrue(loaded[0].forwarded)
+        self.assertEqual(loaded[0].notice_source, "redmine")
+        self.assertEqual(loaded[0].notice_role, "other")
+        self.assertEqual(loaded[0].notice_reason, "watched")
 
     def test_old_cache_without_thread_headers_still_loads(self):
         as_of = "2026-11-14T09:00:00+09:00"
@@ -179,6 +207,9 @@ class MailCacheTest(unittest.TestCase):
         self.assertFalse(loaded[0].auto_submitted)
         self.assertFalse(loaded[0].precedence_bulk)
         self.assertFalse(loaded[0].forwarded)
+        self.assertIsNone(loaded[0].notice_source)
+        self.assertIsNone(loaded[0].notice_role)
+        self.assertIsNone(loaded[0].notice_reason)
 
     def test_cache_version_is_written(self):
         as_of = "2026-11-14T09:00:00+09:00"

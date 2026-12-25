@@ -36,6 +36,7 @@ import app_control  # noqa: E402
 APP_NAME = "SituationBoard"
 MANIFEST_NAME = "manifest.json"
 PROFILE_NAME = "profile.json"
+TOOL_FILES = ("install.py", "configure.py", "update.py", "app_control.py", "launcher.py", "splash.py")
 RUNTIME_DIR = "runtime"
 RUNTIME_META = "runtime-meta.json"
 UPDATE_MANIFEST_FILE = "update-manifest.txt"
@@ -133,6 +134,42 @@ def shared_python(edgeai_home: Path) -> Path:
     return edgeai_home / "bin" / "python" / "python" / "python.exe"
 
 
+# 共通キット 33 以降が、使用中の Python を知らせるファイル。1行目が EDGEAI_HOME からの相対パス。
+# 起動用の .cmd は同じ形を findstr で確かめる（POINTER_PATTERN）。
+POINTER = "edgeai-common-v1/python-path.txt"
+POINTER_RE = re.compile(r"edgeai-common-v1/[0-9a-z/-]+/python\.exe")
+POINTER_PATTERN = "edgeai-common-v1/[0-9a-z/-]*/python[.]exe"
+
+
+def pointed_python(edgeai_home: Path) -> Path | None:
+    """共通キットの入口ファイルが指す Python。無い、壊れている、指す先が無いときは None。"""
+    try:
+        with (edgeai_home / POINTER).open("rb") as handle:
+            lines = handle.read(4096).decode("ascii").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return None
+    if not lines or not POINTER_RE.fullmatch(lines[0]):
+        return None
+    exe = edgeai_home.joinpath(*lines[0].split("/"))
+    try:
+        return exe if exe.is_file() else None
+    except OSError:
+        return None
+
+
+def is_pointed(exe: str | Path, edgeai_home: str | Path) -> bool:
+    """共通キットが管理する Python か。キャッシュも含めて、中に何も書かない。"""
+    try:
+        Path(exe).relative_to(Path(edgeai_home) / "edgeai-common-v1")
+    except ValueError:
+        return False
+    return True
+
+
+def pycache_dir(home: Path) -> Path:
+    return home / "pycache"
+
+
 def normalize_path_arg(value: str) -> str:
     """cmd から渡されたパスの前後の引用符を落とす。
 
@@ -227,10 +264,9 @@ def verify_manifest(source: Path, manifest: dict[str, Any]) -> int:
 
     required = {
         "profile.json",
-        "install.py",
+        *TOOL_FILES,
         "install.cmd",
         "setup.cmd",
-        "configure.py",
         "configure.cmd",
         "README.md",
         "app/run.py",
@@ -408,14 +444,22 @@ def write_current(home: Path, version: str) -> None:
 def python_setup_lines(runtime: dict[str, Any]) -> list[str]:
     """Set process-local Python settings. Never write user or machine env.
 
-    Both profiles use the same path.  This is the path client-setup uses.
-    Keeping one path avoids a second Python/pywin32 after client-setup is
-    installed later.
+    When setup chose the Python of the common kit, read the kit's pointer on
+    every start, so a kit update does not break the entry points.  Otherwise
+    use the path client-setup uses, as before.
     """
-    lines = [
-        'if not defined EDGEAI_HOME set "EDGEAI_HOME=%LOCALAPPDATA%\\EdgeAI"',
-        'set "PY=%EDGEAI_HOME%\\bin\\python\\python\\python.exe"',
-        'set "PYW=%EDGEAI_HOME%\\bin\\python\\python\\pythonw.exe"',
+    lines = ['if not defined EDGEAI_HOME set "EDGEAI_HOME=%LOCALAPPDATA%\\EdgeAI"', 'set "PY="']
+    if is_pointed(runtime.get("python_abs") or "", runtime.get("edgeai_home") or default_edgeai_home()):
+        lines += [
+            'set "SB_PTR=%EDGEAI_HOME%\\edgeai-common-v1\\python-path.txt"',
+            f'if exist "%SB_PTR%" for /f "usebackq delims=" %%P in (`findstr /r /x /c:"{POINTER_PATTERN}" "%SB_PTR%"`) do '
+            'if not defined PY if exist "%EDGEAI_HOME%\\%%P" for %%Q in ("%EDGEAI_HOME%\\%%P") do set "PY=%%~fQ"',
+            "rem Never write caches into the Python that the kit manages.",
+            'if defined PY set "PYTHONPYCACHEPREFIX=%SB_HOME%\\pycache"',
+        ]
+    lines += [
+        'if not defined PY set "PY=%EDGEAI_HOME%\\bin\\python\\python\\python.exe"',
+        'for %%Q in ("%PY%") do set "PYW=%%~dpQpythonw.exe"',
         'set "PYTHONUTF8=1"',
         'set "PYTHONIOENCODING=utf-8"',
         'set "PYTHONUNBUFFERED=1"',
@@ -447,9 +491,8 @@ def write_launcher(home: Path, runtime: dict[str, Any]) -> None:
             'if not exist "%SB_HOME%\\tools\\app_control.py" (echo app_control.py is missing. Run setup.cmd. & pause & exit /b 1)',
             '"%PY%" "%SB_HOME%\\tools\\app_control.py" --home "%SB_HOME%" --prepare',
             "if errorlevel 1 (echo Could not stop the running version. See logs. & pause & exit /b 1)",
-            'set "PYTHONPATH=%APP%\\src"',
             'pushd "%APP%"',
-            '"%PY%" -m situation_board serve --config "%SB_HOME%\\site\\config.json" %*',
+            '"%PY%" -X utf8 "%APP%\\run.py" serve --config "%SB_HOME%\\site\\config.json" %*',
             'set "RC=%ERRORLEVEL%"',
             "popd",
             "echo.",
@@ -470,16 +513,16 @@ def write_quiet_launcher(home: Path, runtime: dict[str, Any]) -> None:
             'set "SB_HOME=%~dp0"',
             'if "%SB_HOME:~-1%"=="\\" set "SB_HOME=%SB_HOME:~0,-1%"',
             *python_setup_lines(runtime),
-            'if not exist "%PYW%" (echo pythonw.exe is missing. Run launcher.cmd or setup.cmd. & pause & exit /b 1)',
+            'if not exist "%PYW%" set "PYW=%PY%"',
+            'if not exist "%PYW%" (echo Python is missing. Run setup.cmd. & exit /b 1)',
             'set "SB_VERSION="',
             'if exist "%SB_HOME%\\current.txt" set /p SB_VERSION=<"%SB_HOME%\\current.txt"',
             'if not defined SB_VERSION (echo current.txt is missing. Run setup.cmd. & pause & exit /b 1)',
             'set "APP=%SB_HOME%\\releases\\%SB_VERSION%\\app"',
             'if not exist "%APP%\\run.py" (echo release not found: %APP% & pause & exit /b 1)',
             'if not exist "%SB_HOME%\\tools\\launcher.py" (echo launcher.py is missing. Run setup.cmd. & pause & exit /b 1)',
-            'set "PYTHONPATH=%APP%\\src"',
             'start "" /D "%SB_HOME%" "%PYW%" "%SB_HOME%\\tools\\launcher.py" --home "%SB_HOME%" %*',
-            "exit /b 0",
+            "exit /b %ERRORLEVEL%",
         ],
     )
 
@@ -523,16 +566,14 @@ def write_verify(home: Path, runtime: dict[str, Any]) -> None:
             "setlocal",
             'set "SB_HOME=%~dp0"',
             *python_setup_lines(runtime),
-            'if not exist "%PYW%" (echo pythonw.exe is missing. Run launcher.cmd or setup.cmd. & pause & exit /b 1)',
+            'if not exist "%PY%" (echo Python is missing. Run setup.cmd. & pause & exit /b 1)',
             'set "SB_VERSION="',
             'if exist "%SB_HOME%\\current.txt" set /p SB_VERSION=<"%SB_HOME%\\current.txt"',
             'set "APP=%SB_HOME%\\releases\\%SB_VERSION%\\app"',
-            'set "PYTHONPATH=%APP%\\src"',
             'if not exist "%SB_HOME%logs" mkdir "%SB_HOME%logs"',
-            '"%PY%" -m situation_board doctor --json --config "%SB_HOME%site\\config.json" > "%SB_HOME%logs\\doctor.json" 2>nul',
-            '"%PY%" -m situation_board build --dummy --config "%SB_HOME%site\\config.json"',
-            '"%PY%" -m situation_board logs --bundle --config "%SB_HOME%site\\config.json"',
-            "pause",
+            '"%PY%" -X utf8 "%APP%\\run.py" doctor --json --config "%SB_HOME%site\\config.json" > "%SB_HOME%logs\\doctor.json" 2>nul',
+            '"%PY%" -X utf8 "%APP%\\run.py" build --dummy --no-write --config "%SB_HOME%site\\config.json"',
+            '"%PY%" -X utf8 "%APP%\\run.py" logs --bundle --config "%SB_HOME%site\\config.json"',
         ],
     )
 
@@ -599,10 +640,19 @@ def shortcut_icon(home: Path, pythonw: Path) -> Path:
     return pythonw
 
 
+def shortcut_arguments(home: Path, launcher: Path, pythonw: Path, edgeai_home: Path) -> str:
+    """ショートカットは環境変数を設定できない。共通キットの Python では、キャッシュの場所を引数で渡す。"""
+    text = f'"{launcher}" --home "{home}"'
+    if is_pointed(pythonw, edgeai_home):
+        text = f'-X "pycache_prefix={pycache_dir(home)}" ' + text
+    return text
+
+
 def create_shortcuts(
     home: Path,
     pythonw: Path,
     *,
+    edgeai_home: Path | None = None,
     target_dirs: list[Path] | None = None,
     timeout: float = 30.0,
 ) -> dict[str, Any]:
@@ -613,6 +663,7 @@ def create_shortcuts(
     if not launcher.is_file() or not pythonw.is_file():
         return {"ok": False, "reason": "launcher_missing", "created": 0}
     icon = shortcut_icon(home, pythonw)
+    arguments = _ps_quote(shortcut_arguments(home, launcher, pythonw, edgeai_home or default_edgeai_home()))
     if target_dirs is None:
         script = (
             "$ErrorActionPreference='Stop';"
@@ -624,7 +675,7 @@ def create_shortcuts(
             "$path=Join-Path $dir 'SituationBoard.lnk';"
             "$s=$ws.CreateShortcut($path);"
             f"$s.TargetPath='{_ps_quote(str(pythonw))}';"
-            f"$s.Arguments='{_ps_quote(chr(34) + str(launcher) + chr(34) + ' --home ' + chr(34) + str(home) + chr(34))}';"
+            f"$s.Arguments='{arguments}';"
             f"$s.WorkingDirectory='{_ps_quote(str(home))}';"
             f"$s.IconLocation='{_ps_quote(str(icon))}';"
             "$s.Description='SituationBoard を開く';"
@@ -666,7 +717,7 @@ def create_shortcuts(
             "$ws=New-Object -ComObject WScript.Shell;"
             f"$s=$ws.CreateShortcut('{_ps_quote(str(path))}');"
             f"$s.TargetPath='{_ps_quote(str(pythonw))}';"
-            f"$s.Arguments='{_ps_quote(chr(34) + str(launcher) + chr(34) + ' --home ' + chr(34) + str(home) + chr(34))}';"
+            f"$s.Arguments='{arguments}';"
             f"$s.WorkingDirectory='{_ps_quote(str(home))}';"
             f"$s.IconLocation='{_ps_quote(str(icon))}';"
             "$s.Description='SituationBoard を開く';"
@@ -884,11 +935,12 @@ def selftest(home: Path, version: str, *, python_exe: str | None = None) -> dict
     site = home / "site" / "config.json"
     exe = python_exe or sys.executable
     env = os.environ.copy()
-    env["PYTHONPATH"] = str(app / "src")
+    env.pop("PYTHONPATH", None)
     env["PYTHONNOUSERSITE"] = "1"
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONUNBUFFERED"] = "1"
+    env["PYTHONPYCACHEPREFIX"] = str(pycache_dir(home))
     result: dict[str, Any] = {"doctor": None, "build": None, "ok": False}
 
     # 自己点検では実メールも AI も呼ばない。設定のコピーを作り、
@@ -937,8 +989,7 @@ def selftest(home: Path, version: str, *, python_exe: str | None = None) -> dict
             doctor = run_command(
                 [
                     exe,
-                    "-m",
-                    "situation_board",
+                    "-X", "utf8", str(app / "run.py"),
                     "doctor",
                     "--json",
                     "--quick",
@@ -973,8 +1024,7 @@ def selftest(home: Path, version: str, *, python_exe: str | None = None) -> dict
             build = run_command(
                 [
                     exe,
-                    "-m",
-                    "situation_board",
+                    "-X", "utf8", str(app / "run.py"),
                     "build",
                     "--dummy",
                     "--config",
@@ -1373,6 +1423,7 @@ def probe_python(exe: Path) -> dict[str, str]:
             "PYTHONUTF8": "1",
             "PYTHONIOENCODING": "utf-8",
             "PYTHONPATH": "",
+            "PYTHONDONTWRITEBYTECODE": "1",
         }
     )
     code = (
@@ -1467,6 +1518,22 @@ def pin_site_environment(home: Path, runtime: dict[str, Any]) -> None:
     write_text(site, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
 
 
+def usable_pointed_python(edgeai_home: Path) -> tuple[Path, dict[str, str]] | None:
+    """共通キットが指す Python を実際に動かして確かめる。使えなければ次の候補へ進む。"""
+    exe = pointed_python(edgeai_home)
+    if exe is None:
+        return None
+    try:
+        probe = probe_python(exe)
+        require_supported_python(probe, exe)
+        if not exe.with_name("pythonw.exe").is_file():
+            raise InstallError("pythonw.exe がありません")
+    except InstallError as exc:
+        print(f"       Python: 共通キットの Python は使えません。次の候補を確認します（{redact(str(exc))}）", flush=True)
+        return None
+    return exe, probe
+
+
 def prepare_runtime(
     source: Path,
     home: Path,
@@ -1478,13 +1545,37 @@ def prepare_runtime(
 ) -> dict[str, Any]:
     """Choose and place the shared Python runtime.
 
-    Both profiles use ``%EDGEAI_HOME%\\bin\\python\\python``.  No user or
-    machine environment variable is changed.
+    The order is: the Python the common kit points to, the existing
+    ``%EDGEAI_HOME%\\bin\\python\\python``, then the bundled runtime.  Nothing
+    is added to the kit's Python.  No user or machine environment variable
+    is changed.
     """
     kind = str(profile.get("profile") or "client-setup")
     shared_home = Path(os.path.expandvars(str(edgeai_home or default_edgeai_home()))).expanduser()
+    pointed = usable_pointed_python(shared_home)
+    if pointed is not None:
+        exe, probe = pointed
+        version = probe.get("python") or ""
+        pywin = f"、pywin32 {probe['pywin32']}" if probe.get("pywin32") else ""
+        print(f"       Python: 共通キットの {version} を共用します（複写なし{pywin}）", flush=True)
+        bundled = profile.get("runtime") if isinstance(profile.get("runtime"), dict) else {}
+        return {
+            "profile": kind,
+            "source": "bundled" if kind == "standalone" else "client-setup",
+            "python_mode": "shared",
+            "copied_files": 0,
+            "runtime_id": bundled.get("id"),
+            "python_abs": str(exe),
+            "python_rel": None,
+            "edgeai_home": str(shared_home),
+            "python_version": version,
+            "pywin32_version": probe.get("pywin32") or "",
+        }
     if kind == "client-setup":
         raw = python_override or str(shared_python(shared_home))
+        if is_pointed(raw, shared_home):
+            # install.cmd が選んだ共通キットの Python は、上の確認で使えなかった。
+            raw = str(shared_python(shared_home))
         exe = Path(raw).expanduser().resolve()
         if not exe.is_file():
             # Direct invocation without install.cmd.  Keep the convenience,
@@ -1599,6 +1690,18 @@ def write_runtime_record(home: Path, runtime: dict[str, Any]) -> Path:
     path = home / "runtime.json"
     write_text(path, json.dumps(record, ensure_ascii=False, indent=2) + "\n")
     return path
+
+
+def refresh_tools(source: Path, home: Path) -> None:
+    """更新時の __file__ は導入済みの旧版。検証した配布物を複写元にする。"""
+    tools = home / "tools"
+    tools.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=home, prefix=".tools-") as directory:
+        staged = Path(directory)
+        for name in TOOL_FILES:
+            shutil.copy2(source / name, staged / name)
+        for name in TOOL_FILES:
+            os.replace(staged / name, tools / name)
 
 
 def _stop_for_update(
@@ -1770,33 +1873,15 @@ def install(
         write_verify(home, runtime)
         write_update(home, runtime)
         write_configure(home, runtime)
-        tools = home / "tools"
-        tools.mkdir(parents=True, exist_ok=True)
-        self_path = Path(__file__).resolve()
-        if self_path != (tools / "install.py").resolve():
-            shutil.copy2(self_path, tools / "install.py")
-        configure_source = self_path.parent / "configure.py"
-        if configure_source.is_file() and configure_source != (tools / "configure.py").resolve():
-            shutil.copy2(configure_source, tools / "configure.py")
-        update_source = self_path.parent / "update.py"
-        if update_source.is_file() and update_source != (tools / "update.py").resolve():
-            shutil.copy2(update_source, tools / "update.py")
-        app_control_source = self_path.parent / "app_control.py"
-        if app_control_source.is_file() and app_control_source != (tools / "app_control.py").resolve():
-            shutil.copy2(app_control_source, tools / "app_control.py")
-        launcher_source = self_path.parent / "launcher.py"
-        if launcher_source.is_file() and launcher_source != (tools / "launcher.py").resolve():
-            shutil.copy2(launcher_source, tools / "launcher.py")
-        splash_source = self_path.parent / "splash.py"
-        if splash_source.is_file() and splash_source != (tools / "splash.py").resolve():
-            shutil.copy2(splash_source, tools / "splash.py")
-        icon_source = self_path.parent / "icon.ico"
-        if icon_source.is_file():
-            shutil.copy2(icon_source, home / "icon.ico")
+        refresh_tools(source, home)
+        if any(item["path"] == "icon.ico" for item in manifest["files"]):
+            shutil.copy2(source / "icon.ico", home / "icon.ico")
 
         shortcut_result: dict[str, Any] | None = None
         if shortcuts and home == default_home().resolve():
-            shortcut_result = create_shortcuts(home, pythonw_for(runtime))
+            shortcut_result = create_shortcuts(
+                home, pythonw_for(runtime), edgeai_home=Path(runtime["edgeai_home"])
+            )
             if not shortcut_result.get("ok"):
                 print("       ショートカットを作成できませんでした。SituationBoard.cmd から起動できます。", flush=True)
         elif not shortcuts:

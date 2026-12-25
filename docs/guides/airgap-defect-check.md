@@ -2,8 +2,8 @@
 status: active
 type: guide
 owner: torinky
-updated: 2026-12-09
-applies_to: v0.1.62
+updated: 2026-12-23
+applies_to: next
 supersedes: []
 superseded_by: null
 ---
@@ -121,8 +121,9 @@ superseded_by: null
 ### 4.7 終了と持ち帰り
 
 1. アプリを正常に終了する。
-2. 画面のログまたは `持ち帰りログ` から zip を作る。
-3. zip の作成に失敗した場合は、5章のファイルだけをコピーする。
+2. 終了後に `%LOCALAPPDATA%\SituationBoard\verify.cmd` を実行し、持ち帰り zip を作る。
+   画面の `ログ` から作った zip は終了前の内容なので、終了時の `launcher_exit` を含まない。
+3. zip の作成に失敗した場合は、5章のファイルだけをコピーする。`lifecycle-history.jsonl` は終了後にコピーする。
 4. zip は共有フォルダへ置かず、指定された持ち帰り媒体へ置く。
 
 ## 5. 持ち帰るログ
@@ -142,7 +143,7 @@ zip が作れないときは、次のファイルだけをコピーする。
 | `logs\run-history.jsonl` | 取得の履歴 |
 | `logs\startup.log` | 起動、初回ログの表示、版 |
 | `logs\events.jsonl` | 画面操作、分類、検索、設定の履歴 |
-| `logs\lifecycle-history.jsonl` | 起動、停止、再起動、画面の開閉 |
+| `logs\lifecycle-history.jsonl` | 起動、停止、再起動、画面の開閉、終了時の後始末 |
 | `logs\app.log` | 例外のクラスとアクセス |
 
 次は持ち帰らない。
@@ -183,6 +184,7 @@ zip が作れないときは、次のファイルだけをコピーする。
 5. `thread_hidden` と `thread_hidden_summary` で、`new_inbound_after_hidden` と `hidden_reason_codes` を見る。
 6. `startup.log` で、2回目以降に `初回ログ（持ち帰り）` が出ていないかを見る。
 7. `last-run.json` と `run-history.jsonl` で、取得件数と処理時間を見る。
+8. `lifecycle-history.jsonl` の最後の `launcher_exit` で、`cleanup_ok` と残存物の真偽値を見る。
 
 ## 8. 今回の判定
 

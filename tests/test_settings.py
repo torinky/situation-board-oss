@@ -769,6 +769,7 @@ class SettingsViewStateTest(unittest.TestCase):
             "names": ["顧客A"],
         }
         with (
+            mock.patch("situation_board.server.LLMClient.enabled", return_value=False),
             mock.patch.object(server.ViewState, "start_refresh", return_value=1) as start_refresh,
             mock.patch.object(server.ViewState, "start_organizer", return_value=True),
             mock.patch("situation_board.build.load_mail") as load_mail,
@@ -864,6 +865,7 @@ class SettingsViewStateTest(unittest.TestCase):
             "names": ["顧客A"],
         }
         with (
+            mock.patch("situation_board.server.LLMClient.enabled", return_value=False),
             mock.patch.object(server.ViewState, "start_refresh", return_value=1) as start_refresh,
             mock.patch.object(server.ViewState, "start_organizer", return_value=True),
             mock.patch("situation_board.build.load_mail") as load_mail,
@@ -903,6 +905,34 @@ class SettingsViewStateTest(unittest.TestCase):
         self.assertEqual(result["view"]["brief"]["headline"], "前回のAI要約")
         self.assertEqual(result["view"]["weekly"]["headline"], "前回の週次AI要約")
 
+    def test_flag_setting_uses_snapshot_without_mail_rebuild_or_refresh(self):
+        state = self._state()
+        state.last_mail_result = self._mail_result()
+        state.view.update(threads=[], as_of=state.last_mail_result.as_of)
+        payload = settings.settings_view(state.config)
+        payload["connection"]["flag_sync"] = "explicit"
+        with (mock.patch.object(state, "_rebuild_from_mail_snapshot") as rebuild,
+              mock.patch.object(state, "start_refresh") as refresh,
+              mock.patch.object(state, "start_organizer") as organize):
+            result = state.save_settings(payload)
+        self.assertTrue(result["applied_immediately"])
+        self.assertFalse(result["refresh_started"])
+        self.assertEqual(result["settings"]["connection"]["flag_sync"], "explicit")
+        rebuild.assert_not_called()
+        refresh.assert_not_called()
+        organize.assert_not_called()
+
+    def test_flag_completion_does_not_take_the_background_build_lock(self):
+        state = self._state()
+        state.force_dummy = False
+        state.last_mail_result = self._mail_result()
+        with (mock.patch.object(state, "_build_guard", side_effect=AssertionError("build lock")),
+              mock.patch.object(server.flag_sync, "complete_many", return_value=[{"status":"ok"}]) as run):
+            _, result = state.change_flag({"action":"complete_batch", "items":[{"key":"mail-unit","version":"1"}]}, 7)
+        self.assertEqual(result, ["ok"])
+        self.assertIs(run.call_args.args[3], state.view)
+        self.assertIs(run.call_args.args[4], state.last_mail_result.messages)
+
     def test_save_settings_without_snapshot_reports_not_applied(self):
         state = self._state()
         state.last_mail_result = None
@@ -917,6 +947,7 @@ class SettingsViewStateTest(unittest.TestCase):
         state.last_mail_result = self._mail_result()
         state.view["settings_sentinel"] = "keep"
         payload = settings.settings_view(state.config)
+        payload["workday"] = {"start": "07:30", "end": "16:45"}
 
         def fail(*args, **kwargs):
             raise RuntimeError("boom")
@@ -1009,7 +1040,7 @@ class CategoryUseTest(unittest.TestCase):
 
     def test_custom_category_is_kept_in_counts(self):
         threads = [{"category": "custom-1"}, {"category": "act"}]
-        counts = triage._counts(threads, category_defs({
+        counts = triage.thread_counts(threads, category_defs({
             "workflow": {"categories": [
                 {"id": "act", "label": "動く", "role": "act", "builtin": True},
                 {"id": "custom-1", "label": "見積", "role": "act", "builtin": False},

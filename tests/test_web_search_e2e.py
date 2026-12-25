@@ -24,16 +24,6 @@ except Exception:  # noqa: BLE001 - 未導入を skip に変える
 
 def _build_page(directory: Path) -> Path:
     data = json.loads(FIXTURE.read_text(encoding="utf-8"))
-    # 古い mock fixture は weekly の report/insights を省いている。
-    # 画面の描画に必要な空でない値を匿名で補う。
-    weekly = data.get("weekly") if isinstance(data.get("weekly"), dict) else None
-    if weekly is not None:
-        weekly.setdefault("report", [{"text": "匿名の共有"}])
-        weekly.setdefault("insights", [{"text": "匿名の気づき"}])
-        overview = weekly.get("overview") if isinstance(weekly.get("overview"), dict) else {}
-        overview.setdefault("report", "匿名の共有")
-        overview.setdefault("insights", "匿名の気づき")
-        weekly["overview"] = overview
     css = (WEB / "sb.css").read_text(encoding="utf-8")
     js = (WEB / "sb.js").read_text(encoding="utf-8").replace("</script", "<\\/script")
     # API の代わりに固定の結果を返す。UI の絞り込みと表示だけを確かめる。

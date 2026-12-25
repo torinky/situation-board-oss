@@ -50,6 +50,14 @@ class SanitizeDisplayTextTest(unittest.TestCase):
     def test_japanese_text_is_kept_as_is(self):
         self.assertEqual(sanitize_display_text("共有のみ。", fallback="代替"), "共有のみ。")
 
+    def test_internal_prompt_keys_use_fallback(self):
+        for text in (
+            "open_items.owner が me で inbound_requests が残っているため",
+            "owner が me のため",
+            "notice.role は other のため",
+        ):
+            self.assertEqual(sanitize_display_text(text, fallback="代替"), "代替")
+
     def test_period_is_kept_after_parenthetical_key(self):
         self.assertEqual(
             sanitize_display_text("返信が必要です (ACT)。", fallback="代替"),

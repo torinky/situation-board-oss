@@ -37,7 +37,7 @@ BRIEF_KINDS = {"decision", "change", "waiting", "risk"}
 WEEKLY_KINDS = {"risk", "waiting", "change", "done"}
 SPLIT_KINDS = {"request", "question", "decision", "schedule", "fyi"}
 # ルールの判定を変えたら上げる。分類キャッシュはこの版と identity の指紋で無効になる。
-CLASSIFY_RULES_VERSION = "2026-12-04.2"
+CLASSIFY_RULES_VERSION = "2026-12-24.1"
 # スレッドのまとめ方を変えたら上げる。分類キャッシュはこの版でも無効になる。
 THREAD_GROUPING_VERSION = "2026-12-05.2"
 KIND_ALIASES = {
@@ -210,6 +210,14 @@ def _thread_payload(
         "outbound_promises": int(getattr(thread, "open_outbound_promises", 0) or 0),
         "outbound_requests": int(getattr(thread, "open_outbound_requests", 0) or 0),
     }
+    if last is not None and getattr(last, "notice_source", None):
+        item["notice"] = {
+            "source": last.notice_source,
+            "role": last.notice_role or "unknown",
+            "reason": last.notice_reason or "unknown",
+        }
+    else:
+        item["notice"] = None
     if last is not None:
         reply = reply_text(last, thread)
         me_names, other_names = completion_names(last, config or {})
@@ -263,13 +271,16 @@ def _retag_after_direction_guard(thread: Thread) -> None:
     if thread.category != "read":
         # 完了の印は READ のときだけ残す。
         remove.add("完了")
+    notice = bool(getattr(thread.last_message, "notice_source", None))
     thread.tags = [tag for tag in thread.tags if tag not in remove]
     if thread.category == "act":
         thread.tags.append("要返信")
     elif thread.category == "wait":
         thread.tags.append("返信待ち")
-    elif thread.category == "read":
+    elif thread.category == "read" and not notice:
         thread.tags.append("共有")
+    if notice:
+        thread.tags.append("通知")
     thread.tags = list(dict.fromkeys(thread.tags))[:6]
 
 
@@ -413,6 +424,29 @@ def _batch_max_tokens(cap: int, output_need: int) -> int:
     return max(128, min(max(128, cap), need))
 
 
+def _payload_budget_for(
+    client: LLMClient, config: dict[str, Any], task: str, max_tokens: int, *, reserve: int = 64
+) -> int | None:
+    """LLMClient が使えるなら、入力 JSON の上限を返す。偽クライアントでは None。"""
+    method = getattr(client, "payload_budget", None)
+    if callable(method):
+        try:
+            return method(task, max_tokens, reserve=reserve)
+        except TypeError:
+            return method(task, max_tokens)
+    return None
+
+
+def _prompt_version_for(client: LLMClient, config: dict[str, Any], task: str) -> str:
+    method = getattr(client, "prompt_version", None)
+    if callable(method):
+        try:
+            return str(method(task))
+        except Exception:  # noqa: BLE001 - 見積り用の版が取れなくても処理を止めない
+            pass
+    return str(_cfg(config).get(f"{task}_prompt_version") or "")
+
+
 def _pack_classify(
     client: LLMClient, threads: list[Thread], config: dict[str, Any], as_of: str
 ) -> list[dict[str, Any]]:
@@ -436,6 +470,13 @@ def _pack_classify(
     base_excerpt = int(cfg.get("max_excerpt_chars") or 1200)
     subject = bool(cfg.get("send_subject", True))
     excerpt = bool(cfg.get("send_excerpt", True))
+    input_cap = None
+    cap_method = getattr(client, "input_token_cap", None)
+    if callable(cap_method):
+        try:
+            input_cap = cap_method("classify")
+        except Exception:  # noqa: BLE001
+            input_cap = None
 
     plans: list[dict[str, Any]] = []
     chunk: list[Thread] = []
@@ -446,6 +487,8 @@ def _pack_classify(
 
     def fits(prompt_tokens: int, output_tokens: int) -> bool:
         if len(chunk) >= max_items:
+            return False
+        if input_cap is not None and prompt_tokens > input_cap:
             return False
         return prompt_tokens + _batch_max_tokens(cap, output_tokens) + margin <= window
 
@@ -532,20 +575,22 @@ def _classify_batch(
     except (TypeError, ValueError):
         prompt_tokens = completion_tokens = 0
     version = client.prompt_version("classify")
+    cached = getattr(call, "cached", False)
     if call.ok and isinstance(call.data, dict):
         items = call.data.get("threads")
         if isinstance(items, list) and items:
             applied = _apply_classification(client, items, batch, config)
-            ai_fit.record_classify(
-                config,
-                version,
-                batch=len(batch),
-                applied=len(applied),
-                prompt_tokens=prompt_tokens,
-                completion_tokens=completion_tokens,
-                ok=True,
-                truncated=bool(call.truncated),
-            )
+            if not cached:
+                ai_fit.record_classify(
+                    config,
+                    version,
+                    batch=len(batch),
+                    applied=len(applied),
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    ok=True,
+                    truncated=bool(call.truncated),
+                )
             # 途中で切れても、読めた分は残す。読めなかった分だけ半分にして拾う。
             if call.truncated and len(applied) < len(batch) and depth < 2:
                 done = set(applied)
@@ -563,9 +608,7 @@ def _classify_batch(
         reason = "schema"
     else:
         reason = call.error or "classify"
-    # 入力が長すぎる・途中で切れた・形が違うときは、バッチを半分にして再試行する。
-    # 断片を成功として扱わないため、schema も分割の対象にする。
-    if reason in {"prompt_too_long", "truncated", "invalid_json", "schema"} and len(batch) > 1 and depth < 2:
+    if not cached:
         ai_fit.record_classify(
             config,
             version,
@@ -576,6 +619,8 @@ def _classify_batch(
             truncated=reason == "truncated",
             overflow=reason == "prompt_too_long",
         )
+    # 入力が長すぎる・途中で切れた・形が違うときは、バッチを半分にして再試行する。
+    if reason in {"prompt_too_long", "truncated", "invalid_json", "schema"} and len(batch) > 1 and depth < 2:
         middle = len(batch) // 2
         left, left_error = _classify_batch(
             client, batch[:middle], config, as_of=as_of, max_tokens=max_tokens, depth=depth + 1
@@ -584,16 +629,6 @@ def _classify_batch(
             client, batch[middle:], config, as_of=as_of, max_tokens=max_tokens, depth=depth + 1
         )
         return left + right, left_error or right_error
-    ai_fit.record_classify(
-        config,
-        version,
-        batch=len(batch),
-        prompt_tokens=prompt_tokens,
-        completion_tokens=completion_tokens,
-        ok=False,
-        truncated=reason == "truncated",
-        overflow=reason == "prompt_too_long",
-    )
     client.fallback(reason)
     return [], reason
 
@@ -670,18 +705,54 @@ def classification_context_fingerprint(config: dict[str, Any]) -> str:
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()
 
 
+def _classification_signature(
+    context: str,
+    thread_id: str,
+    subject: str,
+    message_count: int,
+    excerpt: str,
+    *,
+    addressed: str | None,
+    last_from_me: bool,
+    has_outbound: bool,
+    request_body: bool,
+) -> str:
+    """分類に影響する向き・所有権の入力も含めた署名。"""
+    payload = [
+        context,
+        thread_id,
+        subject,
+        str(message_count),
+        excerpt,
+        addressed or "",
+        "1" if last_from_me else "0",
+        "1" if has_outbound else "0",
+        "1" if request_body else "0",
+    ]
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()
+
+
 def thread_signature(
     thread: Thread,
     config: dict[str, Any] | None = None,
     *,
     fingerprint: str | None = None,
 ) -> str:
-    """分類を再利用してよいかの目印。文脈、件名、本文、通数が変われば変わる。"""
+    """分類を再利用してよいかの目印。文脈、件名、本文、通数と向きが変われば変わる。"""
     context = fingerprint if fingerprint is not None else classification_context_fingerprint(config or {})
-    raw = "\n".join(
-        [context, thread.id, thread.subject, str(thread.message_count), thread.excerpt]
+    last = thread.last_message
+    return _classification_signature(
+        context,
+        thread.id,
+        thread.subject,
+        thread.message_count,
+        thread.excerpt,
+        addressed=thread.addressed,
+        last_from_me=bool(last is not None and last.is_from_me),
+        has_outbound=any(message.is_from_me for message in thread.messages),
+        request_body=bool(thread.request_body),
     )
-    return hashlib.sha1(raw.encode("utf-8")).hexdigest()
 
 
 def _view_signature(
@@ -691,16 +762,26 @@ def _view_signature(
     fingerprint: str | None = None,
 ) -> str:
     context = fingerprint if fingerprint is not None else classification_context_fingerprint(config or {})
-    raw = "\n".join(
-        [
-            context,
-            str(item.get("id") or ""),
-            str(item.get("subject") or ""),
-            str(item.get("message_count") or 0),
-            str(item.get("excerpt") or ""),
-        ]
+    messages = item.get("messages") if isinstance(item.get("messages"), list) else []
+    if messages and isinstance(messages[-1], dict):
+        last_from_me = bool(messages[-1].get("from_me"))
+    else:
+        last_from_me = item.get("last_from") == "自分"
+    has_outbound = any(
+        isinstance(message, dict) and bool(message.get("from_me"))
+        for message in messages
     )
-    return hashlib.sha1(raw.encode("utf-8")).hexdigest()
+    return _classification_signature(
+        context,
+        str(item.get("id") or ""),
+        str(item.get("subject") or ""),
+        int(item.get("message_count") or 0),
+        str(item.get("excerpt") or ""),
+        addressed=str(item.get("addressed") or "") or None,
+        last_from_me=last_from_me,
+        has_outbound=has_outbound,
+        request_body=bool(item.get("request_body")),
+    )
 
 
 def classification_entry(
@@ -955,6 +1036,17 @@ def _compact_days(
     return out
 
 
+def _stable_days(days: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    """キャッシュキーを揺らす生成時刻だけを除いた日次要約を返す。"""
+    volatile = {"generated_at", "updated_at", "saved_at", "built_at"}
+    out: list[dict[str, Any]] = []
+    for day in days or []:
+        if not isinstance(day, dict):
+            continue
+        out.append({key: value for key, value in day.items() if key not in volatile})
+    return out
+
+
 def _summary_plans(
     total: int,
     base_excerpt: int,
@@ -997,6 +1089,41 @@ def _summary_plans(
     return out
 
 
+def _summary_cases(
+    groups: list[dict[str, Any]] | None,
+    selected: list[Thread],
+    case_limit: int | None = None,
+) -> list[dict[str, Any]]:
+    """選んだスレッドに対応する案件の束だけを返す。
+
+    案件の束は全スレッド分をそのまま入れると、件数を減らしても入力上限を超える。
+    対応する thread_id があるものへ絞り、残りは候補の順に件数で抑える。
+    """
+    if not groups:
+        return []
+    selected_ids = {str(thread.id) for thread in selected}
+    matched: list[dict[str, Any]] = []
+    generic: list[dict[str, Any]] = []
+    for group in groups:
+        if not isinstance(group, dict):
+            continue
+        ids = group.get("thread_ids")
+        if isinstance(ids, list) and ids:
+            if any(str(item) in selected_ids for item in ids):
+                matched.append(group)
+        else:
+            generic.append(group)
+    if matched:
+        out = matched + generic[: max(1, len(selected))]
+    elif generic:
+        out = generic[: max(1, len(selected))]
+    else:
+        out = []
+    if case_limit is not None:
+        out = out[: max(0, int(case_limit))]
+    return out
+
+
 def _summary_call(
     client: LLMClient,
     task: str,
@@ -1015,18 +1142,27 @@ def _summary_call(
     subject = bool(cfg.get("send_subject", True))
     excerpt = bool(cfg.get("send_excerpt", True))
     total = min(limit, len(threads))
+    days = _stable_days(days)
 
     def payload_of(plan: dict[str, Any]) -> dict[str, Any]:
         day_mode = plan.get("day_mode")
+        day_source = days or []
+        days_keep = plan.get("days_keep")
+        if days_keep is not None:
+            keep = max(0, int(days_keep))
+            day_source = day_source[-keep:] if keep > 0 else []
         if day_mode is None:
-            day_payload = days or []
+            day_payload = day_source
         elif isinstance(day_mode, tuple):
-            day_payload = _compact_days(days, note_limit=day_mode[0], text_limit=day_mode[1])
+            day_payload = _compact_days(day_source, note_limit=day_mode[0], text_limit=day_mode[1])
         else:
             day_payload = []
-        return {
+        selected = threads[: int(plan["count"])]
+        payload = {
             "counts": counts,
-            "cases": groups or [],
+            "cases": _summary_cases(
+                groups, selected, case_limit=plan.get("case_limit")
+            ),
             "days": day_payload,
             "threads": [
                 _thread_payload(
@@ -1035,13 +1171,36 @@ def _summary_call(
                     with_excerpt=excerpt,
                     max_excerpt=int(plan["excerpt"]),
                 )
-                for t in threads[: int(plan["count"])]
+                for t in selected
             ],
-            **({"schedule": schedule} if schedule is not None else {}),
         }
+        if schedule is not None and plan.get("schedule", True):
+            payload["schedule"] = schedule
+        return payload
 
+    base_plans = _summary_plans(total, base_excerpt, has_days=bool(days))
+    specs: list[dict[str, Any]] = []
+    for plan in base_plans:
+        specs.append({**plan, "schedule": True})
+        if schedule is not None:
+            # 予定の情報が入力上限を圧迫するときは、予定を外した候補も試す。
+            specs.append({**plan, "schedule": False})
+    if days and base_plans:
+        # 日次要約の量だけで入力上限を超えるときは、直近の日だけに減らし、
+        # 最後は日次要約を外してスレッドだけで作る候補も試す。
+        smallest = {
+            "count": 1,
+            "excerpt": min(base_excerpt, 120),
+            "day_mode": (1, 45),
+        }
+        for keep in (3, 1, 0):
+            if keep > 0 and keep >= len(days):
+                continue
+            specs.append({**smallest, "schedule": True, "days_keep": keep})
+            if schedule is not None:
+                specs.append({**smallest, "schedule": False, "days_keep": keep})
     plans: list[dict[str, Any]] = []
-    for plan in _summary_plans(total, base_excerpt, has_days=bool(days)):
+    for plan in specs:
         payload = payload_of(plan)
         plans.append({**plan, "payload": payload, "estimate": client.estimate_json(payload)})
     if not plans:
@@ -1051,9 +1210,9 @@ def _summary_call(
     prompt_version = client.prompt_version(task)
     full = int(plans[0]["estimate"])
     target = ai_fit.target(config, task, prompt_version, full)
-    budget = client.prompt_budget(max_tokens)
+    budget = _payload_budget_for(client, config, task, max_tokens, reserve=64)
     if budget is not None:
-        target = min(target, max(256, budget - 600))
+        target = min(target, budget)
     start = 0
     while start + 1 < len(plans) and int(plans[start]["estimate"]) > target:
         start += 1
@@ -1061,12 +1220,40 @@ def _summary_call(
     def attempt(index: int) -> Any:
         plan = plans[index]
         call = client.chat_json(task, plan["payload"], max_tokens=max_tokens)
-        if call.ok:
-            usage = call.usage if isinstance(call.usage, dict) else {}
+        usage = call.usage if isinstance(call.usage, dict) else {}
+        try:
+            actual = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
+            completion = int(usage.get("completion_tokens") or 0)
+        except (TypeError, ValueError):
+            actual = 0
+            completion = 0
+        note = getattr(client, "note_summary_plan", None)
+        if callable(note):
+            payload = plan["payload"]
             try:
-                actual = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
-            except (TypeError, ValueError):
-                actual = 0
+                note(
+                    task,
+                    plan_index=index,
+                    plan_count=len(plans),
+                    thread_count=len(payload.get("threads") or []),
+                    case_count=len(payload.get("cases") or []),
+                    day_count=len(payload.get("days") or []),
+                    excerpt_chars=int(plan["excerpt"]),
+                    day_mode=plan.get("day_mode"),
+                    days_keep=plan.get("days_keep"),
+                    has_schedule="schedule" in payload,
+                    estimate=int(plan["estimate"]),
+                    target=int(target),
+                    budget=int(budget) if budget is not None else None,
+                    max_tokens=int(max_tokens),
+                    ok=bool(call.ok),
+                    error=call.error,
+                    prompt_tokens=actual,
+                    completion_tokens=completion,
+                )
+            except Exception:  # noqa: BLE001 - 診断で要約を止めない
+                pass
+        if call.ok and not getattr(call, "cached", False):
             ai_fit.record(
                 config,
                 task,
@@ -1457,6 +1644,7 @@ def _split_chain_payload(
     config: dict[str, Any],
     *,
     max_units: int,
+    topics: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """split_chain に渡す、件名・アドレス・添付を含まない入力。"""
     head = thread.last_message
@@ -1471,7 +1659,8 @@ def _split_chain_payload(
         from_me=head.is_from_me,
     )
     units: list[dict[str, Any]] = []
-    for topic in (split.get("topics") or [])[:max_units]:
+    source_topics = topics if topics is not None else (split.get("topics") or [])
+    for topic in source_topics[:max_units]:
         if not isinstance(topic, dict):
             continue
         unit_id = str(topic.get("id") or "")
@@ -1556,13 +1745,13 @@ def _apply_split_chain_result(
             continue
         unit_id = str(item.get("unit_id") or "")
         topic = by_id.get(unit_id)
-        if topic is None:
+        if topic is None or unit_id not in unit_texts:
             # 入力にない話題は作らない。
             continue
         state = str(item.get("state") or "")
         if state not in {"done", "open", "unknown"}:
             continue
-        text = unit_texts.get(unit_id, str(topic.get("excerpt") or ""))
+        text = unit_texts[unit_id]
         evidence = item.get("evidence")
         if not isinstance(evidence, str) or not evidence.strip() or evidence.strip() not in text:
             evidence = None
@@ -1618,6 +1807,10 @@ def assist_split_chain(
             for split in eligible
         ),
     )
+    version = _prompt_version_for(client, config, "split_chain")
+    can_estimate = callable(getattr(client, "estimate_json", None))
+    budget = _payload_budget_for(client, config, "split_chain", max_tokens, reserve=64)
+    target = ai_fit.target(config, "split_chain", version, budget) if budget is not None else None
     used = False
     count = 0
     for split in eligible:
@@ -1627,36 +1820,137 @@ def assist_split_chain(
         topics = [topic for topic in (split.get("topics") or []) if isinstance(topic, dict)]
         if not topics:
             continue
-        payload = _split_chain_payload(split, thread, config, max_units=max_units)
-        if not payload:
-            continue
-        if progress:
-            progress(count, total, "チェーン完了")
-        count = min(max_units, count + len(payload.get("units") or []))
-        try:
-            call = client.chat_json("split_chain", payload, max_tokens=max_tokens)
-        except Exception as exc:  # noqa: BLE001 - AI の失敗で決定的な分割を止めない
+
+        chunks: list[list[dict[str, Any]]] = []
+        if target is None or not can_estimate:
+            chunks = [topics]
+        else:
+            current: list[dict[str, Any]] = []
+            current_estimate = 0
+            for topic in topics:
+                trial = current + [topic]
+                trial_payload = _split_chain_payload(
+                    split, thread, config, max_units=max_units, topics=trial
+                )
+                estimate = client.estimate_json(trial_payload) if trial_payload else 0
+                if current and estimate > target:
+                    chunks.append(current)
+                    current = [topic]
+                    single_payload = _split_chain_payload(
+                        split, thread, config, max_units=max_units, topics=current
+                    )
+                    current_estimate = client.estimate_json(single_payload) if single_payload else 0
+                else:
+                    current = trial
+                    current_estimate = estimate
+            if current:
+                chunks.append(current)
+
+        def send_chunk(chunk: list[dict[str, Any]], depth: int = 0) -> bool:
+            payload = _split_chain_payload(
+                split, thread, config, max_units=max_units, topics=chunk
+            )
+            if not payload:
+                return False
+            estimate = client.estimate_json(payload) if can_estimate else 0
+            try:
+                call = client.chat_json("split_chain", payload, max_tokens=max_tokens)
+            except Exception as exc:  # noqa: BLE001 - AI の失敗で決定的な分割を止めない
+                fallback = getattr(client, "fallback", None)
+                if fallback:
+                    fallback(type(exc).__name__)
+                return False
+            usage = call.usage if isinstance(call.usage, dict) else {}
+            try:
+                actual = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
+            except (TypeError, ValueError):
+                actual = 0
+            if call.ok and isinstance(call.data, dict):
+                if can_estimate and not getattr(call, "cached", False):
+                    ai_fit.record(
+                        config,
+                        "split_chain",
+                        version,
+                        estimate=max(1, int(estimate)),
+                        actual=actual,
+                        ok=True,
+                    )
+                return _apply_split_chain_result(
+                    split,
+                    thread,
+                    call.data,
+                    payload,
+                    config,
+                    max_units=max_units,
+                )
+            reason = call.error or "split_chain"
+            if can_estimate and reason == "prompt_too_long":
+                ai_fit.record(
+                    config,
+                    "split_chain",
+                    version,
+                    estimate=max(1, int(estimate)),
+                    ok=False,
+                    overflow=True,
+                )
+            if (
+                reason in {"prompt_too_long", "truncated", "invalid_json", "schema"}
+                and len(chunk) > 1
+                and depth < 4
+            ):
+                middle = max(1, len(chunk) // 2)
+                left = send_chunk(chunk[:middle], depth + 1)
+                right = send_chunk(chunk[middle:], depth + 1)
+                return left or right
             fallback = getattr(client, "fallback", None)
             if fallback:
-                fallback(type(exc).__name__)
-            continue
-        if not call.ok or not isinstance(call.data, dict):
-            fallback = getattr(client, "fallback", None)
-            if fallback:
-                fallback(call.error or "split_chain")
-            continue
-        if _apply_split_chain_result(
-            split,
-            thread,
-            call.data,
-            payload,
-            config,
-            max_units=max_units,
-        ):
-            used = True
+                fallback(reason)
+            return False
+
+        for chunk in chunks:
+            if progress:
+                progress(count, total, "チェーン完了")
+            count = min(max_units, count + len(chunk))
+            if send_chunk(chunk):
+                used = True
     if progress:
         progress(total, total, "チェーン完了")
     return splits, used
+
+
+_SPLIT_ACTION_OUTPUT_PER_ITEM = 140
+
+
+def _split_action_fields(split: dict[str, Any], topic: dict[str, Any], text: str) -> dict[str, Any]:
+    return {
+        "thread_id": split.get("thread_id"),
+        "message_id": topic.get("message_id"),
+        "from_me": bool(topic.get("from_me")),
+        "sender": topic.get("sender"),
+        "received_at": topic.get("received_at"),
+        "text": text,
+        "rule_kind": topic.get("kind"),
+        "rule_who_acts": topic.get("who_acts"),
+        "rule_action_needed": bool(topic.get("action_needed")),
+        "due_hint": topic.get("due_hint"),
+        "ticket_refs": topic.get("ticket_candidates") or [],
+    }
+
+
+def _trim_split_action_text(entry: dict[str, Any], target: int, can_estimate: bool) -> None:
+    """1件だけで上限を超えるとき、本文の末尾を落として収める。"""
+    if not can_estimate or target <= 0:
+        return
+    text = entry["text"]
+    while len(text) > 120:
+        payload = {"items": [{"item_id": entry["item_id"], **_split_action_fields(
+            entry["split"], entry["topic"], text
+        )}]}
+        estimate = entry["client"].estimate_json(payload)
+        if estimate <= target:
+            break
+        text = text[: max(120, int(len(text) * 2 // 3))]
+    entry["text"] = text
 
 
 def judge_split_actions(
@@ -1666,33 +1960,29 @@ def judge_split_actions(
     *,
     progress: Callable[[int, int, str], None] | None = None,
 ) -> tuple[list[dict[str, Any]], bool]:
-    """分割済みの話題を1つずつ AI に渡し、要処置かを判定する。
+    """分割済みの話題を AI に渡し、要処置かを判定する。
 
-    分割は split.py の決定的なルールで行う。AI は判定だけを担当する。
-    失敗した話題はルールの判定を残し、全体を失敗にしない。
+    複数の話題を1回にまとめて送れるときはまとめ、入力上限やコンテキスト窓に
+    収まらないときは分ける。失敗した話題はルールの判定を残し、全体を失敗にしない。
     """
     if not client.enabled() or not splits:
         return splits, False
     cfg = _cfg(config)
     max_threads = max(1, int(cfg.get("split_action_max_threads") or 3))
     max_units = max(1, int(cfg.get("split_action_max_units") or 8))
-    max_tokens = int(cfg.get("max_tokens_split_action") or 600)
-    used = False
-    count = 0
+    max_tokens = int(cfg.get("max_tokens_split_action") or 1600)
+    version = _prompt_version_for(client, config, "split_action")
+    batched = not version.startswith("split-action-v1")
+    can_estimate = callable(getattr(client, "estimate_json", None))
+
+    entries: list[dict[str, Any]] = []
     eligible = splits[:max_threads]
-    total = min(
-        max_units,
-        sum(
-            len([topic for topic in (split.get("topics") or []) if isinstance(topic, dict) and topic.get("excerpt")])
-            for split in eligible
-        ),
-    )
     for split in eligible:
         topics = split.get("topics")
         if not isinstance(topics, list):
             continue
         for topic in topics:
-            if count >= max_units:
+            if len(entries) >= max_units:
                 break
             if not isinstance(topic, dict):
                 continue
@@ -1707,31 +1997,159 @@ def judge_split_actions(
             ):
                 # 決定的な完了抑止を AI で戻さない。
                 continue
-            count += 1
             text = str(topic.get("excerpt") or "")
             if not text:
                 continue
+            entries.append(
+                {
+                    "item_id": f"item-{len(entries) + 1}",
+                    "split": split,
+                    "topic": topic,
+                    "text": text,
+                }
+            )
+    total = len(entries)
+    used = False
+    done = 0
+
+    if entries and not batched:
+        # 旧 split-action-v1 を明示している設定は、従来どおり1話題ずつ送る。
+        for entry in entries:
             if progress:
-                progress(count - 1, total, "要処置")
-            payload = {
-                "thread_id": split.get("thread_id"),
-                "message_id": topic.get("message_id"),
-                "from_me": bool(topic.get("from_me")),
-                "sender": topic.get("sender"),
-                "received_at": topic.get("received_at"),
-                "text": text,
-                "rule_kind": topic.get("kind"),
-                "rule_who_acts": topic.get("who_acts"),
-                "rule_action_needed": bool(topic.get("action_needed")),
-                "due_hint": topic.get("due_hint"),
-                "ticket_refs": topic.get("ticket_candidates") or [],
-            }
+                progress(done, total, "要処置")
+            payload = _split_action_fields(entry["split"], entry["topic"], entry["text"])
             call = client.chat_json("split_action", payload, max_tokens=max_tokens)
+            done += 1
             if not call.ok or not isinstance(call.data, dict):
                 client.fallback(call.error or "split_action")
                 continue
-            _apply_split_action(topic, call.data, text)
+            _apply_split_action(entry["topic"], call.data, entry["text"])
             used = True
+    elif entries:
+        budget = _payload_budget_for(
+            client, config, "split_action", max_tokens, reserve=64
+        )
+        fit_entry = ai_fit.load(config, "split_action", version)
+        ceiling = int(fit_entry.get("ceiling") or 0)
+        target: int | None = budget
+        if budget is not None and ceiling:
+            target = min(budget, max(256, int(ceiling * 0.98)))
+        for entry in entries:
+            entry["client"] = client
+            if target is not None and can_estimate:
+                _trim_split_action_text(entry, target, can_estimate)
+
+        batches: list[list[dict[str, Any]]] = []
+        if target is None or not can_estimate:
+            batches = [entries]
+        else:
+            current: list[dict[str, Any]] = []
+            for entry in entries:
+                trial = current + [entry]
+                payload = {
+                    "items": [
+                        {
+                            "item_id": item["item_id"],
+                            **_split_action_fields(item["split"], item["topic"], item["text"]),
+                        }
+                        for item in trial
+                    ]
+                }
+                estimate = client.estimate_json(payload)
+                if current and estimate > target:
+                    batches.append(current)
+                    current = [entry]
+                else:
+                    current = trial
+            if current:
+                batches.append(current)
+
+        def run_batch(batch: list[dict[str, Any]], depth: int = 0) -> None:
+            nonlocal used, done
+            if progress:
+                progress(done, total, "要処置")
+            payload = {
+                "items": [
+                    {
+                        "item_id": entry["item_id"],
+                        **_split_action_fields(entry["split"], entry["topic"], entry["text"]),
+                    }
+                    for entry in batch
+                ]
+            }
+            estimate = client.estimate_json(payload) if can_estimate else 0
+            batch_tokens = _batch_max_tokens(
+                max_tokens, len(batch) * _SPLIT_ACTION_OUTPUT_PER_ITEM
+            )
+            call = client.chat_json("split_action", payload, max_tokens=batch_tokens)
+            usage = call.usage if isinstance(call.usage, dict) else {}
+            try:
+                actual = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
+            except (TypeError, ValueError):
+                actual = 0
+            reason: str | None = None
+            if call.ok and isinstance(call.data, dict):
+                results = call.data.get("results")
+                if isinstance(results, list):
+                    by_id = {entry["item_id"]: entry for entry in batch}
+                    applied_ids: set[str] = set()
+                    for result in results:
+                        if not isinstance(result, dict):
+                            continue
+                        item_id = str(result.get("item_id") or "")
+                        entry = by_id.get(item_id)
+                        if entry is None or item_id in applied_ids:
+                            continue
+                        _apply_split_action(entry["topic"], result, entry["text"])
+                        applied_ids.add(item_id)
+                    if can_estimate and not getattr(call, "cached", False):
+                        ai_fit.record(
+                            config,
+                            "split_action",
+                            version,
+                            estimate=max(1, int(estimate)),
+                            actual=actual,
+                            ok=True,
+                        )
+                    if applied_ids:
+                        used = True
+                        done += len(applied_ids)
+                    if call.truncated and len(applied_ids) < len(batch):
+                        remaining = [
+                            entry for entry in batch if entry["item_id"] not in applied_ids
+                        ]
+                        if remaining and len(batch) > 1 and depth < 4:
+                            middle = max(1, len(remaining) // 2)
+                            run_batch(remaining[:middle], depth + 1)
+                            run_batch(remaining[middle:], depth + 1)
+                            return
+                    return
+                reason = "schema"
+            else:
+                reason = call.error or "split_action"
+            if can_estimate and reason == "prompt_too_long":
+                ai_fit.record(
+                    config,
+                    "split_action",
+                    version,
+                    estimate=max(1, int(estimate)),
+                    ok=False,
+                    overflow=True,
+                )
+            if (
+                reason in {"prompt_too_long", "truncated", "invalid_json", "schema"}
+                and len(batch) > 1
+                and depth < 4
+            ):
+                middle = max(1, len(batch) // 2)
+                run_batch(batch[:middle], depth + 1)
+                run_batch(batch[middle:], depth + 1)
+                return
+            client.fallback("split_action_schema" if reason == "schema" else reason)
+
+        for batch in batches:
+            run_batch(batch)
+    for split in eligible:
         _summarize_split(split)
     if progress:
         progress(total, total, "要処置")

@@ -2,8 +2,8 @@
 status: active
 type: reference
 owner: torinky
-updated: 2026-12-11
-applies_to: v0.1.74
+updated: 2026-12-23
+applies_to: next
 supersedes: []
 superseded_by: null
 ---
@@ -23,6 +23,10 @@ superseded_by: null
 - 本文の全文と添付は保存しない。
 - ローカルの人間向けチケット番号は持たない。番号は Redmine または GitLab のものだけ。
 - スキーマの版は `PRAGMA user_version` で持つ。
+- AI 応答の再利用回数は実行ごとに `ai.tasks.<task>.cache_hits` に記録する。
+  [ログ仕様](log-schema.md) に従い、入力と応答はログに含めない。
+- 読み込みの内訳は `stages` にミリ秒で記録する。メールの併合用の索引は
+  その回のメモリだけで使い、保存済みのメールと予定の形式は変えない。
 
 ## 2. 接続設定
 
@@ -105,6 +109,9 @@ CREATE TABLE mail_item (
   auto_submitted INTEGER NOT NULL DEFAULT 0,
   precedence_bulk INTEGER NOT NULL DEFAULT 0,
   forwarded INTEGER NOT NULL DEFAULT 0,
+  notice_source TEXT,                -- redmine / gitlab / github / NULL
+  notice_role TEXT,                  -- me / other / own / unknown / NULL
+  notice_reason TEXT,                -- assigned / watched / own_activity / forum_posted など
   conversation_id TEXT,
   conversation_topic TEXT,
   folder_id TEXT,
@@ -145,6 +152,7 @@ CREATE INDEX idx_mail_item_internet_id ON mail_item(internet_message_id_hash);
 - `body_hash` は、本文が変わったかの検知に使う。
 - 添付名は保存しない。件数だけ。
 - `external_ticket_refs_json` は `["REDMINE-12345"]` のような明示番号だけ。類似度による推定は入れない。
+  抽出した番号は候補であり、照合を終えた関連は `work_item_link` に分ける。
 
 ### 3.5 `mail_thread`
 
@@ -235,14 +243,22 @@ StoreID、チケット番号、`List-Id`、転送を検査する。
 ### 3.6 `external_issue`
 
 Redmine または GitLab の課題キャッシュ。
+検討ブランチの `ticket_feed.py` は `redmine.sqlite3` に `ticket_snapshot` と `external_issue` を持つ。
+`connection` はサービス、接続先、本人 ID の組をハッシュした値。主キーは `connection` と `external_id`。
+照合する番号は `connection`、`project_id`、`display_no` で一意にする。
+課題の表示に必要な項目は `item` に JSON でまとめる。対象ごとの時刻と取得条件は `ticket_snapshot` に持つ。
+以下の SQL は列を独立させる場合の設計案である。
 正本は外部システムであり、このテーブルは読み取りの写しである。
 
 ```sql
 CREATE TABLE external_issue (
   id INTEGER PRIMARY KEY,
   system TEXT NOT NULL,              -- redmine | gitlab
-  external_id TEXT NOT NULL,         -- 12345, 45
-  project TEXT,
+  connection_id TEXT NOT NULL,       -- 接続先と本人の組を識別する端末内のキー
+  external_id TEXT NOT NULL,         -- 課題の API id
+  project_id TEXT NOT NULL,          -- プロジェクトの API id
+  display_no TEXT NOT NULL,          -- Redmine の id、GitLab の iid
+  project TEXT,                      -- 表示名
   subject TEXT,
   status TEXT,
   assignee TEXT,
@@ -256,14 +272,20 @@ CREATE TABLE external_issue (
   last_journal_at TEXT,
   last_journal_id TEXT,
   last_seen_at TEXT NOT NULL,
-  UNIQUE(system, external_id)
+  UNIQUE(system, connection_id, external_id),
+  UNIQUE(system, connection_id, project_id, display_no)
 );
 CREATE INDEX idx_external_issue_updated
-  ON external_issue(system, updated_on DESC);
+  ON external_issue(system, connection_id, project_id, updated_on DESC);
 CREATE INDEX idx_external_issue_due
   ON external_issue(due_date);
 ```
 
+`connection_id` は URL、認証情報や利用者名を含まない。本人と接続先を確認したときだけ再利用する。
+`project_id` と `external_id` は正規化した API の ID で、名前やパスから作らない。
+表示番号を入力したときは対象プロジェクトを照合し、取得した課題 ID で [作業単位](data-model/ai-and-work.md) を引く。
+キャッシュの行番号 `id` で別の DB の作業単位と結ばない。
+本人が承認した回答の投稿は、同じ回答の二重送信を防ぐため `work_comment` にハッシュと送信状態を残す。
 `description_excerpt` は要約に必要な短い抜粋だけ。
 本文全体、添付、顧客名の一覧は保存しない。
 
@@ -359,10 +381,23 @@ v0.1 の画面が読む表示データは `view.json` の schema_version 20 で�
 保存するのは要約、4状態の仕事、件数、短い根拠だけである。14日分を残す。
 SQLite を入れるときは、このファイルから `digest` テーブルへ移す。
 
+期限フラグの双方向連携は本人の明示操作に限る。メール取得は期限候補 `due_hint` を読む。
+候補が空でも、解除や完了を判定できない。連携時は対象のストアとメールを組にしたハッシュ、取得状態、
+フラグ状態、期限、最終変更日時、本人の操作と反映状態を分ける。未確認の値を Outlook に書き戻さない。
+
+各会話の `task_flags` はメール1通ごとに取得したフラグと期限を保持する。
+仕事の組み立てには表示期間で絞る前の取得済みの会話を使う。
+古いメールの更新差分はキャッシュに同じストアとメールがある場合に反映する。
+本人の操作で確認したフラグと期限は `mail-flag-cache.json` に差分で保存する（ADR-0187）。
+世代と元の1通を照合し、次のメール取得で統合する。取得日時は進めない。
+完了の一括受付はキーと表示時の版の組を最大20件受け取り、各操作の結果を入力順で返す（ADR-0188）。
+Outlook の To Do リストそのものの取得件数ではない。
 メールは `data/mail-cache.json` に30日分を残す。
 件名、宛先、短い本文、期限、チケット番号だけを持ち、添付と全文は持たない。
 返信関係は `in_reply_to_hash`、`references_hashes`、`conversation_index_hash`、
 `list_id_hash`、`auto_submitted`、`precedence_bulk`、`forwarded` を持つ。
+チケット通知は `notice_source`、`notice_role`、`notice_reason` を持つ。
+値は列挙した役割と理由だけで、ログイン、担当者名、生のヘッダは持たない。
 ハッシュは `InternetMessageID` と同じ正規化と SHA-1 を使い、生のヘッダは持たない。
 未知の新しい版のキャッシュは読まず、上書きもしない。更新を戻したときに新しい項目を失わないためである。
 表示期間を広げるときは、このキャッシュから `view.json` を作り直さずに絞る。
@@ -385,6 +420,9 @@ SQLite を入れるときは、`calendar_event` へ移す。
 ## 7. マイグレーション
 
 - `PRAGMA user_version` を使う。現行は `2`。
+- 以下は v1 から v2 への手順。複数プロジェクトに移すときは別の版で扱う。
+  旧番号を API の ID とみなさず、接続先、本人、プロジェクトと課題の一致を検証する。
+  特定できない参照は元の注釈とともに照合待ちに残し、自動で結ばない。
 - v1 の `ticket`、`ticket_link`、`ticket_event`、`ticket_seq_*` は v2 で廃止する。
 - 移行前にバックアップを取る。
 - `ticket` は `work_item` へ移す。
@@ -401,15 +439,32 @@ SQLite を入れるときは、`calendar_event` へ移す。
 
 ## 8. 検索索引
 
-- 表示用の `view.json` とは別に `app_data_dir(config)/search.sqlite3` を作り、メール（完了・非表示を含む）、BRIEF、WEEK、分割候補、予定を索引する。
-- `search_document` は `id`、`search_key`、`kind`、`subject`、`excerpt`、`sender`、`folder`、`category`、`ticket`、`due`、`at`、`hidden`、`unread`、`message_count`、`content_hash`、`updated_at` を持つ。`id` と `search_key` は同じ値で画面の `data-search-key` と一致し、`kind` は `mail`、`brief`、`weekly`、`split`、`schedule`、`hidden` は完了・非表示のメールで 1 になる。`at` はメールの最終受信、分割候補の受信、予定の開始を並べるための ISO 時刻で、値が無い行は空にする。
+検索専用の課題は、選択プロジェクトの閲覧可能な一覧から取得する。担当外・完了済みも含む。
+取得元、プロジェクト、番号、件名、説明の抜粋、担当、状態、期限、更新日時を使う。
+仕事一覧にある課題の直近コメントと添付名は維持する。キーは接続先と課題 ID から作り、同一課題は1件とする。
+検索専用の課題は仕事の判定、メールの紐づけ、コメント投稿の候補に渡さない。
+検索応答の `issue` 行には表示に必要な課題情報と画面用 URL だけを補う。取得失敗は0件と区別する。
+
+検索用の保管は `archive_cursor` に確定済みフォルダ数と現在のフォルダで処理した位置を保存する。
+中断した位置を再試行し、繰り返し読めない位置は同じローカル DB に保留して先へ進む。
+保留がある間は完了にしない。選択フォルダの変更時やフォルダ数の変化時に位置を取り直す。
+
+課題の検索キーは `issue:` と接続先・外部 ID から作った仕事のキーをつなぐ。
+対象は本人の選択範囲と閲覧権限で絞った課題だけ。件名、短い抜粋、取得した直近のコメント、
+担当、状態、期限、番号、プロジェクト名、添付のファイル名を含める。添付の中身は含めない。
+対象変更時は読み取り前に差分を確定する。失敗時は前の結果を返さず次回に再試行する。
+
+- 表示用の `view.json` とは別に `app_data_dir(config)/search.sqlite3` を作り、メール（完了・非表示を含む）、BRIEF、WEEK、分割候補、予定、課題を索引する。
+- `search_document` は `id`、`search_key`、`kind`、`subject`、`excerpt`、`sender`、`folder`、`category`、`ticket`、`due`、`at`、`hidden`、`unread`、`message_count`、`content_hash`、`updated_at` を持つ。`id` と `search_key` は同じ値で画面の `data-search-key` と一致し、`kind` は `mail`、`brief`、`weekly`、`split`、`schedule`、`issue` のいずれか。`hidden` は完了・非表示のメールで 1 になる。`at` はメールの最終受信、分割候補の受信、予定の開始を並べるための ISO 時刻で、値が無い行は空にする。
 - 索引に入れるのはメタデータと抜粋だけ。メール本文の全体と添付は保存しない。
-- FTS5 の `search_fts` は `subject`、`excerpt`、`sender`、`folder`、`category`、`ticket`、`due` を索引する。`trigram`、`unicode61` の順に試し、使えなければ `LIKE` だけにする。2文字以下の語と、項目を絞った検索は `LIKE` で補い、対象は指定された項目だけにする。
+- FTS5 の `search_fts` は `subject`、`excerpt`、`sender`、`folder`、`category`、`ticket`、`due` を索引する。`trigram`、`unicode61` の順に試し、使えなければ `LIKE` だけにする。3文字以上の語は `trigram` で調べ、項目を絞った検索は FTS5 の列指定で対象を限定する。
+- `search_fts_short` は各文字を16進のトークンにした `unicode61` の補助索引である。3文字未満の語が混ざる検索、項目を絞った検索、除外語だけの検索はこの索引で調べ、本文全体の `LIKE` 走査をしない。除外語も補助索引の `NOT IN` で除く。FTS5 が使えない環境だけ `LIKE` に落とす。
+- サーバの起動後に、検索用の索引の同期とメール保管の補助索引の作成をバックグラウンドで温める。作成中に検索が来たら待たず、補助索引がまだ無い検索は `LIKE` で応答する。作成は100件ごとにコミットし、保管の書き込みを長く止めない。
 - `content_hash` が変わった行だけを更新し、`view.json` から消えた id は索引から消す。`schema_version` が変わった DB は索引だけを作り直す。
 - `GET /api/search` は `q`、`limit`、`offset`、`scopes`、`fields`、`sort` を受ける。`scopes` は `mail`、`brief`、`weekly`、`split`、`schedule`、`hidden` のカンマ区切りで、`hidden` は種類ではなく完了・非表示を含める指定である。`fields` は `subject`、`excerpt`、`sender`、`folder`、`category`、`ticket`、`due` のカンマ区切りで、指定が無ければすべて、未知の値は無視する。`sort` は `relevance`、`newest`、`due` のいずれかで、省略時と未知の値は `relevance` にする。
 - `mail` を含む検索では、索引の一致の後に、検索用の保管にしか無いメールの一致を続ける。索引の一致に出たメッセージは保管側から除く。`total` と `count` は両方の一致の合計にし、`offset` と `limit` はその合計に対して切り出す。
 - `relevance` は FTS5 の `bm25`、`LIKE` では更新の新しい順にする。`newest` は `at` の新しい順、`due` は `due` の近い順にし、空の値は最後へ置く。並び順が同じ行は関連度で決める。
-- 応答は `schema_version` 3 の独立した契約を返す。`results[]` は `id`、`key`、`kind`、`title`、`subject`、`excerpt`、`sender`、`folder`、`category`、`ticket`、`due`、`at`、`hidden`、`unread`、`message_count`、`matched` を持ち、`sort` に実際に使った並び順を返す。
+- 応答は `schema_version` 4 の独立した契約を返す。`results[]` は `id`、`key`、`kind`、`title`、`subject`、`excerpt`、`sender`、`folder`、`category`、`ticket`、`due`、`at`、`hidden`、`unread`、`message_count`、`matched` を持ち、`sort` に実際に使った並び順を返す。
 - `state` は索引が空なら `empty`、DB の失敗なら `error` とし、0件と混同しない。0件は `ready` と `count: 0` で返す。
 
 ## 9. テスト用 fixture
@@ -419,3 +474,38 @@ SQLite を入れるときは、`calendar_event` へ移す。
 - 外部番号は `REDMINE-12345`、`GITLAB-45` のような架空値にする。
 - 日付は固定値にする。現在時刻に依存しない。
 - テストは fixture だけで回す。Outlook と Redmine を必要としない。
+
+個人のフラグ同期は [作業層](data-model/ai-and-work.md) に希望と確認値を分けて記録する。
+
+## 操作の記録
+
+仕事の正本と操作の記録を分ける。
+記録は起動単位とし、保存済みのメール識別子を持ち帰らない。
+[操作の記録形式](log-schema.md) を参照する。
+
+## Outlook の To Do
+
+仕事一覧での読み取りは `POST /api/work/todos` に分ける。成功時は総件数と各行の照合用ハッシュ、
+種類、通常公開の件名だけを返す。公開度が不明な行の件名も空にする。照合できない行は単独で表示する。
+この読み取り結果は保存せず、検索や AI に渡さない。失敗は 0 件と区別する。
+
+## 回答の追記
+
+受信回答の送信者名とアドレスは既存の `sender_name`、`sender_email` を使う。
+確認キーは対象、送信者、回答と履歴に結び付ける。編集時には本文とアドレスの表示選択だけを受け付ける。
+確認時に組み立てた全文を端末のメモリに短時間だけ保持する。投稿時は確認キーでその全文を参照する。
+永続化するのは従来のハッシュ、結果と受領記録だけとする。
+
+## 課題連携の識別
+
+連携の設定はサービスごとの `enabled` を保持する。画面に渡す `service` は
+`off`、`redmine`、`gitlab`、`both` のいずれかとする。選択中のタブは保存しない。
+仕事一覧のプロジェクトと課題は `service` を持つ。登録先にはサービスとプロジェクト ID を指定する。
+取得記録はサービスごとの接続と本人を識別するハッシュで分ける。
+メールの複数の明示番号は関連候補に使う。異なるサービスの番号を一つの課題にまとめない。
+
+## ブラウザの表示状態
+
+`sb-board-panel-v1` は補助パネルの選択を localStorage に保存する。値は `schedule`、`brief`、`stats`、`none` のどれかで、`none` は全て閉じた選択を表す。値がないときは `brief` を開く。
+`sb-ui-state` は同日・同一タブ・同じ期間の位置を sessionStorage に保持する。復元時に日付、期間、ページ番号を検査する。
+件名や本文などの表示内容は保存しない。保存期間は ADR-0185 に従う。

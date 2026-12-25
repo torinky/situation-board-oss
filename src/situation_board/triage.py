@@ -9,12 +9,12 @@ from __future__ import annotations
 
 import hashlib
 import re
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
 from .categories import category_defs, category_role
-from .models import parse_dt, to_iso, now_local
+from .models import calendar_start, parse_dt, thread_time, to_iso, now_local
 from . import triage_store
 
 STORE_NAME = triage_store.STORE_NAME
@@ -599,7 +599,7 @@ def case_refs(thread: dict[str, Any], state: dict[str, Any] | None = None) -> li
     return refs
 
 
-def _counts(
+def thread_counts(
     threads: list[dict[str, Any]], categories: list[dict[str, Any]] | None = None
 ) -> dict[str, int]:
     defs = categories if isinstance(categories, list) and categories else category_defs(None)
@@ -615,7 +615,7 @@ def _counts(
         out[key] += 1
         if thread.get("new") is True:
             out["new"] += 1
-        elif thread.get("changed"):
+        elif "new" not in thread and "updated" not in thread and thread.get("changed"):
             out["new"] += 1
         if thread.get("updated") is True:
             out["updated"] += 1
@@ -1073,7 +1073,7 @@ def decorate(view: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
     view["actions"] = actions
     view["report_lines"] = report_lines
     view["hidden"] = hidden
-    view["counts"] = _counts([t for t in threads if not t.get("hidden")], view.get("categories"))
+    view["counts"] = thread_counts([t for t in threads if not t.get("hidden")], view.get("categories"))
     visible_ids = {str(t.get("id")) for t in threads if not t.get("hidden")}
     view["splits"] = [
         s for s in (view.get("splits") or [])
@@ -1171,26 +1171,22 @@ def range_summaries(
 
     out: dict[str, Any] = {}
     end = parse_dt(view.get("as_of")) or parse_dt(view.get("generated_at")) or now_local()
-    visible = [t for t in threads if not t.get("hidden")]
+    visible = [(t, thread_time(t.get("last_at"), t.get("elapsed_days"), end))
+               for t in threads if not t.get("hidden")]
     for days in days_options:
-        cutoff = end - timedelta(days=max(1, int(days)))
+        cutoff = calendar_start(end, days)
         picked: list[Thread] = []
         picked_items: list[dict[str, Any]] = []
-        for item in visible:
-            when = parse_dt(item.get("last_at"))
-            if when is None:
-                elapsed = item.get("elapsed_days")
-                if isinstance(elapsed, int):
-                    when = end - timedelta(days=max(0, elapsed))
-            if when is None or when >= cutoff:
+        for item, when in visible:
+            if when is None or cutoff <= when <= end:
                 picked.append(_as_thread(item))
                 picked_items.append(item)
         actions = build_actions(picked_items, view.get("cases") or [], view)
         hidden = view.get("hidden") or {"count": 0, "cases": []}
         reports = build_report_lines(picked_items, hidden, actions, view)
-        base_brief = build_brief(picked, _counts(picked_as_dicts(picked), view.get("categories")), ai_available=False)
-        base_weekly = build_weekly(picked, _counts(picked_as_dicts(picked), view.get("categories")), ai_available=False)
-        label = {1: "今日", 3: "3日", 7: "今週", 14: "14日", 30: "30日"}.get(days, f"{days}日")
+        base_brief = build_brief(picked, thread_counts(picked_as_dicts(picked), view.get("categories")), ai_available=False)
+        base_weekly = build_weekly(picked, thread_counts(picked_as_dicts(picked), view.get("categories")), ai_available=False)
+        label = "今日" if days == 1 else f"{days}日"
         out[str(days)] = {
             "days": days,
             "brief": _content_summary(base_brief, actions, reports, picked_items, hidden, label, False),

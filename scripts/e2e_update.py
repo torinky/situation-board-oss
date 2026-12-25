@@ -4,6 +4,7 @@
 現在の木から client-setup の zip を2版作り、1版目を一時領域へ導入する。
 2版目と `latest.json` を一時的な共有フォルダに置き、導入先の `update.cmd` を
 cmd.exe から実行して、成功、同版、失敗、戻すところを確かめる。
+別の導入先で旧版を起動し、画面の更新 API から新版の応答までを確かめる。
 実データ、実メール、実 AI、実ネットワークは使わない。
 
 使い方:
@@ -17,16 +18,23 @@ Outlook、エアギャップ機での動作は未確認のままである。
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "packaging"))
+import app_control  # noqa: E402
+
 HOSTILE_MARKER = "hostile-python-used.txt"
 
 
@@ -138,8 +146,12 @@ def install_base(zip_path: Path, root: Path, edgeai: Path) -> tuple[Path, dict[s
     extract(zip_path, pkg)
     env = sandbox_env(root / "install")
     env["EDGEAI_HOME"] = str(edgeai)
-    home = Path(env["LOCALAPPDATA"]) / "SituationBoard"
-    proc = run_cmd(["cmd.exe", "/d", "/c", "install.cmd", "--no-selftest"], pkg, env)
+    # 通常の導入先を避ける。更新時にも実ユーザーのショートカットを作らせない。
+    home = root / "board"
+    proc = run_cmd(
+        ["cmd.exe", "/d", "/c", "install.cmd", "--home", str(home), "--no-shortcuts", "--no-selftest"],
+        pkg, env,
+    )
     return home, env, proc
 
 
@@ -185,6 +197,92 @@ def airgap_latest(home: Path) -> dict:
 def current_version(home: Path) -> str:
     path = home / "current.txt"
     return path.read_text(encoding="utf-8").strip() if path.is_file() else ""
+
+
+def check_running_update(
+    checks: list[dict], root: Path, edgeai: Path, base_zip: Path, latest: Path,
+) -> None:
+    """旧版の Job が閉じた後に新版だけが応答することを確認する。"""
+    home, env, proc = install_base(base_zip, root, edgeai)
+    check(checks, "起動中更新のための初回導入", proc.returncode == 0)
+    if proc.returncode:
+        return
+    before = current_version(home)
+    target = read_json(latest)["version"]
+    path = home / "site/config.json"
+    config = read_json(path)
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    config["app"].update(open_browser_on_start=False, bind="127.0.0.1", port=port)
+    config["sources"]["outlook"].update(mode="dummy", enabled=False)
+    config["ai"] = {"enabled": False, "organize_enabled": False}
+    config["update"] = {"enabled": True, "manifest": str(latest)}
+    path.write_text(json.dumps(config), encoding="utf-8")
+    # 共有版と単体版のどちらでも、初回導入が実際に選んだ Python で起動する。
+    python = home / read_json(home / "runtime.json")["python"]
+    launcher = subprocess.Popen(
+        [str(python), str(home / "tools/launcher.py"), "--home", str(home), "--no-dialog", "--dummy"],
+        cwd=home, env=env, creationflags=subprocess.CREATE_NO_WINDOW,
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    try:
+        deadline = time.monotonic() + 45
+        while time.monotonic() < deadline and launcher.poll() is None:
+            if app_control._restart_ready(home, before):
+                break
+            time.sleep(0.2)
+        else:
+            state = app_control.inspect(home)
+            check(checks, "旧版が起動する", False, {
+                "running": state["running"], "version_match": state["version"] == before,
+                "responding": bool(app_control._server_version(state["url"])),
+            })
+            return
+        old = app_control.inspect(home)
+        previous_log = newest_update_log(home)
+        parsed = urlsplit(old["url"])
+        conn = http.client.HTTPConnection("127.0.0.1", parsed.port, timeout=15)
+        try:
+            conn.request("POST", "/api/update/apply", b'{"confirm":true}', {
+                "Content-Type": "application/json",
+                "Origin": f"http://127.0.0.1:{parsed.port}",
+                "X-SituationBoard-Token": parse_qs(parsed.query)["token"][0],
+            })
+            response = conn.getresponse()
+            accepted = response.status == 200 and json.load(response).get("started") is True
+        finally:
+            conn.close()
+        check(checks, "画面の更新 API が要求を受け付ける", accepted)
+        if not accepted:
+            return
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline:
+            try:
+                log = newest_update_log(home)
+            except (OSError, ValueError):
+                log = {}
+            # 連続更新では前の更新結果が残る。今回の記録が出るまで新版を止めない。
+            if log and log != previous_log and launcher.poll() is not None:
+                break
+            time.sleep(0.25)
+        check(checks, "旧ランチャーと旧サーバが終了する",
+              launcher.poll() == 0 and not app_control.pid_alive(old["pid"]))
+        restart = (log.get("app_lifecycle") or {}).get("restart") or {}
+        check(checks, "更新ログが新版の再起動を記録する",
+              restart.get("result") == "started" and restart.get("to_version") == target)
+        check(checks, "更新処理の終了後も新版が応答する",
+              current_version(home) == target and app_control._restart_ready(home, target))
+    finally:
+        app_control.stop(home)
+        try:
+            launcher.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            launcher.terminate()
+            launcher.wait(timeout=5)
+        deadline = time.monotonic() + 10
+        while (home / "data/launcher.lock").exists() and time.monotonic() < deadline:
+            time.sleep(0.2)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -311,6 +409,7 @@ def main(argv: list[str] | None = None) -> int:
         check(checks, "rollback ログを残す", bool(list((home / "logs").glob("rollback-*.json"))))
         if rollback.returncode != 0:
             check(checks, "rollback.cmd の出力", False, (rollback.stdout + rollback.stderr)[-500:])
+        check_running_update(checks, root / "active board", edgeai, zip_a, latest_b)
     finally:
         if not args.keep:
             shutil.rmtree(root, ignore_errors=True)

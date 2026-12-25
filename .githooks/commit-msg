@@ -1,0 +1,25 @@
+#!/bin/sh
+# Commit メッセージの feat/fix/perf に issue 番号を要求する。
+# 初回だけ `python3 scripts/install_git_hooks.py` を実行する。
+set -eu
+
+root=$(git rev-parse --show-toplevel)
+cd "$root"
+
+if [ -x "$root/.venv/Scripts/python.exe" ]; then
+  py="$root/.venv/Scripts/python.exe"
+elif [ -x "$root/.venv/bin/python" ]; then
+  py="$root/.venv/bin/python"
+elif command -v python3 >/dev/null 2>&1; then
+  py=python3
+elif command -v python >/dev/null 2>&1; then
+  py=python
+else
+  echo "Commit message: Python が見つかりません。コミットを中止します。" >&2
+  exit 1
+fi
+
+if ! "$py" scripts/check_commit_message.py "$1"; then
+  echo "Commit message: subject に (#N)、または body に Refs #N を書いてください。" >&2
+  exit 1
+fi

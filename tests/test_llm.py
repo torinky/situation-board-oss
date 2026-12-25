@@ -17,7 +17,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
-from situation_board import ai_fit, llm, llm_tasks, outlook_diag  # noqa: E402
+from situation_board import ai_fit, llm, llm_gate, llm_tasks, outlook_diag  # noqa: E402
 from situation_board.build import build_view  # noqa: E402
 from situation_board.config import load_config  # noqa: E402
 from situation_board.llm import LLMCall, LLMClient, extract_json  # noqa: E402
@@ -51,11 +51,13 @@ class FakeLLMHandler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         return
 
-    def _json(self, value, status=200):
+    def _json(self, value, status=200, headers=None):
         body = json.dumps(value, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
+        for key, header_value in (headers or {}).items():
+            self.send_header(key, str(header_value))
         self.end_headers()
         self.wfile.write(body)
 
@@ -73,6 +75,15 @@ class FakeLLMHandler(BaseHTTPRequestHandler):
             self._json({"error": "bad_request"}, 400)
             return
         STATE["last_request"] = request
+        STATE["post_calls"] = int(STATE.get("post_calls") or 0) + 1
+        if STATE["mode"] == "unavailable":
+            self._json({"error": {"message": "service unavailable"}}, 503)
+            return
+        if STATE["mode"] == "rate_limit_once":
+            if int(STATE.get("rate_limit_calls") or 0) == 0:
+                STATE["rate_limit_calls"] = 1
+                self._json({"error": {"message": "rate limited"}}, 429, {"Retry-After": "2"})
+                return
         if STATE["mode"] == "overflow":
             user = str((request.get("messages") or [{}, {}])[1].get("content") or "")
             limit = int(STATE.get("overflow_limit") or 12000)
@@ -83,7 +94,10 @@ class FakeLLMHandler(BaseHTTPRequestHandler):
         if STATE["mode"] == "invalid":
             self._json({"choices": [{"message": {"content": "not-json"}}]})
             return
-        if STATE["mode"] == "reasoning":
+        system = str((request.get("messages") or [{}])[0].get("content") or "")
+        if STATE["mode"] == "reasoning" or (
+            STATE["mode"] == "split_retry" and "TASK: split_" in system and "/no_think" not in system
+        ):
             self._json(
                 {
                     "choices": [
@@ -181,7 +195,6 @@ class FakeLLMHandler(BaseHTTPRequestHandler):
                     }
                 )
             return
-        system = str((request.get("messages") or [{}])[0].get("content") or "")
         user_raw = str((request.get("messages") or [{}, {}])[1].get("content") or "{}")
         try:
             payload = json.loads(user_raw)
@@ -316,17 +329,54 @@ class FakeLLMHandler(BaseHTTPRequestHandler):
                 ],
                 "unknowns": [],
             }
-        elif "TASK: split_action" in system:
-            text = str(payload.get("text") or "")
+        elif "TASK: split_chain" in system and STATE["mode"] == "split_retry":
             data = {
-                "action_needed": True,
-                "who_acts": "me",
-                "kind": "request",
-                "due_hint": None,
-                "reason": "返信が必要",
-                "confidence": 0.8,
-                "evidence": text[:10] or None,
+                "chain_completed": False,
+                "units": [
+                    {"unit_id": unit["unit_id"], "state": "open", "evidence": unit["text"][:5]}
+                    for unit in payload["units"]
+                ],
             }
+        elif "TASK: split_action" in system:
+            STATE["split_action_calls"] = int(STATE.get("split_action_calls") or 0) + 1
+            items = payload.get("items")
+            if isinstance(items, list):
+                STATE["last_split_action_count"] = len(items)
+                if STATE["mode"] == "split_action_overflow":
+                    limit = int(STATE.get("split_action_limit") or 2)
+                    if len(items) > limit:
+                        STATE["split_action_overflow_calls"] = int(
+                            STATE.get("split_action_overflow_calls") or 0
+                        ) + 1
+                        self._json({"error": {"message": "maximum context length exceeded"}}, 400)
+                        return
+                results = []
+                for item in items:
+                    text = str(item.get("text") or "")
+                    results.append(
+                        {
+                            "item_id": item.get("item_id"),
+                            "action_needed": True,
+                            "who_acts": "me",
+                            "kind": "request",
+                            "due_hint": None,
+                            "reason": "返信が必要",
+                            "confidence": 0.8,
+                            "evidence": text[:10] or None,
+                        }
+                    )
+                data = {"results": results}
+            else:
+                text = str(payload.get("text") or "")
+                data = {
+                    "action_needed": True,
+                    "who_acts": "me",
+                    "kind": "request",
+                    "due_hint": None,
+                    "reason": "返信が必要",
+                    "confidence": 0.8,
+                    "evidence": text[:10] or None,
+                }
         elif "TASK: split" in system:
             threads = payload.get("threads") or []
             first = threads[0] if threads else {}
@@ -432,12 +482,18 @@ class LLMTest(unittest.TestCase):
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
+        llm_gate.reset()
         STATE["mode"] = "ok"
         STATE["last_request"] = None
         STATE["length_calls"] = 0
         STATE["overflow_calls"] = 0
         STATE["classify_calls"] = 0
         STATE["cut_items"] = 0
+        STATE["post_calls"] = 0
+        STATE["rate_limit_calls"] = 0
+        STATE["split_action_calls"] = 0
+        STATE["split_action_overflow_calls"] = 0
+        STATE["last_split_action_count"] = 0
         self.config = load_config(ROOT / "config" / "config.example.json", root=ROOT)
         self.config["app"]["data_dir"] = self.tmp.name
         self.config["logging"]["dir"] = str(Path(self.tmp.name) / "logs")
@@ -456,6 +512,7 @@ class LLMTest(unittest.TestCase):
         )
 
     def tearDown(self):
+        llm_gate.reset()
         self.tmp.cleanup()
 
     def test_embed_check_uses_configured_model(self):
@@ -726,6 +783,28 @@ class LLMTest(unittest.TestCase):
         )
         self.assertIn("due_hint", payload)
         self.assertFalse(payload["from_me"])
+        self.assertIsNone(payload["notice"])
+
+    def test_thread_payload_exposes_notice_role(self):
+        received = MailMessage(
+            id="m1",
+            subject="件名",
+            sender_name="Redmine",
+            sender_email="redmine@example.invalid",
+            received_at="2026-11-11T09:00:00+09:00",
+            body="ご対応ください。",
+            folder="inbox",
+            notice_source="redmine",
+            notice_role="other",
+            notice_reason="watched",
+        )
+        thread = Thread(id="t1", subject="件名", messages=[received], excerpt="ご対応ください。")
+        payload = _thread_payload(thread, with_subject=True, with_excerpt=True)
+        self.assertEqual(
+            payload["notice"],
+            {"source": "redmine", "role": "other", "reason": "watched"},
+        )
+
     def test_thread_payload_exposes_open_items_and_latest_outbound_state(self):
         sent = MailMessage(
             id="m1",
@@ -781,6 +860,33 @@ class LLMTest(unittest.TestCase):
         self.assertTrue(digest["activity"])
         self.assertIn("work", digest)
         self.assertTrue(digest["work"]["received"])
+
+    def test_empty_day_digest_has_prompt_version_for_backlog(self):
+        from situation_board.build import _daily_digest
+
+        client = LLMClient(self.config)
+        digest = _daily_digest(
+            client, [], self.config, "2026-11-10", "2026-11-11T09:00:00+09:00"
+        )
+        self.assertEqual(digest["source"], "rule")
+        self.assertEqual(digest["prompt_version"], client.prompt_version("daily"))
+        self.assertEqual(digest["status"], "fallback")
+
+    def test_daily_digest_backlog_stays_in_retention_window(self):
+        from situation_board import digest_store
+        from situation_board.build import _update_daily_digests
+
+        client = LLMClient(self.config)
+        end = "2026-12-17T09:00:00+09:00"
+        days: list[dict[str, Any]] = []
+        for _ in range(digest_store.KEEP_DAYS + 4):
+            days = _update_daily_digests(
+                client, [], self.config, end, end, 30
+            )
+        self.assertEqual(len(days), digest_store.KEEP_DAYS)
+        store = digest_store.load(self.config)
+        self.assertEqual(len(store["days"]), digest_store.KEEP_DAYS)
+        self.assertLessEqual(len(store["days"]), 14)
 
     def test_classification_cache_is_reused_without_calling_ai(self):
         first = build_view(self.config, force_dummy=True, classify_limit=30)
@@ -920,6 +1026,7 @@ class LLMTest(unittest.TestCase):
 
     def test_weekly_finds_a_smaller_input_after_overflow(self):
         self.config["ai"]["context_window"] = 0
+        self.config["ai"]["max_input_tokens_weekly"] = 0
         STATE["mode"] = "overflow"
         STATE["overflow_limit"] = 12000
         days = [
@@ -963,6 +1070,88 @@ class LLMTest(unittest.TestCase):
         self.assertEqual(result[0]["thread_id"], "t1")
         self.assertGreaterEqual(len(result[0]["topics"]), 2)
 
+    def test_split_retry_reuses_response_and_skips_fit_on_next_pass(self):
+        STATE["mode"] = "split_retry"
+        self.config["ai"]["cache_days"] = 30
+        message = MailMessage(id="m1", subject="", sender_name="", body="確認依頼")
+        thread = Thread(id="t1", subject="", messages=[message])
+
+        def organize(text):
+            client = LLMClient(self.config)
+            splits = [{"thread_id": thread.id, "topics": [{"id": "u1", "excerpt": text}]}]
+            splits, chain = assist_split_chain(client, splits, [thread], self.config)
+            splits, action = judge_split_actions(client, splits, self.config)
+            self.assertTrue(chain and action)
+            topic = splits[0]["topics"][0]
+            self.assertEqual(topic["chain_evidence"], text[:5])
+            self.assertEqual(topic["evidence"], text[:10])
+            return client.stats()
+
+        first = organize("資料の確認")
+        self.assertEqual(STATE["post_calls"], 4)
+        self.assertEqual(first["cache_hits"], 0)
+        with mock.patch.object(ai_fit, "record") as record:
+            second = organize("資料の確認")
+            self.assertEqual(STATE["post_calls"], 4)
+            record.assert_not_called()
+        for task in ("split_chain", "split_action"):
+            self.assertEqual(second["tasks"][task]["cache_hits"], 1)
+        self.assertEqual(organize("日程の確認")["cache_hits"], 0)
+        self.assertEqual(STATE["post_calls"], 8)
+
+    def test_split_retry_respects_cache_setting_and_generation_parameters(self):
+        STATE["mode"] = "split_retry"
+        payload = {"items": [{"item_id": "a", "text": "確認"}]}
+
+        def run():
+            call = LLMClient(self.config).chat_json("split_action", payload)
+            self.assertTrue(call.ok)
+            return call.cached
+
+        self.assertFalse(run())
+        self.config["ai"]["cache_days"] = 30
+        self.assertFalse(run())
+        self.assertTrue(run())
+        self.config["ai"]["temperature"] = 0.72
+        self.assertFalse(run())
+        self.config["ai"]["cache_days"] = 0
+        self.assertFalse(run())
+
+    def test_split_cache_skips_partial_results_and_reasoning_continuations(self):
+        self.config["ai"]["cache_days"] = 30
+        payload = {"items": [{"item_id": "a", "text": "確認"}]}
+        valid = {"results": [{"item_id": "a", "action_needed": True}]}
+
+        def reply(data, finish="stop"):
+            message = {"content": json.dumps(data)} if data else {"content": "", "reasoning": "分析"}
+            return {"choices": [{"message": message, "finish_reason": finish}]}, ""
+
+        reasoning = reply(None, "length")
+        for responses in (
+            [reply(valid, "length")],
+            [reply({"results": []})],
+            [reply({"results": [{"item_id": "b", "action_needed": True}]})],
+            [reasoning, reasoning, reasoning, reply(valid)],
+        ):
+            client = LLMClient(self.config)
+            with mock.patch.object(client, "_post", side_effect=responses):
+                self.assertTrue(client.chat_json("split_action", payload).ok)
+            self.assertFalse(client.cache.path.exists())
+
+    def test_build_reuses_split_retry_while_filling_daily_backlog(self):
+        STATE["mode"] = "split_retry"
+        self.config["ai"]["cache_days"] = 30
+        cache = {}
+        first = build_view(self.config, force_dummy=True, ai_cache=cache, classify_limit=30)
+        self.assertGreater(STATE["split_action_calls"], 0)
+        second = build_view(
+            self.config, force_dummy=True, ai_cache=cache, classify_limit=30, previous_view=first
+        )
+        stats = second["meta"]["metrics"]["ai"]["tasks"]["split_action"]
+        self.assertGreater(stats["cache_hits"], 0)
+        self.assertEqual(stats["attempts"], stats["cache_hits"])
+        self.assertGreater(second["meta"]["digest_days"], first["meta"]["digest_days"])
+
     def test_judge_split_actions_updates_each_topic(self):
         client = LLMClient(self.config)
         splits = [
@@ -995,6 +1184,357 @@ class LLMTest(unittest.TestCase):
         self.assertEqual(result[0]["topics"][0]["action_reason"], "返信が必要")
         self.assertEqual(result[0]["action_count"], 2)
         self.assertEqual(result[0]["decided_by"], "llm")
+        self.assertEqual(STATE["split_action_calls"], 1)
+        self.assertEqual(STATE["last_split_action_count"], 2)
+
+    def test_split_action_splits_when_input_cap_is_small(self):
+        client = LLMClient(self.config)
+        base = client.system_tokens("split_action")
+        self.config["ai"]["max_input_tokens_split_action"] = base + 200
+        self.config["ai"]["split_action_max_threads"] = 6
+        splits = [
+            {
+                "thread_id": f"t{index}",
+                "topics": [
+                    {
+                        "title": "依頼",
+                        "excerpt": "資料を送ってください。",
+                        "kind": "request",
+                        "who_acts": "me",
+                        "action_needed": True,
+                        "decided_by": "rule",
+                    }
+                ],
+            }
+            for index in range(6)
+        ]
+        result, used = judge_split_actions(client, splits, self.config)
+        self.assertTrue(used)
+        self.assertGreater(STATE["split_action_calls"], 1)
+        for split in result:
+            self.assertEqual(split["topics"][0]["decided_by"], "llm")
+            self.assertTrue(split["topics"][0]["action_needed"])
+
+    def test_split_action_splits_on_overflow(self):
+        STATE["mode"] = "split_action_overflow"
+        STATE["split_action_limit"] = 2
+        self.config["ai"]["split_action_max_threads"] = 4
+        client = LLMClient(self.config)
+        splits = [
+            {
+                "thread_id": f"t{index}",
+                "topics": [
+                    {
+                        "title": "依頼",
+                        "excerpt": "資料を送ってください。",
+                        "kind": "request",
+                        "who_acts": "me",
+                        "action_needed": True,
+                        "decided_by": "rule",
+                    }
+                ],
+            }
+            for index in range(4)
+        ]
+        result, used = judge_split_actions(client, splits, self.config)
+        self.assertTrue(used)
+        self.assertGreater(STATE["split_action_overflow_calls"], 0)
+        self.assertGreater(STATE["split_action_calls"], 1)
+        for split in result:
+            self.assertEqual(split["topics"][0]["decided_by"], "llm")
+
+    def test_classify_respects_max_input_tokens(self):
+        client = LLMClient(self.config)
+        base = client.system_tokens("classify")
+        self.config["ai"].update(
+            {
+                "context_window": 16384,
+                "context_margin_tokens": 512,
+                "max_tokens_classify": 2400,
+                "max_input_tokens_classify": base + 2400,
+            }
+        )
+        threads = [
+            Thread(id=f"t{i}", subject="件名", excerpt="本文です。" * 300) for i in range(8)
+        ]
+        result = classify_threads(client, threads, self.config, as_of="2026-11-20")
+        self.assertEqual(result["applied"], 8)
+        self.assertGreater(STATE["classify_calls"], 1)
+
+    def test_daily_respects_max_input_tokens(self):
+        client = LLMClient(self.config)
+        base = client.system_tokens("daily")
+        threads = [
+            Thread(id=f"t{i}", subject="件名", excerpt="本文です。" * 100) for i in range(12)
+        ]
+        sample = {
+            "counts": {"threads": 12},
+            "cases": [],
+            "days": [],
+            "threads": [
+                _thread_payload(
+                    threads[0], with_subject=True, with_excerpt=True, max_excerpt=1200
+                )
+            ],
+        }
+        cap = base + client.estimate_json(sample) + 120
+        self.config["ai"]["max_input_tokens_daily"] = cap
+        result = daily_brief(client, threads, {"threads": 12}, self.config)
+        self.assertIsNotNone(result)
+        sent = STATE["last_request"]
+        self.assertLessEqual(client._estimate_prompt(sent["messages"]), cap)
+        payload = json.loads(sent["messages"][1]["content"])
+        self.assertLess(len(payload.get("threads") or []), 12)
+
+    def test_daily_limits_cases_with_many_groups_under_input_cap(self):
+        client = LLMClient(self.config)
+        base = client.system_tokens("daily")
+        threads = [
+            Thread(id=f"t{i}", subject="件名", excerpt="本文です。" * 100) for i in range(40)
+        ]
+        groups = [
+            {
+                "id": f"thread:{i}",
+                "name": "案件名" * 4,
+                "state": "active",
+                "thread_count": 1,
+                "thread_ids": [f"t{i}"],
+                "due": None,
+                "ticket_refs": [],
+                "next_action": None,
+            }
+            for i in range(40)
+        ]
+        cases_tokens = client.estimate_json({"cases": groups})
+        self.config["ai"]["max_input_tokens_daily"] = base + max(400, cases_tokens // 2)
+        result = daily_brief(client, threads, {"threads": 40}, self.config, groups=groups)
+        self.assertIsNotNone(result)
+        sent = STATE["last_request"]
+        payload = json.loads(sent["messages"][1]["content"])
+        self.assertLess(len(payload.get("cases") or []), len(groups))
+        selected_ids = {item.get("id") for item in payload.get("threads") or []}
+        for case in payload.get("cases") or []:
+            self.assertTrue(set(case.get("thread_ids") or []) & selected_ids)
+
+    def test_weekly_limits_cases_with_many_groups_under_input_cap(self):
+        client = LLMClient(self.config)
+        base = client.system_tokens("weekly")
+        threads = [
+            Thread(id=f"t{i}", subject="件名", excerpt="本文です。" * 100) for i in range(40)
+        ]
+        groups = [
+            {
+                "id": f"thread:{i}",
+                "name": "案件名" * 4,
+                "state": "active",
+                "thread_count": 1,
+                "thread_ids": [f"t{i}"],
+                "due": None,
+                "ticket_refs": [],
+                "next_action": None,
+            }
+            for i in range(40)
+        ]
+        cases_tokens = client.estimate_json({"cases": groups})
+        self.config["ai"]["max_input_tokens_weekly"] = base + max(400, cases_tokens // 2)
+        result = weekly_summary(client, threads, {"threads": 40}, self.config, groups=groups)
+        self.assertIsNotNone(result)
+        sent = STATE["last_request"]
+        payload = json.loads(sent["messages"][1]["content"])
+        self.assertLess(len(payload.get("cases") or []), len(groups))
+
+    def test_daily_omits_schedule_when_schedule_alone_exceeds_input_cap(self):
+        client = LLMClient(self.config)
+        base = client.system_tokens("daily")
+        self.config["ai"]["max_input_tokens_daily"] = base + 500
+        schedule = {"events": ["長" * 80 for _ in range(80)]}
+        threads = [Thread(id="t0", subject="件名", excerpt="本文です。")]
+        result = daily_brief(
+            client, threads, {"threads": 1}, self.config, schedule=schedule
+        )
+        self.assertIsNotNone(result)
+        sent = STATE["last_request"]
+        payload = json.loads(sent["messages"][1]["content"])
+        self.assertNotIn("schedule", payload)
+
+    def test_weekly_drops_days_when_days_alone_exceed_input_cap(self):
+        client = LLMClient(self.config)
+        base = client.system_tokens("weekly")
+        self.config["ai"]["max_input_tokens_weekly"] = base + 1000
+        notes = [{"text": "長い要約文です。" * 20, "thread_id": "t0", "evidence": None}]
+        days = [
+            {
+                "date": f"2026-12-{day:02d}",
+                "headline": "見出しです。" * 20,
+                "overview": {
+                    "activity": "動きです。" * 20,
+                    "report": "共有です。" * 20,
+                    "insights": "気づきです。" * 20,
+                    "work": {
+                        "done": "完了です。" * 20,
+                        "received": "受領です。" * 20,
+                        "doing": "進行です。" * 20,
+                        "blocked": "停滞です。" * 20,
+                    },
+                },
+                "work": {
+                    "done": notes,
+                    "received": notes,
+                    "doing": notes,
+                    "blocked": notes,
+                },
+                "counts": {"threads": 10, "act": 3, "wait": 1, "read": 6, "unknown": 0},
+                "thread_ids": ["t0"],
+            }
+            for day in range(1, 15)
+        ]
+        threads = [Thread(id="t0", subject="件名", excerpt="本文です。")]
+        result = weekly_summary(client, threads, {"threads": 1}, self.config, days=days)
+        self.assertIsNotNone(result)
+        sent = STATE["last_request"]
+        payload = json.loads(sent["messages"][1]["content"])
+        self.assertLess(len(payload.get("days") or []), len(days))
+
+    def test_weekly_cache_ignores_generated_at(self):
+        self.config["ai"]["cache_days"] = 30
+        days = [
+            {
+                "date": "2026-11-11",
+                "generated_at": "2026-11-11T09:00:00+09:00",
+                "headline": "日次の見出し",
+                "activity": [{"text": "送った。", "thread_id": "t0"}],
+                "report": [],
+                "insights": [],
+                "work": {"done": [], "received": [], "doing": [], "blocked": []},
+                "thread_ids": ["t0"],
+            }
+        ]
+        threads = [Thread(id="t0", subject="件名", excerpt="本文")]
+        before = int(STATE.get("post_calls") or 0)
+        first_client = LLMClient(self.config)
+        first = weekly_summary(first_client, threads, {"threads": 1}, self.config, days=days)
+        self.assertIsNotNone(first)
+        days[0]["generated_at"] = "2026-11-11T09:10:00+09:00"
+        second_client = LLMClient(self.config)
+        with mock.patch.object(ai_fit, "record") as record:
+            second = weekly_summary(second_client, threads, {"threads": 1}, self.config, days=days)
+            record.assert_not_called()
+        self.assertIsNotNone(second)
+        self.assertEqual(int(STATE["post_calls"]) - before, 1)
+        self.assertEqual(second_client.cache_hits, 1)
+
+    def test_rejection_diagnostics_distinguish_input_cap_without_content(self):
+        client = LLMClient(self.config)
+        secret = "秘密の本文"
+        call = client.chat_json(
+            "daily", {"text": secret * 1000}, max_tokens=100
+        )
+        self.assertFalse(call.ok)
+        self.assertEqual(call.error, "prompt_too_long")
+        diagnostics = client.stats()["diagnostics"]
+        entry = diagnostics["rejections"][-1]
+        self.assertEqual(entry["task"], "daily")
+        self.assertEqual(entry["reason"], "input_cap")
+        self.assertGreater(entry["prompt_est"], entry["input_cap"])
+        self.assertNotIn(secret, json.dumps(diagnostics, ensure_ascii=False))
+
+    def test_rejection_diagnostics_distinguish_context_overflow(self):
+        self.config["ai"].update(
+            {"context_window": 1000, "context_margin_tokens": 300}
+        )
+        client = LLMClient(self.config)
+        call = client.chat_json("daily", {"counts": {}, "threads": []}, max_tokens=100)
+        self.assertFalse(call.ok)
+        self.assertEqual(call.error, "prompt_too_long")
+        entry = client.stats()["diagnostics"]["rejections"][-1]
+        self.assertEqual(entry["reason"], "context_overflow")
+        self.assertEqual(entry["context_window"], 1000)
+
+    def test_summary_plan_diagnostics_are_numeric(self):
+        client = LLMClient(self.config)
+        self.config["ai"]["max_input_tokens_weekly"] = (
+            client.system_tokens("weekly") + 50
+        )
+        thread = Thread(id="t0", subject="件名", excerpt="秘密の本文")
+        result = weekly_summary(client, [thread], {"threads": 1}, self.config)
+        self.assertIsNone(result)
+        diagnostics = client.stats()["diagnostics"]
+        plans = [item for item in diagnostics["summary_plans"] if item["task"] == "weekly"]
+        self.assertTrue(plans)
+        entry = plans[-1]
+        self.assertFalse(entry["ok"])
+        self.assertEqual(entry["error"], "prompt_too_long")
+        self.assertGreaterEqual(entry["plan_count"], 1)
+        self.assertGreater(entry["estimate"], 0)
+        self.assertIn("input_cap", entry)
+        self.assertNotIn("秘密の本文", json.dumps(diagnostics, ensure_ascii=False))
+
+    def test_retry_after_is_honored_and_pauses_requests(self):
+        self.config["ai"]["retry"] = 1
+        STATE["mode"] = "rate_limit_once"
+        before = int(STATE.get("post_calls") or 0)
+        client = LLMClient(self.config)
+        with mock.patch("time.sleep") as sleep:
+            call = client.chat_json("daily", {"counts": {}, "threads": []}, max_tokens=100)
+        self.assertTrue(call.ok, call.error)
+        self.assertEqual(int(STATE["post_calls"]) - before, 2)
+        self.assertEqual(STATE["rate_limit_calls"], 1)
+        self.assertTrue(
+            any(abs(float(call.args[0]) - 2.0) < 0.1 for call in sleep.call_args_list)
+        )
+        self.assertGreater(llm_gate.cooldown_remaining(), 0)
+
+    def test_overload_pauses_and_remaining_calls_fail_fast(self):
+        self.config["ai"]["retry"] = 0
+        self.config["ai"]["overload_pause_seconds"] = 1
+        STATE["mode"] = "unavailable"
+        client = LLMClient(self.config)
+        first = client.chat_json("daily", {"counts": {}, "threads": []}, max_tokens=100)
+        self.assertFalse(first.ok)
+        self.assertEqual(first.error, "http_503")
+        after_first = int(STATE["post_calls"])
+        second = client.chat_json("daily", {"counts": {}, "threads": []}, max_tokens=100)
+        self.assertFalse(second.ok)
+        self.assertEqual(second.error, "overloaded")
+        self.assertEqual(int(STATE["post_calls"]), after_first)
+        self.assertGreater(llm_gate.cooldown_remaining(), 0)
+
+    def test_gate_allows_one_inflight_request(self):
+        order: list[str] = []
+        entered = threading.Event()
+        release = threading.Event()
+
+        def first():
+            with llm_gate.slot():
+                order.append("first")
+                entered.set()
+                release.wait(1.0)
+
+        def second():
+            with llm_gate.slot():
+                order.append("second")
+
+        worker = threading.Thread(target=first, daemon=True)
+        worker.start()
+        self.assertTrue(entered.wait(1.0))
+        other = threading.Thread(target=second, daemon=True)
+        other.start()
+        other.join(timeout=0.05)
+        self.assertTrue(other.is_alive())
+        self.assertEqual(order, ["first"])
+        release.set()
+        worker.join(1.0)
+        other.join(1.0)
+        self.assertEqual(order, ["first", "second"])
+
+    def test_retry_after_parser_accepts_seconds_and_http_date(self):
+        from datetime import datetime, timezone
+        self.assertEqual(llm_gate.parse_retry_after("3"), 3.0)
+        now = datetime(2026, 12, 16, 9, 0, 0, tzinfo=timezone.utc)
+        self.assertEqual(
+            llm_gate.parse_retry_after("Wed, 16 Dec 2026 09:00:05 GMT", now=now),
+            5.0,
+        )
 
     def test_build_marks_classify_failure_even_with_cache(self):
         cache: dict[str, Any] = {}
@@ -1124,6 +1664,19 @@ class SplitChainAssistTest(unittest.TestCase):
         self.assertTrue(result[0]["topics"][0]["chain_state"] == "done")
         self.assertFalse(any(topic.get("id") == "unknown" for topic in result[0]["topics"]))
 
+    def test_chain_rejects_existing_unit_outside_sent_chunk(self):
+        splits = self._split()
+        skipped = splits[0]["topics"][1]
+        client = FakeSplitChainClient({
+            "chain_completed": False,
+            "units": [{"unit_id": skipped["id"], "state": "done", "evidence": skipped["excerpt"]}],
+        })
+        config = self._config()
+        config["ai"]["split_chain_max_units"] = 1
+        result, used = assist_split_chain(client, splits, [self._thread()], config)
+        self.assertFalse(used)
+        self.assertNotIn("chain_state", result[0]["topics"][1])
+
     def test_send_excerpt_false_skips_the_chain_assist(self):
         splits = self._split()
         before = copy.deepcopy(splits)
@@ -1242,7 +1795,9 @@ class SplitChainAssistTest(unittest.TestCase):
         )
         # 完了済みの引用は、要処置判定にも送らない。自分側の単位は対象に残る。
         action_client = FakeSplitChainClient({"action_needed": True})
-        judge_split_actions(action_client, result, self._config())
+        legacy = self._config()
+        legacy["ai"]["split_action_prompt_version"] = "split-action-v1"
+        judge_split_actions(action_client, result, legacy)
         sent_texts = [payload.get("text") for _, payload in action_client.payloads]
         self.assertNotIn("見積を確認しました。", sent_texts)
 

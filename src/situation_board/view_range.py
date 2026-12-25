@@ -7,50 +7,17 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Any
 
 from . import triage
-from .categories import category_defs
-from .models import parse_dt, to_iso
+from .models import calendar_start, parse_dt, thread_time, to_iso
 
 RANGE_OPTIONS = (1, 3, 7, 14, 30)
 
 
-def _when(thread: dict[str, Any], end: datetime | None) -> datetime | None:
-    value = parse_dt(thread.get("last_at"))
-    if value is not None:
-        return value
-    elapsed = thread.get("elapsed_days")
-    if end is not None and isinstance(elapsed, int):
-        return end - timedelta(days=max(0, elapsed))
-    return None
-
-
-def _counts(
-    threads: list[dict[str, Any]], categories: list[dict[str, Any]] | None = None
-) -> dict[str, int]:
-    out: dict[str, int] = {"threads": len(threads), "new": 0, "updated": 0}
-    for item in categories if isinstance(categories, list) and categories else category_defs(None):
-        if isinstance(item, dict) and item.get("id"):
-            out[str(item["id"])] = 0
-    for thread in threads:
-        category = thread.get("category")
-        key = str(category) if category in out else "unknown"
-        if key not in out:
-            out["unknown"] = 0
-        out[key] += 1
-        if thread.get("new") is True:
-            out["new"] += 1
-        elif thread.get("changed"):
-            out["new"] += 1
-        if thread.get("updated") is True:
-            out["updated"] += 1
-    return out
-
-
 def _scope_label(days: int) -> str:
-    return {1: "今日", 3: "3日", 7: "今週", 14: "14日", 30: "30日"}.get(days, f"{days}日")
+    return "今日" if days == 1 else f"{days}日"
 
 
 def _summary_for(view: dict[str, Any], days: int, key: str) -> dict[str, Any] | None:
@@ -76,29 +43,29 @@ def filter_view(view: dict[str, Any], days: int) -> dict[str, Any]:
         return view
     days = max(1, min(90, int(days)))
     out = deepcopy(view)
-    all_threads = [t for t in view.get("threads") or [] if isinstance(t, dict)]
+    all_threads = [t for t in out.get("threads") or [] if isinstance(t, dict)]
     end = parse_dt(view.get("as_of")) or parse_dt(view.get("generated_at"))
     if end is None:
         end = datetime.now().astimezone()
 
-    base_threads = [t for t in all_threads if not t.get("hidden")]
-    times = [value for value in (_when(t, end) for t in base_threads) if value is not None]
-    oldest = min(times) if times else None
-    start = end - timedelta(days=days)
-    if oldest is not None and start < oldest:
-        start = oldest
+    start = calendar_start(end, days)
     kept: list[dict[str, Any]] = []
-    for thread in base_threads:
-        when = _when(thread, end)
-        if when is None or when >= start:
+    oldest = None
+    for thread in all_threads:
+        if thread.get("hidden"):
+            continue
+        when = thread_time(thread.get("last_at"), thread.get("elapsed_days"), end)
+        if when is not None and when <= end and (oldest is None or when < oldest):
+            oldest = when
+        if when is None or start <= when <= end:
             kept.append(thread)
     ids = {str(t.get("id")) for t in kept if t.get("id")}
     out["threads"] = kept
     out["splits"] = [
-        s for s in view.get("splits") or []
+        s for s in out.get("splits") or []
         if isinstance(s, dict) and str(s.get("thread_id")) in ids
     ]
-    out["counts"] = _counts(kept, view.get("categories"))
+    out["counts"] = triage.thread_counts(kept, view.get("categories"))
     out["period"] = {"start": to_iso(start), "end": to_iso(end)}
     out["scope"] = {
         "days": days,
@@ -117,6 +84,8 @@ def filter_view(view: dict[str, Any], days: int) -> dict[str, Any]:
         out["brief"] = brief
     if weekly is not None:
         out["weekly"] = weekly
+    if weekly and weekly.get("status") in {"ok", "stale"}:
+        out["scope"]["summaries_days"] = 7
     triage.enrich_filtered(out, view)
 
     meta = deepcopy(view.get("meta") if isinstance(view.get("meta"), dict) else {})
@@ -130,7 +99,7 @@ def filter_view(view: dict[str, Any], days: int) -> dict[str, Any]:
         "available_days": available,
         "oldest": to_iso(oldest),
         "range_options": list(RANGE_OPTIONS),
-        "summaries_days": days,
+        "summaries_days": out["scope"]["summaries_days"],
     }
     out["meta"] = meta
     return out

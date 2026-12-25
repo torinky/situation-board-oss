@@ -142,6 +142,7 @@ class AirgapLogTest(unittest.TestCase):
             readme = zf.read("README.txt").decode("utf-8")
         self.assertIn("airgap-latest.json", readme)
         self.assertIn("lifecycle-history.jsonl", readme)
+        self.assertIn("後始末", readme)
 
 
 if __name__ == "__main__":

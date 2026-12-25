@@ -43,7 +43,10 @@
 - `ai.max_excerpt_chars` は1スレッドで送る抜粋の最大文字数。長いメールが他のスレッドを押し出さないようにする。
 - `ai.chat_template_kwargs` はモデル固有の指定。thinking を切るときは `{"enable_thinking": false}` を入れる。
 - `ai.no_think` は system の末尾に `/no_think` を付ける。Qwen3 系で thinking を抑えるときに使う。
-- `ai.max_tokens_split_action` は、分割後の1単位を要処置判定するときの出力上限。`split_action_prompt_version` は `split-action-v1`。
+- `ai.max_tokens_split_action` は、分割後の複数話題を要処置判定するときの出力上限。`split_action_prompt_version` は `split-action-v2`。
+- `ai.max_input_tokens_*` は1リクエストの入力上限。モデルのコンテキスト窓と実測の上限のうち小さい方を使う。0 でそのタスクの上乗せ上限を無効にする。
+- `ai.organize_summary_seconds` の既定は 1800 秒、`ai.organize_jitter_seconds` の既定は 60 秒。
+- `ai.retry`、`ai.retry_backoff_seconds`、`ai.retry_jitter_seconds`、`ai.retry_after_max_seconds`、`ai.overload_pause_seconds` は、429 と 5xx の再試行と全体の待機を決める。`Retry-After` を優先する。
 - thinking が切れないモデルでは、`AI調整` が `max_tokens_daily` と `max_tokens_weekly` に thinking の分を足す。日次・週次は入力を自動で減らす。
 - `ai.profile_ttl_days` は検査結果を使う日数。既定は7日。モデルを変えたら再検査する。
 - `AI調整` は `site/config.json` の `ai.*` だけを書き換え、`config.json.bak-...` を残す。検査結果は `data/ai-profile.json` に置き、メールの内容は入れない。

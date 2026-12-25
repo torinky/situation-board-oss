@@ -134,12 +134,25 @@ def audit(
     today: date,
     stale_days: int = 30,
     review_days: int = 30,
+    *,
+    recent_commits: list[Commit] | None = None,
+    unpushed_commits: list[Commit] | None = None,
+    ref: str = "HEAD",
+    ahead: int = 0,
+    behind: int = 0,
 ) -> dict:
-    """issue とコミットを分類する。件数だけでなく、対象の番号も返す。"""
+    """issue とコミットを分類する。件数だけでなく、対象の番号も返す。
+
+    ``commits`` は正本の ref にある全履歴、``recent_commits`` は
+    参照のないコード変更を探す直近の履歴、``unpushed_commits`` は
+    正本より先にあるコミットにする。未 push のコミットは進捗の証拠に数えない。
+    """
     open_issues = [
         issue for issue in issues if str(issue.get("state", "OPEN")).upper() == "OPEN"
     ]
     open_numbers = {int(issue["number"]) for issue in open_issues}
+    recent = commits if recent_commits is None else recent_commits
+    unpushed = unpushed_commits or []
 
     no_milestone: list[int] = []
     no_area: list[int] = []
@@ -181,13 +194,28 @@ def audit(
         refs = commit.refs & open_numbers
         for number in sorted(refs):
             refs_to_open.setdefault(number, []).append(commit.hash[:12])
+    for commit in recent:
         if is_code_commit(commit.subject) and not commit.refs:
             commits_without_issue.append(
                 {"hash": commit.hash[:12], "subject": commit.subject}
             )
 
+    checked_without_commits = [
+        item["number"]
+        for item in checkboxes
+        if item["checked"] > 0 and item["number"] not in refs_to_open
+    ]
+
+    unpushed_refs: dict[int, list[str]] = {}
+    for commit in unpushed:
+        for number in sorted(commit.refs & open_numbers):
+            unpushed_refs.setdefault(number, []).append(commit.hash[:12])
+
     return {
         "open_count": len(open_issues),
+        "ref": ref,
+        "ahead": ahead,
+        "behind": behind,
         "review_days": review_days,
         "no_milestone": no_milestone,
         "no_area": no_area,
@@ -199,6 +227,11 @@ def audit(
         "open_with_commits": [
             {"number": number, "commits": hashes}
             for number, hashes in sorted(refs_to_open.items())
+        ],
+        "checked_without_commits": checked_without_commits,
+        "unpushed_with_refs": [
+            {"number": number, "commits": hashes}
+            for number, hashes in sorted(unpushed_refs.items())
         ],
         "commits_without_issue": commits_without_issue,
         "stale": stale,
@@ -212,8 +245,13 @@ def _format_numbers(numbers: list[int]) -> str:
 
 
 def render(report: dict) -> str:
+    ref = report.get("ref", "HEAD")
+    ahead = report.get("ahead", 0)
+    behind = report.get("behind", 0)
+    checked_without = report.get("checked_without_commits", [])
+    unpushed = report.get("unpushed_with_refs", [])
     lines = [
-        f"## issue 点検 (open {report['open_count']} 件)",
+        f"## issue 点検 (open {report['open_count']} 件, 正本: {ref}, 未push {ahead}, 遅れ {behind})",
         "",
         "| 項目 | 件数 | 対象 |",
         "|---|---|---|",
@@ -221,6 +259,8 @@ def render(report: dict) -> str:
         f"| area ラベルなし | {len(report['no_area'])} | {_format_numbers(report['no_area'])} |",
         f"| 受け入れ条件なし | {len(report['no_acceptance'])} | {_format_numbers(report['no_acceptance'])} |",
         f"| 全チェック済みで open | {len(report['fully_checked'])} | {_format_numbers(report['fully_checked'])} |",
+        f"| チェック済みで正本にコミットなし | {len(checked_without)} | {_format_numbers(checked_without)} |",
+        f"| 未pushの参照コミット | {len(unpushed)} | {_format_numbers([item['number'] for item in unpushed])} |",
         f"| チェックが 0 件 | {len(report['all_unchecked'])} | {_format_numbers(report['all_unchecked'])} |",
         f"| {report['review_days']} 日以内の点検コメントなし | {len(report['unreviewed'])} | {_format_numbers(report['unreviewed'])} |",
         f"| issue 参照のない feat/fix | {len(report['commits_without_issue'])} | - |",
@@ -234,6 +274,17 @@ def render(report: dict) -> str:
             lines.append(
                 f"- #{item['number']}: {item['checked']}/{item['total']}"
             )
+        lines.append("")
+
+    if checked_without:
+        lines.append("### チェック済みだが、正本にコミットがない issue")
+        lines.append(f"- {_format_numbers(checked_without)}")
+        lines.append("")
+
+    if unpushed:
+        lines.append("### 未pushの参照コミット (進捗に数えない)")
+        for item in unpushed:
+            lines.append(f"- #{item['number']}: {', '.join(item['commits'])}")
         lines.append("")
 
     if report["open_with_commits"]:
@@ -276,29 +327,91 @@ def fetch_issues(repo: str | None = None) -> list[dict]:
     return json.loads(_run(command))
 
 
-def fetch_commits(days: int) -> list[Commit]:
-    raw = _run(
-        [
-            "git",
-            "log",
-            f"--since={days} days ago",
-            "--date=short",
-            "--pretty=format:%H%x1f%ad%x1f%s%x1f%b%x1e",
-        ]
+def _git_log(args: list[str], days: int) -> list[Commit]:
+    command = ["git", "log", *args]
+    if days > 0:
+        command.append(f"--since={days} days ago")
+    command.extend(
+        ["--date=short", "--pretty=format:%H%x1f%ad%x1f%s%x1f%b%x1e"]
     )
-    return parse_git_log(raw)
+    return parse_git_log(_run(command))
+
+
+def fetch_commits(days: int, ref: str = "HEAD") -> list[Commit]:
+    """ref から辿れるコミットを読む。days が 0 なら全履歴にする。"""
+    return _git_log([ref], days)
+
+
+def fetch_commits_between(ref: str, head: str = "HEAD") -> list[Commit]:
+    """ref より先にある head のコミットを読む。"""
+    return _git_log([f"{ref}..{head}"], 0)
+
+
+def resolve_ref(ref: str | None, local: bool) -> tuple[str, str] | None:
+    """正本の ref と表示名を返す。見つからなければ None。"""
+    candidate = "HEAD" if local else (ref or "@{upstream}")
+    probe = subprocess.run(
+        ["git", "rev-parse", "--verify", f"{candidate}^{{commit}}"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if probe.returncode != 0:
+        return None
+    name_result = subprocess.run(
+        ["git", "rev-parse", "--abbrev-ref", candidate],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    name = name_result.stdout.strip()
+    if not name or (name == "HEAD" and candidate != "HEAD"):
+        name = candidate
+    return candidate, name
+
+
+def divergence(ref: str) -> tuple[int, int]:
+    """(未push, 遅れ) を返す。ref は正本、HEAD は作業中の先端。"""
+    raw = _run(["git", "rev-list", "--left-right", "--count", f"{ref}...HEAD"]).strip()
+    parts = raw.split()
+    if len(parts) != 2:
+        raise ValueError(f"rev-list の出力を読めない: {raw!r}")
+    behind, ahead = int(parts[0]), int(parts[1])
+    return ahead, behind
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="issue と実装のずれを点検する")
     parser.add_argument("--issues", type=Path, help="gh issue list の JSON。省略時は gh から取得する")
     parser.add_argument("--repo", help="gh に渡す owner/name")
-    parser.add_argument("--days", type=int, default=30, help="git log を読む日数 (既定 30)")
+    parser.add_argument("--days", type=int, default=30, help="参照のない feat/fix を探す日数 (既定 30)")
     parser.add_argument("--stale-days", type=int, default=30, help="更新なしとみなす日数 (既定 30)")
     parser.add_argument("--review-days", type=int, default=30, help="点検コメントの有効日数 (既定 30)")
     parser.add_argument("--today", help="基準日 YYYY-MM-DD (既定は今日)")
     parser.add_argument("--json", action="store_true", help="JSON で出す")
     parser.add_argument("--strict", action="store_true", help="issue の作業漏れがあれば終了コード 1")
+    ref_group = parser.add_mutually_exclusive_group()
+    ref_group.add_argument(
+        "--ref",
+        help="正本にする ref。省略時は @{upstream}。push 済みのブランチを指定する",
+    )
+    ref_group.add_argument(
+        "--local",
+        action="store_true",
+        help="ローカルの HEAD を正本にする。確認用で、正本にはしない",
+    )
+    parser.add_argument(
+        "--require-pushed",
+        action="store_true",
+        help="未 push のコミットがあれば失敗にする。push 後に実行する",
+    )
+    parser.add_argument(
+        "--fail-on-unbacked-checks",
+        action="store_true",
+        help="チェック済みなのに正本にコミットがない issue を失敗にする",
+    )
     parser.add_argument(
         "--require-review",
         action="store_true",
@@ -311,13 +424,54 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    resolved = resolve_ref(args.ref, args.local)
+    if resolved is None:
+        if args.local or args.ref:
+            print(
+                f"issue 点検: 正本の ref が見つからない: {args.ref or 'HEAD'}",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                "issue 点検: 上流ブランチがない。push するか --ref で指定する。",
+                file=sys.stderr,
+            )
+        return 1
+    ref, ref_name = resolved
+    if args.local:
+        print(
+            "issue 点検: ローカルの HEAD を正本にしている。push 済みのブランチを正本にしてください。",
+            file=sys.stderr,
+        )
+    if args.local and args.require_pushed:
+        print(
+            "issue 点検: --local と --require-pushed は同時に使えない。",
+            file=sys.stderr,
+        )
+        return 1
+
     if args.issues:
         issues = json.loads(args.issues.read_text(encoding="utf-8"))
     else:
         issues = fetch_issues(args.repo)
-    commits = fetch_commits(args.days)
+
+    ahead, behind = divergence(ref)
+    commits = fetch_commits(0, ref)
+    recent = fetch_commits(args.days, ref) if args.days > 0 else commits
+    unpushed = fetch_commits_between(ref) if ahead else []
     today = date.fromisoformat(args.today) if args.today else datetime.now(timezone.utc).date()
-    report = audit(issues, commits, today, args.stale_days, args.review_days)
+    report = audit(
+        issues,
+        commits,
+        today,
+        args.stale_days,
+        args.review_days,
+        recent_commits=recent,
+        unpushed_commits=unpushed,
+        ref=ref_name,
+        ahead=ahead,
+        behind=behind,
+    )
 
     if args.json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
@@ -330,10 +484,18 @@ def main(argv: list[str] | None = None) -> int:
         + len(report["no_acceptance"])
         + len(report["fully_checked"])
     )
+    if args.fail_on_unbacked_checks:
+        failures += len(report["checked_without_commits"])
     if args.fail_on_commits:
         failures += len(report["commits_without_issue"])
     if args.strict and failures:
         print(f"作業漏れ {failures} 件。issue を直してから再実行する。", file=sys.stderr)
+        return 1
+    if args.require_pushed and ahead:
+        print(
+            f"issue 点検: 未pushのコミットが {ahead} 件ある。push してから再実行する。",
+            file=sys.stderr,
+        )
         return 1
     if args.require_review and report["unreviewed"]:
         print(

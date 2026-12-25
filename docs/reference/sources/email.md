@@ -2,8 +2,8 @@
 status: active
 type: reference
 owner: torinky
-updated: 2026-12-07
-applies_to: v0.1.1
+updated: 2026-12-23
+applies_to: next
 supersedes: []
 superseded_by: null
 ---
@@ -189,10 +189,16 @@ COM の呼び出しを切り出し、出典とライセンスを明記する。�
 | `Sensitivity` | `item.Sensitivity` | 機密区分 |
 | `Categories` | `item.Categories` | タグ |
 | `LastModificationTime` | `item.LastModificationTime` | 更新検知 |
+| `task_flag` | `IsMarkedAsTask`、`TaskCompletedDate`、`FlagStatus` | フラグあり、なし、完了、取得不能を区別する |
+| `due_hint` | `TaskDueDate` | フラグがある場合の期限。期限なしと未設定は `task_flag` で区別する |
 | `Name` | `folder.Name` | フォルダの表示名。`folder_name` に保持 |
 | `FolderPath` | `folder.FolderPath` | フォルダのパス。`folder_path` に保持。ログはハッシュだけ |
 | `Attachments.Count` | `item.Attachments.Count` | 添付の有無。名前は保存しない |
 | `Size` | `item.Size` | 目安 |
+
+`TaskDueDate` へ書き込むときは、`YYYY-MM-DD` の日付を UTC のラベルを付けた datetime にして渡す。
+ラベルのない現地時刻の datetime を渡すと、pywin32 が UTC に変換し、Outlook がその時刻を現地の壁時計として保存するため、日本時間では前日になる。
+読み取りは `TaskDueDate` の年月日をそのまま使い、ラベル付きの値でも日付をずらさない。
 
 `SenderEmailAddress` は Exchange の DN になることがある。
 送信者も `Sender` から SMTP を優先して取る。`Sender.GetExchangeUser().PrimarySmtpAddress` が取れなければ、
@@ -243,6 +249,11 @@ SMTP は `0x39FE001F`、`GetExchangeUser().PrimarySmtpAddress`、`Address`、`Na
 `InternetMessageID` の生値は保存しない。
 開くときは最新の `EntryID` を使う。
 
+表示用キャッシュの併合では、同一性のキーから候補を引く。
+旧データにインターネット ID がなく、新着側で取得できたときだけ、
+時刻、件名、送信者の一致でも置き換える。照合用の索引は保存しない。
+同じフォルダの同じ ID を再度検出したら、本文と宛先を読む前に重複を数える。
+
 ### 7.2 スレッド
 
 まとめる順は、手動の指定、`In-Reply-To`、`References`、`ConversationID`、
@@ -261,6 +272,27 @@ SMTP は `0x39FE001F`、`GetExchangeUser().PrimarySmtpAddress`、`Address`、`Na
 `In-Reply-To` と `References` は山括弧を外し、`InternetMessageID` と同じ SHA-1 の先頭16文字にする。山括弧の有無はハッシュの前にならす。`References` は RFC の古い順を反転し、新しい順に最大20件を保存する。
 `ConversationIndex` と `List-Id` もハッシュだけを保存する。`Auto-Submitted` は `no` 以外を真、`Precedence` は `bulk`、`list`、`junk` を一括配信とする。転送ヘッダの名前とコロンは ASCII だけを区切りにする。
 `Fwd:`、`FW:`、`転送:` で始まる件名は転送として記録する。転送の判定は件名だけの推定である。生のヘッダは保存もログも画面も出さない。
+
+### 7.4 チケット通知の役割
+
+チケット管理ツールの通知は、依頼の語を含んでいても自分宛の依頼とは限らない。
+ワーカーは通知の出所と自分の役割を、次のヘッダから列挙値だけで決める。
+
+- Redmine は `X-Redmine-Issue-Assignee` と `X-Redmine-Sender` を読む。
+  送信者が自分なら `own`、担当が自分なら `me`、担当が他人なら `other` にする。
+  フォーラム投稿の通知は担当者ヘッダを持たず、`X-Redmine-Topic-Id` と `X-Redmine-Sender` を持つ。
+  プロジェクトのメール通知を受けるメンバーと、トピック・掲示板のウォッチャーに届く。
+  送信者が自分なら `own`、他人なら `other` とし、理由を `forum_posted` にする。
+- GitLab は `X-GitLab-NotificationReason` を読む。
+  `assigned`、`review_requested`、`mentioned` は `me`、`subscribed` は `other`、`own_activity` は `own` にする。
+- GitHub は `List-Id` と `Cc` の `<理由>@noreply.github.com` を読む。
+  `assign`、`review_requested`、`mention`、`team_mention` は `me`、`manual` と `subscribed` は `other`、`push` と `ci_activity` は `own` にする。
+
+照合には `identity.tracker_accounts` のユーザー名を使う。
+Redmine の URL と API キーが設定されていれば、起動時に `/users/current.json` から取得して保存する。
+取得できないときは `identity.me_emails` の `@` より前を候補として使う。
+どちらもないときは担当を決められないため、役割を `unknown` にする。
+保存するのは `notice_source`、`notice_role`、`notice_reason` の列挙値だけで、ログイン、担当者名、生のヘッダは保存もログも画面も出さない。
 
 ## 8. 差分のルール
 
@@ -319,8 +351,8 @@ SMTP は `0x39FE001F`、`GetExchangeUser().PrimarySmtpAddress`、`Address`、`Na
 - 全角括弧と半角括弧を受ける。
 - 件名を正規化するとき、外部チケット番号は除去しない。
   `Re:` や `Fwd:` は除去してよいが、`[REDMINE-12345]` は残す。
-- 番号が見つかったら、そのメールを該当チケットに自動で紐づける。
-- 番号が複数ある場合は、すべてに紐づける。
+- 番号ごとに [対象を照合する](redmine-gitlab.md)。明示番号からプロジェクトと課題が確定したものだけを自動で結ぶ。
+- GitLab の表示番号だけではプロジェクトを特定できない。本人が候補から選ぶ。
 - 番号が見つからない場合は、スレッド、送信者、日付から候補を出す。自動紐づけはしない。
 - 本文の先頭に `チケット: REDMINE-12345` の形式があれば、これも拾う。
 - 裸の `#12345` は、`ticket_system` が `redmine` なら Redmine、`gitlab` なら GitLab とみなす。
@@ -415,11 +447,14 @@ Outlook のコレクションは、全件を `Sort` してから `Restrict` し�
 
 表示窓の外のメールは、`data/mail-archive.sqlite3` に別に保管する。
 保管は表示用の取得とは別のスレッドで、少しずつ進める。
+表示用のメールと予定を両方 Outlook から読むときは、2つの取得の間に
+保管ワーカーを起動しない。実行中の保管は中断しない。
 
 | 項目 | 意味 |
 |---|---|
 | `archive_message` | メッセージ ID を主キーにした本文とヘッダ |
-| `archive_fts` | 件名、本文、送信者、宛先、フォルダの FTS5 |
+| `archive_fts` | 件名、本文、送信者、宛先、フォルダの FTS5（3文字以上の語は trigram） |
+| `archive_fts_short` | 3文字未満の語、項目指定、除外語を調べる1文字トークンの補助索引 |
 | `archive_cursor` | フォルダ位置とフォルダ内の位置 |
 
 - 件数の上限は置かない。
@@ -432,6 +467,7 @@ Outlook のコレクションは、全件を `Sort` してから `Restrict` し�
 - 検索では、索引の一致を先に、保管の一致を後に続ける。索引の一致に出たメッセージは保管側から除き、総件数と表示件数を合わせる。
 - ページは `limit` と `offset` で、索引と保管を合わせた並びに対して切り出す。
 - 保管メールは Outlook を読み取り専用で開く。アプリ内の全文表示は未実装。
+- 補助索引は、サーバの起動後にバックグラウンドで1回だけ作る。作成中は検索を待たせず、補助索引がまだ無い検索は `LIKE` で応答する。以後は書き込みと削除に合わせて更新する。
 
 ## 13. テスト
 
@@ -458,3 +494,10 @@ Object Model Guard、5回連続の取得、500件で30秒以内のメタデー�
 - 外部チケット番号の件名規約を、社外の相手にも適用するか。
 - `Reply()` の既定を送信者だけにしてよいか。関係者全員が必要な場面の見分け方。
 - Outlook の下書き作成で、Object Model Guard が出るか。下書きを `Display()` だけにするか、`Save()` して下書きフォルダに残すか。
+
+## 個人のフラグ
+
+Outlook ワーカーの `read_task_flag` は対象の確認だけを行う。
+`set_task_flag` は両方の識別子と前回の確認値、本人が選んだ印と日付を受け取る。
+期待値と違えば変更しない。保存後にも再取得し、値を照合する。結果不明なら再確認する。
+Outlook 停止、無応答、アクセス拒否は別の理由で返す。アクセス確認画面の表示自体は推測しない。

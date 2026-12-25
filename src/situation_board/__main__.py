@@ -13,7 +13,7 @@ import argparse
 import json
 import sys
 
-from . import __version__, doctor
+from . import __version__, doctor, tracker_identity
 from .build import build_view, write_view
 from .config import load_config
 from .logging_util import (
@@ -45,6 +45,11 @@ def main(argv: list[str] | None = None) -> int:
 
     build_parser = sub.add_parser("build", help="表示用データを作る")
     _add_common(build_parser)
+    build_parser.add_argument(
+        "--no-write",
+        action="store_true",
+        help="data/view.json を書き換えず、表示データだけを作る",
+    )
 
     serve_parser = sub.add_parser("serve", help="ローカル画面を起動する")
     _add_common(serve_parser)
@@ -75,17 +80,19 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "build":
+        if not args.dummy:
+            tracker_identity.ensure_redmine_identity(config)
         recorder = RunRecorder(config, "build", source="dummy" if args.dummy else "outlook")
         try:
             with recorder.stage("build"):
                 view = build_view(config, force_dummy=bool(args.dummy))
-            path = write_view(config, view)
+            path = None if args.no_write else write_view(config, view)
             recorder.finish("ok", view=view)
             print(
                 json.dumps(
                     {
                         "ok": True,
-                        "path": str(path),
+                        "path": str(path) if path is not None else None,
                         "counts": view.get("counts"),
                         "source": view.get("meta", {}).get("source"),
                         "classify_mode": view.get("meta", {}).get("classify_mode"),

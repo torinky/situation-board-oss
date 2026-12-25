@@ -43,6 +43,30 @@ def latest(**overrides):
     return data
 
 
+class UpdateTextTest(unittest.TestCase):
+    """画面に出す更新の文言は「バージョン」にそろえる。"""
+
+    def test_reason_text_uses_version_word(self):
+        for reason, text in update_check.REASON_TEXT.items():
+            with self.subTest(reason=reason):
+                self.assertNotIn("版", text)
+
+    def test_reason_text_is_complete(self):
+        expected = {
+            "manifest_missing",
+            "manifest_unreachable",
+            "manifest_invalid",
+            "profile_missing",
+            "same_version",
+            "version_older",
+            "version_invalid",
+            "busy",
+        }
+        self.assertEqual(set(update_check.REASON_TEXT), expected)
+        for reason in expected:
+            self.assertTrue(update_check.reason_text(reason))
+
+
 class UpdateCheckTest(unittest.TestCase):
     def setUp(self):
         update_check.clear_cache()

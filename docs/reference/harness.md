@@ -25,7 +25,7 @@ superseded_by: null
 | スキル | `.claude/skills/*/SKILL.md` | 必要時 | 調査、検査、モック確認、振り返り、設計、UI テキスト、issue 同期、持ち帰りログのスイープの手順 |
 | 外部スキル | `.agents/skills/` と `skills-lock.json` | 必要時 | 取得元と commit を固定したスキル |
 | サブエージェント | `.claude/agents/` と `.opencode/agents/` | 明示 | 読み取り専用の監査 |
-| コマンド | `.opencode/commands/*.md` | 明示 | 振り返り、ハーネス監査 |
+| コマンド | `.opencode/commands/*.md` | 明示 | 振り返り、ハーネス監査、issue 点検 |
 | プラグイン | `@tarquinen/opencode-dcp@3.2.0` | 自動 | 文脈の圧縮 |
 
 ## 2. 正本と同期
@@ -38,16 +38,30 @@ superseded_by: null
 - MCP は `opencode.json` と `.mcp.json` の両方に必要である。
   サーバ名、起動コマンド、URL の一致を `check_harness.py` で確認する。
 - 同じ規則を `AGENTS.md` とスキルへ二重に書かない。正本を1つ決め、他はリンクにする。
-- issue と実装のずれは `.claude/skills/issue-sync/` の手順で点検する。
+- issue と実装のずれは [issue の管理](../guides/issue-management.md) と `.claude/skills/issue-sync/` の手順で点検する。
+  進捗の正本は、push 済みのブランチのコミットにする。
   持ち帰りログからの追加とクローズは `.claude/skills/log-issue-sweep/` で候補を作り、状態の判定と書き込みは `issue-sync` に従う。
   点検では全チェックボックスを見直し、証拠のある項目だけを付け、残す項目には理由をコメントに書く。
   機械検査は `scripts/issue_audit.py` で、`gh issue list` と `git log` を突き合わせる。
+  既定の正本は `@{upstream}` で、未 push のコミットは証拠に数えない。
+  `--require-pushed` と `--fail-on-unbacked-checks` は、push 後とリリース前に使う。
   `--require-review` は、全 open issue に点検コメントがあることを確かめる。
+  コミットメッセージは `.githooks/commit-msg` と `scripts/check_commit_message.py` で検査する。
+  `feat`、`fix`、`perf`、`refactor` には issue 番号を要求する。
+  `.githooks/pre-push` は `scripts/check.sh --fast` を呼ぶ。
+  `scripts/issue_drift.py` を週1回 `--update-state` で回し、5つのずれを見る。GitHub Actions には載せない。
+  OpenCode の automation `issue-drift-weekly` は月曜 9:00 に動く。
+  CI は、PR と main への push で Linux 3.12 の1ジョブだけを回す。
+  5OS のマトリクスは、タグ付けと手動実行のときだけにする。
 - UI テキストの規範は `docs/reference/ui-text-guidelines.md` に置く。
   `.claude/skills/ui-text-writing/` は書き方の手順だけを持ち、語の一覧を複製しない。
   `.claude/skills/mock-review/` はモックの確認順だけを持ち、画面固有の判断を複製しない。
   `feature-ux-review` と `python-change-loop` から呼ぶ。
-  機械検査は `scripts/check_ui_text.py` で、`scripts/check.cmd` と CI から実行する。
+  仕事のドロワーは `tests/test_web_task_parity.py` で同じ操作と投稿前後の結果を比べる。
+  ボード本体は `tests/test_web_dashboard.py` でモックと本体を別々に描画する。
+  操作列、予定と仕事の並び、開閉、移動、ページ送りの矢印の実際の向きを確認する。
+  `check_harness.py` は必須操作の欠落や主操作の差を既知の差分に追加した場合も失敗する。
+  機械検査は `scripts/check_ui_text.py` で、`scripts/check.sh`、`scripts/check.cmd`、CI から実行する。
 
 ## 3. 権限の既定
 
@@ -101,7 +115,7 @@ python scripts/check_harness.py
 
 振り返りの様式は `scripts/check_retrospective.py --latest` で検査する。
 見出し、5問の回答、AI エージェントの摩擦、学びの行き先、行動の上限と期限、README の記録を見る。
-`scripts\check.cmd` と CI でも同じ検査を実行する。
+`scripts/check.sh`、`scripts\check.cmd`、CI でも同じ検査を実行する。
 
 ### 6.1 振り返りが次回のセッションで動く条件
 

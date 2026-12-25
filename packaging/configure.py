@@ -226,7 +226,7 @@ def detect_account(home: Path | None, timeout: int = 25) -> dict[str, Any]:
     if src is None:
         return {}
     env = os.environ.copy()
-    env["PYTHONPATH"] = str(src) + os.pathsep + env.get("PYTHONPATH", "")
+    env.pop("PYTHONPATH", None)
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
     with tempfile.TemporaryDirectory(prefix="situation-board-account-") as tmp:
@@ -235,7 +235,7 @@ def detect_account(home: Path | None, timeout: int = 25) -> dict[str, Any]:
         try:
             with out_path.open("wb") as out_file, err_path.open("wb") as err_file:
                 subprocess.run(
-                    [sys.executable, "-m", "situation_board.outlook_worker"],
+                    [sys.executable, "-X", "utf8", str(src / "situation_board" / "outlook_worker.py")],
                     input=json.dumps({"mode": "account"}).encode("utf-8"),
                     stdout=out_file,
                     stderr=err_file,
@@ -691,8 +691,8 @@ def ask_settings(data: dict[str, Any], home: Path | None = None) -> dict[str, An
     }
 
     print()
-    print("Redmine / GitLab は、この版では API を使いません。")
-    print("メールの件名と本文にある番号だけを拾います。URL とキーは聞きません。")
+    print("Redmine の URL と API キーは、client-setup の環境変数 REDMINE_URL / REDMINE_API_KEY から使います。")
+    print("設定があると、起動時に自分のユーザー名を自動で取得します。")
 
     calendar_cfg = sources.get("outlook_calendar")
     calendar_cfg = calendar_cfg if isinstance(calendar_cfg, dict) else {}

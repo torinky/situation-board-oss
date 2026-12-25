@@ -253,6 +253,31 @@ def check_skills(root: Path, errors: list[str]) -> None:
                     errors.append("skills-lock.json: frontend-design の computedHash が一致しない")
 
 
+def check_task_parity(root: Path, errors: list[str]) -> None:
+    """既知の差の記録で、必須の操作や戻り先の欠落を承認したことにしない。"""
+    try:
+        expected = json.loads((root / "tests" / "task-parity.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        errors.append("task-parity.json: 操作の比較記録を読めない")
+        return
+    if not isinstance(expected, dict):
+        errors.append("task-parity.json: 比較記録の形式が不正")
+        return
+    for screen, delta in expected.items():
+        if not isinstance(delta, dict):
+            errors.append("task-parity.json: 画面ごとの比較記録が不正")
+            continue
+        for kind, labels in delta.items():
+            if (not isinstance(labels, list) or not labels or not all(isinstance(s, str) for s in labels)
+                    or kind not in {"本体のみ", "モックのみ", "無効"}):
+                errors.append(f"task-parity.json: {screen} の {kind} は既知の差にできない")
+                continue
+            for label in labels:
+                if re.search(r"戻る|結び付ける|解除する|チケットを探す|個人タスクにする|チームで共有|"
+                             r"完了してフラグ|完了を取り消す|投稿|コメント案|未記録|送信者|文面を修正|確認予定", label):
+                    errors.append(f"task-parity.json: {screen} の必須操作を再確認する")
+
+
 def check_repository(root: Path = ROOT) -> tuple[list[str], list[str]]:
     errors: list[str] = []
     warnings: list[str] = []
@@ -268,6 +293,7 @@ def check_repository(root: Path = ROOT) -> tuple[list[str], list[str]]:
         errors.append(f"MCP 設定: 読めない ({type(exc).__name__})")
     check_agents(root, errors)
     check_skills(root, errors)
+    check_task_parity(root, errors)
     plugins = config.get("plugins")
     if not isinstance(plugins, list) or not plugins:
         errors.append("opencode.json: plugins がない")

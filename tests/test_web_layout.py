@@ -70,6 +70,35 @@ class LayoutTest(unittest.TestCase):
         self.assertIn("flex-wrap: wrap", body)
         self.assertIn("gap: var(--sb-space-1) var(--sb-space-3)", body)
 
+    def test_focus_row_subject_does_not_overlap_other_cells(self):
+        # 拡大表示の行では、長い件名をセルの中で省略し、隣のセルにかぶらせない。
+        js = JS.read_text(encoding="utf-8")
+        css = CSS.read_text(encoding="utf-8")
+        mock_css = (ROOT / "mock" / "sb.css").read_text(encoding="utf-8")
+        self.assertIn("el('span', 'sb-ft-cell ' + cls)", js)
+        self.assertIn("el('span', 'sb-subject', show(t.subject))", js)
+        for source in (css, mock_css):
+            cell = re.search(r"\.sb-ft-cell\s*\{([^}]*)\}", source)
+            self.assertIsNotNone(cell)
+            for declaration in (
+                "min-inline-size: 0",
+                "overflow: hidden",
+                "text-overflow: ellipsis",
+                "white-space: nowrap",
+            ):
+                self.assertIn(declaration, cell.group(1))
+        subject = re.search(r"\.sb-ft-subject\s*\{([^}]*)\}", css)
+        self.assertIsNotNone(subject)
+        self.assertIn("display: flex", subject.group(1))
+        subject_text = re.search(r"\.sb-ft-subject \.sb-subject\s*\{([^}]*)\}", css)
+        self.assertIsNotNone(subject_text)
+        for declaration in (
+            "overflow: hidden",
+            "text-overflow: ellipsis",
+            "white-space: nowrap",
+        ):
+            self.assertIn(declaration, subject_text.group(1))
+
     def test_identity_names_are_edited_as_labels(self):
         # 表示名は「山田 太郎」のように空白を含む。タグ入力で分割しない。
         text = JS.read_text(encoding="utf-8")
@@ -139,7 +168,7 @@ class LayoutTest(unittest.TestCase):
         self.assertIn("latest_message_total", text)
         self.assertIn("thread_message_count", text)
         self.assertIn("@keyframes sb-completion-glow", css)
-        self.assertIn("prefers-reduced-motion", css)
+        self.assertIn('data-sb-motion="reduce"', css)
 
     def test_ai_tune_dialog_shows_automatic_status(self):
         text = APP.read_text(encoding="utf-8")

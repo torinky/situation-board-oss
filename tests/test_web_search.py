@@ -40,7 +40,7 @@ class SearchUiTest(unittest.TestCase):
         self.assertIn("h.appendChild(searchBar());", self.js)
         self.assertIn("function searchBar()", self.js)
         self.assertIn("el('form', 'sb-searchbar')", self.js)
-        self.assertIn("input.placeholder = 'メール・要約・予定を検索'", self.js)
+        self.assertIn("input.placeholder = 'メール・課題・要約・予定を検索'", self.js)
         self.assertIn("input.setAttribute('aria-label', '検索')", self.js)
         self.assertNotIn("actions.appendChild(searchPanel())", self.js)
         self.assertNotIn("function searchPanel()", self.js)
@@ -82,7 +82,8 @@ class SearchUiTest(unittest.TestCase):
 
     def test_api_results_filter_the_board_by_key(self):
         code = self.search_code()
-        self.assertIn("function applySearchFilter(hits)", code)
+        self.assertIn("function applySearchFilter(hits, route)", code)
+        self.assertIn("clientEvent('search_filter', { panels: panelCounts, total: hits.length, route:route })", code)
         self.assertIn("function clearSearchFilter()", code)
         self.assertIn("var key = str(hit.key) || str(hit.id) || '';", code)
         self.assertIn("node.hidden = !matched;", code)
@@ -153,7 +154,7 @@ class SearchUiTest(unittest.TestCase):
         self.assertIn("num(data.total)", code)
         self.assertIn("strings(data.keys)", code)
         self.assertIn("data.keys_truncated", code)
-        self.assertIn("applySearchFilter(allHits);", code)
+        self.assertIn("applySearchFilter(allHits, route);", code)
         self.assertIn("renderSearchOffscreen(pageHits, safePage, total, SEARCH_PAGE_SIZE);", code)
         self.assertIn("pageNav('検索結果のページ送り')", self.js)
         self.assertIn("runSearch(SEARCH_QUERY, false, SEARCH_PAGE - 1)", self.js)
@@ -282,7 +283,8 @@ class SearchUiTest(unittest.TestCase):
 
     def test_search_status_keeps_query_count_and_clear(self):
         code = self.search_code()
-        self.assertIn("searchStatus('検索中「' + text + '」 一致 ' + total + '件');", code)
+        self.assertIn("searchStatus('検索中「' + text + '」 一致 ' + total + '件' + warning);", code)
+        self.assertIn("課題が未取得のプロジェクト", code)
         self.assertIn("'検索を消す'", code)
         self.assertIn("function resetSearch()", code)
         self.assertIn("statusClear.addEventListener('click', resetSearch);", code)
@@ -298,7 +300,7 @@ class SearchUiTest(unittest.TestCase):
 
     def test_match_badge_and_toast_component(self):
         code = self.search_code()
-        self.assertIn("function searchMatchBadge(matched)", code)
+        self.assertIn("function searchMatchBadge(matched, issue)", code)
         self.assertIn("fields.slice(0, 3)", code)
         self.assertIn("fields.length > 3", code)
         self.assertIn("'一致'", code)

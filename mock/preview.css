@@ -1,0 +1,5 @@
+/* 匿名データの切り替えと、見本専用の案内。 */
+.sb-demo-switch { position: static !important; display: block; width: fit-content; margin: 0 auto 1rem; }
+.sb-demo-switch select { min-height: var(--sb-hit); }
+.sb-mock-toast { position: fixed; inset: auto 1rem 1rem; background: var(--sb-panel); border: var(--sb-border); padding: 1rem; z-index: 200; }
+.sb-preview-sort { margin: .6rem 0 0; }

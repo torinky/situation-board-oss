@@ -58,15 +58,6 @@ def _build_page(
     directory: Path, *, column: str = "act", prepare=None, click: bool = True
 ) -> Path:
     data = json.loads(FIXTURE.read_text(encoding="utf-8"))
-    # 古い mock fixture は weekly の report/insights を省いている。
-    weekly = data.get("weekly") if isinstance(data.get("weekly"), dict) else None
-    if weekly is not None:
-        weekly.setdefault("report", [{"text": "匿名の共有"}])
-        weekly.setdefault("insights", [{"text": "匿名の気づき"}])
-        overview = weekly.get("overview") if isinstance(weekly.get("overview"), dict) else {}
-        overview.setdefault("report", "匿名の共有")
-        overview.setdefault("insights", "匿名の気づき")
-        weekly["overview"] = overview
     if prepare is not None:
         prepare(data)
     else:

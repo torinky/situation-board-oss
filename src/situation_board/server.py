@@ -7,16 +7,19 @@
 
 from __future__ import annotations
 
+from . import activity, flag_sync, ticket_source, ticket_feed, work
+
 import atexit
 import hashlib
 import hmac
 import json
+import sqlite3
 import os
+import random
 import re
 import secrets
 import signal
 import subprocess
-import sys
 import threading
 import time
 from contextlib import contextmanager
@@ -28,10 +31,10 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
 
-from . import __version__, airgap_log, ai_tune, calendar_cache, change_baseline, config_defaults, doctor, mail_archive, maintenance, outlook_diag, schedule, search as search_store, settings, triage, update_check
+from . import __version__, airgap_log, ai_tune, calendar_cache, change_baseline, config_defaults, digest_store, doctor, llm_gate, mail_archive, maintenance, outlook_diag, schedule, search as search_store, settings, tracker_identity, triage, update_check
 from .browser import open_window
 from .build import build_view, load_view, write_view
-from .config import app_data_dir, is_windows, load_config
+from .config import app_data_dir, is_windows, load_config, outlook_worker_command
 from .llm import LLMClient
 from .llm_tasks import load_classification_cache
 from .models import MailLoadResult
@@ -60,6 +63,11 @@ def _script_json(value: Any) -> str:
 def _can_apply_update() -> bool:
     """画面からの更新は Windows だけで扱う。"""
     return os.name == "nt"
+
+
+# 更新処理はランチャーの Job Object の外で動かす。
+# 古い版を止めたときにランチャーが Job を閉じても、更新処理と新しい画面が道連れにならない。
+CREATE_BREAKAWAY_FROM_JOB = 0x01000000
 
 
 def _classification_signature(config: dict[str, Any]) -> str:
@@ -256,7 +264,7 @@ def _run_open_mail_worker(payload: dict[str, Any]) -> tuple[dict[str, Any], int 
     started = time.perf_counter()
     try:
         proc = subprocess.run(
-            [sys.executable, "-m", "situation_board.outlook_worker"],
+            outlook_worker_command(),
             input=json.dumps(payload, ensure_ascii=False),
             capture_output=True,
             text=True,
@@ -369,7 +377,7 @@ def _lock_stats() -> dict[str, int]:
 
 def organizer_wait(
     settings: dict[str, Any], *, backlog: bool, stagnant: int, summary_age: float
-) -> int:
+) -> float:
     """次の自動整理までの秒数。
 
     整理が進まないときは間隔を倍にする。失敗した分類で回数を重ねない。
@@ -380,8 +388,23 @@ def organizer_wait(
             return base
         return min(1800, base * (2 ** min(stagnant, 6)))
     summary = max(0, int(settings.get("summary") or 0))
-    summary_wait = max(0, summary - int(summary_age))
-    return max(0, min(max(0, int(settings.get("diff") or 0)), summary_wait))
+    # 長い取得中に要約の時刻を過ぎても、すぐ次の全取得を始めない。
+    summary_wait = max(30, summary - int(summary_age))
+    diff = float(settings.get("diff") or 0)
+    return min(diff if diff > 0 else 30, summary_wait)
+
+
+def _wait_with_cpu_samples(stop: threading.Event, events: EventLogger) -> None:
+    """既存の終了待ちを使い、子プロセスを除いたサーバーの CPU 時間を測る。"""
+    wall, cpu = time.monotonic_ns(), time.process_time_ns()
+    while not stop.wait(60):
+        now, used = time.monotonic_ns(), time.process_time_ns()
+        try:
+            events.event("cpu_sample", elapsed_ms=(now - wall) // 1_000_000,
+                         server_cpu_ms=(used - cpu) // 1_000_000)
+        except OSError:
+            pass  # 記録できなくても終了要求を待ち続ける。
+        wall, cpu = now, used
 
 
 def _display_days(config: dict[str, Any]) -> int:
@@ -565,6 +588,81 @@ def _record_airgap_view(config: dict[str, Any], view: dict[str, Any] | None) -> 
         pass
 
 
+class _SearchSource:
+    """索引と重複除外用の対応だけを保持する。検索結果や本文のコピーは持たない。"""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.version = None
+        self.file_stamp = None
+        self.issues = None
+        self.issue_info = {}
+        self.catalog_partial = False
+        self.db_id = None
+        self.message_threads: dict[str, str] = {}
+        self.hidden: set[str] = set()
+
+    def prepare(self, state: Any) -> dict:
+        config = state.config
+        path = app_data_dir(config) / "view.json"
+        db = search_store.search_db_path(config)
+        try:
+            stat = path.stat()
+            stamp = (stat.st_ino, stat.st_size, stat.st_mtime_ns)
+        except FileNotFoundError:
+            stamp = None
+        current_db = (db, db.stat().st_ino) if db.is_file() else None
+        feed = state.ticket_feed.snapshot() if hasattr(state, "ticket_feed") else {}
+        issues = feed.get("issue_revision")
+        reusable = bool(current_db and self.db_id == current_db)
+        same_file = bool(stamp and stamp == self.file_stamp and reusable)
+        if same_file and issues == self.issues:
+            return {"index": "reuse", "updated": 0, "deleted": 0, "index_sync_ms": 0}
+        if same_file:
+            view, version = {}, self.version
+        else:
+            view = load_view(config) if stamp else None
+            if view is None:
+                # 期間で絞った画面を使うと表示外の検索結果まで消えてしまう。
+                view = getattr(state, "view", None) or {}
+                stamp = None
+            version = view.get("search_revision") or search_store.revision(view)
+        full = not reusable or self.version != version
+        metrics = {"index": "unchanged", "updated": 0, "deleted": 0, "index_sync_ms": 0}
+        if full or issues != self.issues:
+            target = dict(view) if full else {"_issues_only": True}
+            providers = list(feed["sources"].values()) if "sources" in feed else [feed]
+            rows = {}
+            for provider in providers:
+                for catalog in provider.get("catalogs", {}).values():
+                    for key, raw in catalog.items():
+                        rows[key] = dict(raw, service=provider["service"], url=work.issue_url(provider, raw))
+            rows.update(work._external(feed)[1])
+            target["_issues"] = rows
+            sync_started = time.perf_counter()
+            synced = search_store.sync_index(config, target)
+            sync_ms = int((time.perf_counter() - sync_started) * 1000)
+            if synced.get("state") == "error":
+                raise RuntimeError("search index sync failed")
+            if full:
+                self.message_threads = _view_message_thread_keys(view)
+                self.hidden = {"mail:" + str(t["id"]) for t in view.get("threads") or []
+                               if isinstance(t, dict) and t.get("id") and t.get("hidden")}
+            metrics = {
+                "index": "full" if full else "issues",
+                "index_sync_ms": sync_ms,
+                **{k: synced.get(k) for k in ("updated", "deleted", "unchanged", "indexed")},
+            }
+            self.issue_info = {"issue:" + key: {field: item.get(field) for field in
+                               ("project", "service", "ref", "owner", "state", "closed", "url")}
+                               for key, item in rows.items()}
+            self.catalog_partial = any(p.get("catalog_partial") for p in providers)
+            self.version, self.issues = version, issues
+            self.db_id = (db, db.stat().st_ino)
+        self.file_stamp = stamp
+        return metrics
+
+
 class ViewState:
     def __init__(
         self,
@@ -578,9 +676,16 @@ class ViewState:
         self.force_dummy = force_dummy
         self.console_progress = progress
         self.display_days = _display_days(config)
+        self.search_source = _SearchSource()
+        self.ticket_feed = ticket_feed.TicketFeeds()
+        self.todo_lock = threading.Lock()
+        self.work_board = work.WorkBoard()
         self.lock = threading.RLock()
         # ビルドは数分かかる。画面の状態更新を待たせないため、別のロックで直列化する。
         self.build_lock = threading.Lock()
+        self.flag_lock = threading.Lock()
+        self.mail_lock = threading.RLock()
+        self.build_flags = None
         # 累積は障害調査用に残し、画面には今回の実行ぶんだけを出す。
         self.lock_stats: dict[str, int] = _lock_stats()
         self.run_lock_stats: dict[str, int] = _lock_stats()
@@ -590,6 +695,10 @@ class ViewState:
         self.error: str | None = None
         self.last_run: dict[str, Any] | None = None
         self.events = EventLogger(config)
+        self.activity = activity.Activity(self.events.dir)
+        self.events.activity = self.activity
+        self.events.session_id = self.activity.session
+        self.ticket_feed.activity = self.activity
         self.tune_lock = threading.Lock()
         self.tune: dict[str, Any] = {
             "status": "idle",
@@ -628,6 +737,7 @@ class ViewState:
         self.organizer_progress: Callable[[str, str, str], None] | None = None
         self.last_summary_at = 0.0
         self.organize_wake = threading.Event()
+        self.ticket_feed.configure(self.config, disabled=self.force_dummy)
         self.refresh(
             "startup",
             progress=progress,
@@ -673,6 +783,12 @@ class ViewState:
         finally:
             self.build_lock.release()
 
+    @contextmanager
+    def _mail_guard(self, changes):
+        with self.mail_lock:
+            yield
+            self.build_flags = changes
+
     def lock_status(self) -> dict[str, Any]:
         """画面とログに出すロックの状態。画面向けは今回の実行ぶんだけを返す。"""
         return {
@@ -692,12 +808,15 @@ class ViewState:
         organize_days: int | None = None,
         preserve_summaries_on_failure: bool = False,
     ) -> dict[str, Any]:
+        if reason in ("refresh", "manual"):
+            self.ticket_feed.refresh()
         # ビルド中も、完了・スパムの操作と画面表示は止めない。
         # ビルド同士だけを直列化し、view の差し替えは最後に短くロックする。
         self.run_lock_stats = _lock_stats()
         with self._build_guard():
             recorder = RunRecorder(self.config, "build", source="dummy" if self.force_dummy else "outlook")
             mail_result_holder: dict[str, Any] = {}
+            changes = {}
             try:
                 with recorder.stage("build"):
                     view = build_view(
@@ -712,6 +831,7 @@ class ViewState:
                         change_baseline=self.change_baseline,
                         organize_days=organize_days,
                         mail_result_holder=mail_result_holder,
+                        mail_guard=self._mail_guard(changes),
                         preserve_summaries_on_failure=preserve_summaries_on_failure,
                     )
                 # ビルド中に利用者が完了・スパム・工数を変えている可能性がある。
@@ -719,9 +839,14 @@ class ViewState:
                 latest_state = triage.load(self.config)
                 triage.apply_state(view, latest_state, reset_summaries=False)
                 triage.apply_effort(view, latest_state, self.config)
-                with self._state_lock("refresh"):
-                    self.view = view
+                with self.mail_lock, self._state_lock("refresh"):
                     used_mail_result = mail_result_holder.get("result")
+                    self.build_flags = None
+                    if isinstance(used_mail_result, MailLoadResult):
+                        flag_sync.reconcile_observed(view, used_mail_result.messages, changes)
+                    self.activity.read_flags(self.view, view, loaded=isinstance(used_mail_result, MailLoadResult)
+                                             and not used_mail_result.is_dummy)
+                    self.view = view
                     if isinstance(used_mail_result, MailLoadResult):
                         self.last_mail_result = used_mail_result
                     self.error = None
@@ -754,6 +879,8 @@ class ViewState:
                     self._save_changes_baseline(view)
                 self._log_summary_event(view)
             except Exception as exc:
+                with self.mail_lock:
+                    self.build_flags = None
                 cached = load_view(self.config)
                 with self._state_lock("refresh_error"):
                     if cached is not None:
@@ -808,7 +935,96 @@ class ViewState:
     def view_for(self, days: int | None = None) -> dict[str, Any]:
         with self._state_lock("view"):
             view = self.view
-        return filter_view(view, days or self.display_days) if view else view
+        if not view:
+            return view
+        result = filter_view(view, days or self.display_days)
+        result["archive_revision"] = mail_archive.revision(self.config)
+        try:
+            feed = self.ticket_feed.snapshot()
+            if feed:
+                base = view.get("search_revision") or search_store.revision(view)
+                result.update(base_search_revision=base, issue_search_revision=feed["issue_revision"],
+                              search_revision=ticket_source.digest(base, feed["issue_revision"]))
+            self.work_board.present(self.config, feed, view, result)
+            result["work"]["read_todos"] = not self.force_dummy and flag_sync.can_read(self.config)
+        except (sqlite3.Error, OSError):
+            result["work_error"] = "storage"
+        self.activity.snapshot(result, days or self.display_days)
+        return result
+
+    def change_flag(self, payload, days):
+        batch = payload.get("action") == "complete_batch"
+        if self.force_dummy or not self.flag_lock.acquire(blocking=batch):
+            raise ValueError("busy")
+        try:
+            with self.mail_lock:
+                statuses = self._apply_flag(payload, batch)
+            return self.view_for(days), statuses
+        finally:
+            self.flag_lock.release()
+
+    def _apply_flag(self, payload, batch):
+        # 分類の再構築は数分かかる。直近の表示と対応するメールを同時に参照する。
+        with self._state_lock("work"):
+            result, view, config = self.last_mail_result, self.view, self.config
+            feed = self.ticket_feed.snapshot()
+        if not result or result.is_dummy:
+            raise ValueError("unavailable")
+        if batch:
+            if set(payload) - {"action", "items", "days"}:
+                raise ValueError("fields")
+            started = time.monotonic()
+            rows = flag_sync.complete_many(self.work_board, config, feed,
+                                           view, result.messages, payload["items"], observed=self.build_flags)
+            elapsed = int((time.monotonic() - started) * 1000)
+            for item, fields in zip(payload["items"], rows, strict=True):
+                self.activity.record("flag", action="complete", ref=item["key"], count=len(rows),
+                                     duration_ms=elapsed, **fields)
+            return [row["status"] for row in rows]
+        result_fields = flag_sync.apply(self.work_board, config, feed, view,
+                                        result.messages, payload, observed=self.build_flags)
+        self.activity.record("flag", action=payload.get("action"), ref=payload.get("key"), **result_fields)
+        return None
+
+    def change_work(self, payload, days):
+        with self._state_lock("work"):
+            url = self.work_board.change(self.config, self.ticket_feed.snapshot(),
+                                         self.view.get("threads", []), payload)
+        return self.view_for(days), url
+
+    def inspect_work(self, payload, *, compare):
+        if self.force_dummy:
+            raise ValueError("demo")
+        with self._state_lock("work"):
+            feed = self.ticket_feed.snapshot()
+            config = self.config
+            threads = self.view.get("threads", [])
+        request = self.work_board.compare_reply if compare else self.work_board.propose
+        result = request(config, feed, threads, payload)
+        with self._state_lock("work"):
+            current = self.ticket_feed.snapshot()
+            if (self.config is not config or current.get("revision") != feed.get("revision")
+                    or current.get("connection") != feed.get("connection")):
+                raise ValueError("stale")
+        return result
+
+    def reply_comment(self, action, payload):
+        def current():
+            with self._state_lock("work"):
+                if self.force_dummy:
+                    raise ValueError("demo")
+                return self.work_board.comment_target(
+                    self.config, self.ticket_feed.snapshot(), self.view.get("threads", []), payload)
+
+        args = {k: v for k, v in payload.items() if k not in ("thread_id", "key")}
+        if action == "draft" and args.get("version") != current().version:
+            raise ValueError("changed")
+        result = self.work_board.comments.run(action, args, current)
+        if result["status"] in {"posted", "unknown"}:
+            with self.work_board.lock:
+                self.work_board.cached = None
+            self.ticket_feed.refresh()
+        return result
 
     def mark_changes_seen(self) -> None:
         """画面を開いたことを記録し、次の起動の基準を最新の view にする。
@@ -1369,7 +1585,10 @@ class ViewState:
         path = str(meta.get("config_path") or "") if explicit else None
         root = Path(str(meta.get("root") or "."))
         self.config = load_config(path, root=root)
+        self.ticket_feed.configure(self.config, disabled=self.force_dummy)
         self.events = EventLogger(self.config)
+        self.events.activity = self.activity
+        self.events.session_id = self.activity.session
         identity_after = settings.identity_diagnostics(self.config)
         missing = result.get("missing_keys") if isinstance(result.get("missing_keys"), list) else []
         unknown = config_defaults.unknown_keys_for_config(self.config)
@@ -1389,6 +1608,14 @@ class ViewState:
             },
         )
         classification_changed = classification_before != _classification_signature(self.config)
+        after = settings.settings_view(self.config)
+        # 連携先・表示・ログだけの変更ではメールも AI も再実行しない。
+        content = ("categories", "workday", "effort_models", "default_effort_model", "prompts", "identity", "ai")
+        connection_keys = ("outlook", "calendar", "count_tentative", "folder_paths", "folder_setup_done")
+        reuse = (bool(self.view) and self.last_mail_result is not None and not classification_changed
+                 and not (payload.get("ai") or {}).get("api_key")
+                 and all(before.get(k) == after.get(k) for k in content)
+                 and all(before["connection"].get(k) == after["connection"].get(k) for k in connection_keys))
         try:
             ai_available = LLMClient(self.config).enabled()
         except Exception:  # noqa: BLE001 - 設定の不備で保存を止めない
@@ -1404,7 +1631,9 @@ class ViewState:
         applied_immediately = False
         applied_view: dict[str, Any] | None = None
         apply_reason: str | None = None
-        if self.last_mail_result is not None:
+        if reuse:
+            applied_immediately = True
+        elif self.last_mail_result is not None:
             try:
                 applied_view = self._rebuild_from_mail_snapshot(
                     days,
@@ -1436,7 +1665,6 @@ class ViewState:
                         threads=self.view.get("threads") or [],
                     )
                     write_view(self.config, self.view)
-        after = settings.settings_view(self.config)
         identity = after.get("identity") if isinstance(after.get("identity"), dict) else {}
         self._log_classify_event(applied_view if applied_view is not None else self.view, identity)
         match_modes: dict[str, int] = {}
@@ -1484,20 +1712,27 @@ class ViewState:
             organize_batch=organize.get("batch"),
             organize_display=organize.get("display"),
         )
+        providers = ticket_source.settings_view(self.config)
+        service = providers["service"]
+        selected = [providers[k] for k in ticket_source.SERVICES if service in (k, "both")]
+        self.activity.record("integration_settings", service=service, enabled=flag_sync.enabled(self.config),
+                             projects=sum(len(o["project_ids"]) for o in selected),
+                             permits=sum(len(o["comment_project_ids"]) for o in selected))
         increment_usage(self.config, "settings")
         # 画面を数分待たせない。再整理は裏で始め、始められなければ自動整理に任せる。
-        started = self.start_refresh(
+        started = not reuse and self.start_refresh(
             "settings",
             summaries=classification_changed and ai_available,
             previous_view=self.view,
             preserve_summaries_on_failure=ai_available or not classification_changed,
         ) is not None
         # 間隔や表示方法の変更を、次の待ちに入れずに反映する。
-        self.organize_wake.set()
-        self.start_organizer(self.organizer_progress)
+        if not reuse or before.get("organize") != after.get("organize"):
+            self.organize_wake.set()
+            self.start_organizer(self.organizer_progress)
         return {
             "ok": True,
-            "settings": settings.settings_view(self.config),
+            "settings": after,
             "refresh_started": started,
             "restart_required": restart_required,
             "applied_immediately": applied_immediately,
@@ -1565,12 +1800,16 @@ class ViewState:
         with self.update_apply_lock:
             if self.update_apply_started_at is not None:
                 return finish({"ok": False, "error": "already_started"}, "already_started")
-            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
-                subprocess, "DETACHED_PROCESS", 0
+            flags = (
+                getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                | getattr(subprocess, "DETACHED_PROCESS", 0)
+                | CREATE_BREAKAWAY_FROM_JOB
             )
+            # パスに空白があっても cmd /c が引用符を落とさないよう、1本の文字列で渡す。
+            command = f'cmd /c ""{cmd}" --yes"'
             try:
                 subprocess.Popen(
-                    ["cmd", "/c", str(cmd), "--yes"],
+                    command,
                     cwd=str(home),
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
@@ -1593,7 +1832,7 @@ class ViewState:
             return {"ok": False, "error": "dummy_data"}
         try:
             proc = subprocess.run(
-                [sys.executable, "-m", "situation_board.outlook_worker"],
+                outlook_worker_command(),
                 input=json.dumps({"mode": "account"}, ensure_ascii=False),
                 capture_output=True,
                 text=True,
@@ -1618,9 +1857,36 @@ class ViewState:
         increment_usage(self.config, "outlook_account")
         return result
 
+    def fetch_tracker_account(self, tool: str) -> dict[str, Any]:
+        """チケット通知の照合に使う自分のユーザー名を取得する。
+
+        取得した値は応答にだけ返し、ログには残さない。
+        """
+        if tool != "redmine":
+            return {"ok": False, "error": "unsupported_tool"}
+        try:
+            login = tracker_identity.fetch_redmine_username(self.config)
+        except tracker_identity.TrackerIdentityError as exc:
+            self.events.event(
+                "tracker_account", tool="redmine", ok=False, error=exc.code
+            )
+            return {"ok": False, "error": exc.code}
+        except Exception as exc:  # noqa: BLE001 - 取得の失敗で画面を止めない
+            self.events.event(
+                "tracker_account",
+                tool="redmine",
+                ok=False,
+                error=type(exc).__name__,
+            )
+            return {"ok": False, "error": "unexpected"}
+        self.events.event("tracker_account", tool="redmine", ok=True, error=None)
+        increment_usage(self.config, "tracker_account")
+        return {"ok": True, "login": login}
+
     def stop_background(self, timeout: float = 5.0) -> None:
         """テストや終了時に、裏の更新と自動整理を止めて待つ。"""
         self.organize_stop.set()
+        self.ticket_feed.close(timeout)
         self.organize_wake.set()
         for thread in (self.organize_thread, self.refresh_thread):
             if thread is not None and thread.is_alive():
@@ -1776,9 +2042,10 @@ class ViewState:
             "enabled": bool(cfg.get("organize_enabled", True)),
             "days": days,
             "interval": number("organize_interval_seconds", 60, low=0),
-            "summary": number("organize_summary_seconds", 600, low=0),
+            "summary": number("organize_summary_seconds", 1800, low=0),
             "diff": number("organize_diff_seconds", 300, low=0),
             "batch": number("organize_batch_threads", 10, low=1, high=50),
+            "jitter": number("organize_jitter_seconds", 60, low=0, high=300),
         }
 
     def start_organizer(self, progress: Callable[[str, str, str], None] | None = None) -> bool:
@@ -1803,6 +2070,7 @@ class ViewState:
         self, settings: dict[str, Any], progress: Callable[[str, str, str], None] | None
     ) -> None:
         first = True
+        jitter_done = False
         stagnant = 0
         while not self.organize_stop.is_set():
             # 設定画面で変えた間隔と表示方法を、再起動なしで使う。
@@ -1811,10 +2079,26 @@ class ViewState:
                 if self.organize_wake.wait(60):
                     self.organize_wake.clear()
                 continue
+            if not jitter_done:
+                # 多数の端末が起動直後に同じ時刻へ集中しないよう、最初だけばらつかせる。
+                jitter_done = True
+                jitter = float(settings.get("jitter") or 0)
+                if jitter > 0:
+                    self.organize_wake.wait(random.uniform(0, jitter))
+                    self.organize_wake.clear()
+                    if self.organize_stop.is_set():
+                        break
+            remaining = llm_gate.cooldown_remaining()
+            if remaining > 0:
+                # 429 や 5xx のあとは、接続先が落ち着くまで自動整理を送らない。
+                if self.organize_wake.wait(min(remaining, 60.0)):
+                    self.organize_wake.clear()
+                continue
             meta = self.view.get("meta") if isinstance(self.view.get("meta"), dict) else {}
             digest_days = meta.get("digest_days")
             ai_cfg = self.config.get("ai") if isinstance(self.config.get("ai"), dict) else {}
-            digest_backlog = bool(ai_cfg.get("enabled")) and isinstance(digest_days, int) and digest_days < settings["days"]
+            digest_target = min(settings["days"], digest_store.KEEP_DAYS)
+            digest_backlog = bool(ai_cfg.get("enabled")) and isinstance(digest_days, int) and digest_days < digest_target
             elapsed = time.monotonic() - self.last_summary_at
             summaries = first or digest_backlog or settings["summary"] <= 0 or elapsed >= settings["summary"]
             organized_before = meta.get("organized") if isinstance(meta.get("organized"), dict) else {}
@@ -1952,6 +2236,10 @@ class ViewState:
 
         def run() -> None:
             try:
+                if auto:
+                    jitter = float(self._organize_settings().get("jitter") or 0)
+                    if jitter > 0:
+                        self.organize_stop.wait(random.uniform(0, jitter))
                 result = ai_tune.calibrate(self.config, progress=self._tune_progress)
                 with self.tune_lock:
                     self.tune.update(status="done", result=result, steps=result.get("steps") or [], error=None)
@@ -1978,6 +2266,7 @@ class Handler(BaseHTTPRequestHandler):
     state: ViewState
     web_dir: Path
     auth_token: str = ""
+    asset_nonce: str = ""
     shutdown_event: threading.Event | None = None
     heartbeat_touch: Callable[[str], None] | None = None
     heartbeat_leave: Callable[[str], None] | None = None
@@ -2014,6 +2303,21 @@ class Handler(BaseHTTPRequestHandler):
             self._json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
             return
         self._send(HTTPStatus.OK, path.read_bytes(), content_type)
+
+    def _index(self) -> None:
+        path = self.web_dir / "index.html"
+        if not path.is_file():
+            self._json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
+            return
+        nonce = self.asset_nonce or __version__
+        text = path.read_text(encoding="utf-8")
+        # 同じ版を再起動しても、ブラウザが古い JS をメモリから使わないようにする。
+        text = re.sub(
+            r'(src|href)="/([^"?]+)"',
+            lambda match: f'{match.group(1)}="/{match.group(2)}?v={nonce}"',
+            text,
+        )
+        self._send(HTTPStatus.OK, text.encode("utf-8"), "text/html; charset=utf-8")
 
     def _host_ok(self) -> bool:
         return urlparse(f"//{self.headers.get('Host') or ''}").hostname in {
@@ -2088,10 +2392,13 @@ class Handler(BaseHTTPRequestHandler):
             self._reject_unauthenticated()
             return
         if path in {"/", "/index.html"}:
-            self._asset("index.html", "text/html; charset=utf-8")
+            self._index()
             return
-        if path == "/sb.css":
-            self._asset("sb.css", "text/css; charset=utf-8")
+        if path in {"/sb.css", "/motion.css"}:
+            self._asset(path[1:], "text/css; charset=utf-8")
+            return
+        if path == "/help.js":
+            self._asset("help.js", "application/javascript; charset=utf-8")
             return
         if path == "/sb.js":
             self._asset("sb.js", "application/javascript; charset=utf-8")
@@ -2155,7 +2462,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json(HTTPStatus.OK, archive_status)
             return
         if path == "/api/search":
-            params = parse_qs(urlparse(self.path).query)
+            params = parse_qs(urlparse(self.path).query, keep_blank_values=True)
             text = (params.get("q") or [""])[0]
             raw_limit = (params.get("limit") or [None])[0]
             try:
@@ -2178,33 +2485,58 @@ class Handler(BaseHTTPRequestHandler):
                 else "relevance"
             )
             scopes = (
-                [item.strip() for item in raw_scopes.split(",") if item.strip()]
+                [item.strip().lower() for item in raw_scopes.split(",") if item.strip()]
                 if raw_scopes is not None
                 else None
             )
             fields = (
-                [item.strip() for item in raw_fields.split(",") if item.strip()]
+                [item.strip().lower() for item in raw_fields.split(",") if item.strip()]
                 if raw_fields is not None
                 else None
             )
-            # 検索は保存済みの view.json 全体を対象にする。
-            # 表示期間や非表示の絞り込みで、探せる過去のスレッドを減らさない。
-            saved_view = load_view(self.state.config)
-            view = saved_view if isinstance(saved_view, dict) else (self.state.view_for(None) or {})
+            if scopes == [] or fields == []:
+                self._json(HTTPStatus.BAD_REQUEST, {"error": "empty_selection"})
+                return
             started = time.perf_counter()
+            metrics: dict[str, Any] = {}
+            phases: dict[str, Any] = {
+                "lock_wait_ms": 0,
+                "prepare_ms": 0,
+                "index_search_ms": 0,
+                "archive_search_ms": 0,
+                "archive_mode": "skipped",
+            }
             try:
-                synced = search_store.sync_index(self.state.config, view)
-                if synced.get("state") == "error":
-                    raise RuntimeError("search index sync failed")
-                result = search_store.search(
-                    self.state.config,
-                    text,
-                    limit=limit,
-                    offset=offset,
-                    scopes=scopes,
-                    fields=fields,
-                    sort=sort,
-                )
+                source = self.state.search_source
+                lock_started = time.perf_counter()
+                with source.lock:
+                    phases["lock_wait_ms"] = int((time.perf_counter() - lock_started) * 1000)
+                    prepare_started = time.perf_counter()
+                    try:
+                        metrics = source.prepare(self.state) or {}
+                    finally:
+                        phases["prepare_ms"] = int(
+                            (time.perf_counter() - prepare_started) * 1000
+                        )
+                    issue_revision = source.issues
+                    issue_info, catalog_partial = source.issue_info, source.catalog_partial
+                    message_threads = source.message_threads
+                    hidden_keys = source.hidden
+                    index_started = time.perf_counter()
+                    try:
+                        result = search_store.search(
+                            self.state.config, text, limit=limit, offset=offset, scopes=scopes, fields=fields, sort=sort,
+                            all_keys=bool(message_threads) and (scopes is None or "mail" in scopes),
+                        )
+                    finally:
+                        phases["index_search_ms"] = int(
+                            (time.perf_counter() - index_started) * 1000
+                        )
+                # 保管庫との重複除外には全件を使い、画面に返すキーだけを制限する。
+                keys = result.get("keys") or []
+                if len(keys) > search_store.MAX_KEYS:
+                    result["keys"] = keys[:search_store.MAX_KEYS]
+                    result["keys_truncated"] = True
                 # 表示窓の外は、検索用の保管庫から足す。
                 # 索引の一致を先に、保管の一致を後に続け、索引の一致に出た
                 # メッセージは保管側から除いて、件数とページを合わせる。
@@ -2217,10 +2549,9 @@ class Handler(BaseHTTPRequestHandler):
                     page = list(result.get("results") or [])
                     archive_offset = max(0, offset - index_total)
                     archive_limit = max(0, limit - len(page))
-                    message_threads = _view_message_thread_keys(view)
-                    matched_keys = {
-                        str(key) for key in (result.get("keys") or []) if key
-                    }
+                    matched_keys = set(keys)
+                    if scopes is not None and "hidden" not in scopes:
+                        matched_keys.update(hidden_keys)
                     matched_keys.update(
                         str(hit.get("key"))
                         for hit in page
@@ -2231,17 +2562,26 @@ class Handler(BaseHTTPRequestHandler):
                         for message_id, key in message_threads.items()
                         if key in matched_keys
                     ]
+                    archive_started = time.perf_counter()
                     try:
                         archive = mail_archive.search(
                             self.state.config,
                             text,
-                            limit=max(1, archive_limit),
+                            limit=archive_limit,
+                            fields=fields,
                             offset=archive_offset,
                             sort=sort,
                             exclude_ids=exclude_ids,
                         )
+                        phases["archive_mode"] = str(archive.get("mode") or "none")
                     except Exception:  # noqa: BLE001 - 保管の失敗で検索を止めない
                         archive = {}
+                        result["partial"] = True
+                        phases["archive_mode"] = "error"
+                    finally:
+                        phases["archive_search_ms"] = int(
+                            (time.perf_counter() - archive_started) * 1000
+                        )
                     archive_total = int(archive.get("total") or 0)
                     archive_hits = list(archive.get("hits") or [])[:archive_limit]
                     for hit in archive_hits:
@@ -2259,14 +2599,26 @@ class Handler(BaseHTTPRequestHandler):
                     result["archive_total"] = archive_total
                     if archive_total and result.get("state") == "empty":
                         result["state"] = "ready"
+                if hasattr(self.state, "ticket_feed") and (scopes is None or "issue" in scopes):
+                    if issue_revision != self.state.ticket_feed.snapshot().get("issue_revision"):
+                        raise RuntimeError("visibility changed")
+                    result["issue_search_revision"] = issue_revision
+                    if catalog_partial:
+                        result["catalog_partial"] = True
+                    for hit in result.get("results", []):
+                        if hit.get("kind") == "issue":
+                            hit["issue"] = issue_info.get(hit["key"])
             except Exception as exc:  # noqa: BLE001 - 画面には JSON だけを返す
                 self.state.events.event(
                     "search",
+                    **phases,
+                    index_sync_ms=int(metrics.get("index_sync_ms") or 0),
                     query_length=len(text),
                     hits=0,
                     limit=limit,
                     offset=offset,
                     index_state="error",
+                    index_mode="error",
                     error=type(exc).__name__,
                     sort=sort,
                     duration_ms=int((time.perf_counter() - started) * 1000),
@@ -2275,6 +2627,10 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self.state.events.event(
                 "search",
+                **metrics,
+                **phases,
+                partial=bool(result.get("partial")), archive_total=result.get("archive_total", 0),
+                selected_mail=scopes is None or "mail" in scopes, selected_issue=scopes is None or "issue" in scopes,
                 query_length=len(text),
                 hits=int(result.get("total") or 0),
                 limit=limit,
@@ -2409,12 +2765,15 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/client-info":
             payload = self._read_json() or {}
+            animations = payload.get("animations_enabled")
             self.state.events.event(
                 "browser",
                 user_agent=str(payload.get("user_agent") or "")[:240],
                 fetch=bool(payload.get("fetch")),
                 promise=bool(payload.get("promise")),
                 url_search_params=bool(payload.get("url_search_params")),
+                reduced_motion=bool(payload.get("reduced_motion")),
+                animations_enabled=animations if isinstance(animations, bool) else None,
             )
             self._json(HTTPStatus.OK, {"ok": True})
             return
@@ -2433,7 +2792,15 @@ class Handler(BaseHTTPRequestHandler):
             payload = self._read_json() or {}
             name = str(payload.get("event") or "")
             # 画面から受け取るのは、件数と真偽値だけ。検索語、件名、本文、宛先は受けない。
-            if name == "search_filter":
+            if name == "activity":
+                if not self.state.activity.client(payload):
+                    self._json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "unknown_event"})
+                    return
+            elif name == "search_filter":
+                route = payload.get("route")
+                if isinstance(route, str) and route in {"search_reuse", "search_first", "search_data",
+                                                        "search_archive", "search_conditions"}:
+                    activity.observe(self.state, route)
                 panels = payload.get("panels")
                 counts: dict[str, int] = {}
                 if isinstance(panels, dict):
@@ -2502,6 +2869,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/logs/bundle":
             try:
+                activity.observe(self.state, "export")
                 result = bundle_logs(self.state.config)
                 self._json(HTTPStatus.OK, result)
             except Exception as exc:  # noqa: BLE001
@@ -2526,6 +2894,129 @@ class Handler(BaseHTTPRequestHandler):
             elif result.get("error") == "unsupported_platform":
                 status = HTTPStatus.NOT_IMPLEMENTED
             elif result.get("error") == "dummy_data":
+                status = HTTPStatus.BAD_REQUEST
+            else:
+                status = HTTPStatus.BAD_GATEWAY
+            self._json(status, result)
+            return
+        if path in {"/api/work/comment/draft", "/api/work/comment/review", "/api/work/comment/send"}:
+            payload = self._read_json()
+            if not payload or self.headers.get_content_type() != "application/json":
+                self._json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "bad_request"})
+                return
+            try:
+                result = self.state.reply_comment(path.rsplit("/", 1)[1], payload)
+                activity.observe(self.state, "comment", action=path.rsplit("/", 1)[1], status=result.get("status"),
+                                 ai=result.get("ai"), matches=len(result.get("matches") or []),
+                                 count=len(result["covered"]) if "covered" in result else None)
+            except (ticket_source.TicketError, OSError, sqlite3.Error, AttributeError, KeyError, TypeError, ValueError):
+                activity.observe(self.state, "comment", action=path.rsplit("/", 1)[1], status="rejected")
+                self._json(HTTPStatus.CONFLICT, {"ok": False, "error": "comment_unavailable"})
+                return
+            self._json(HTTPStatus.OK, {"ok": True, "result": result})
+            return
+        if path in {"/api/work/proposal", "/api/work/compare"}:
+            payload = self._read_json()
+            if not isinstance(payload, dict):
+                self._json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "bad_request"})
+                return
+            try:
+                result = self.state.inspect_work(payload, compare=path.endswith("/compare"))
+                activity.observe(self.state, path.rsplit("/", 1)[1], action=payload.get("mode"), status="ok",
+                                 complete=result.get("complete"), semantic=result.get("semantic"), count=result.get("count"),
+                                 ai=result.get("ai"), blocked=result.get("blocked"), matches=len(result.get("matches") or []),
+                                 duplicates=len(result.get("duplicates") or []))
+            except (ticket_source.TicketError, OSError, sqlite3.Error, AttributeError, KeyError, TypeError, ValueError):
+                activity.observe(self.state, path.rsplit("/", 1)[1], status="rejected")
+                self._json(HTTPStatus.CONFLICT, {"ok": False, "error": "work_unavailable"})
+                return
+            self._json(HTTPStatus.OK, {"ok": True, "result": result})
+            return
+        if path == "/api/work/recheck":
+            if not isinstance(self._read_json(), dict) or not self.state.ticket_feed.snapshot().get("projects"):
+                self._json(HTTPStatus.CONFLICT, {"ok": False, "error": "ticket_disabled"})
+                return
+            self.state.ticket_feed.refresh()
+            self._json(HTTPStatus.ACCEPTED, {"ok": True})
+            return
+        if path == "/api/work/todos":
+            if (self._read_json() != {} or self.headers.get_content_type() != "application/json"
+                    or self.state.force_dummy or not flag_sync.can_read(self.state.config)
+                    or not self.state.todo_lock.acquire(blocking=False)):
+                self._json(HTTPStatus.CONFLICT, {"status": "failed"})
+                return
+            started = time.monotonic()
+            try:
+                result = flag_sync.todo_view()
+                activity.observe(self.state, "todo_view", status=result["status"], count=result.get("count"),
+                                 reason=result.get("reason"), duration_ms=int((time.monotonic() - started) * 1000))
+                self._json(HTTPStatus.OK, result)
+            finally:
+                self.state.todo_lock.release()
+            return
+        if path in {"/api/work/flag", "/api/settings/flag-probe"}:
+            payload = self._read_json()
+            if not isinstance(payload, dict) or self.headers.get_content_type() != "application/json" or self.state.force_dummy:
+                self._json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "bad_request"})
+                return
+            if path == "/api/settings/flag-probe":
+                probe = flag_sync.run({"mode": "probe"})
+                activity.observe(self.state, "probe", status=probe.get("status"), reason=probe.get("reason"))
+                self._json(HTTPStatus.OK, probe)
+                return
+            try:
+                view, statuses = self.state.change_flag(payload, self._payload_days(payload))
+            except (OSError, sqlite3.Error, ValueError, KeyError, TypeError) as exc:
+                activity.observe(self.state, "flag", action=payload.get("action"), ref=payload.get("key"),
+                                 status="rejected", reason=str(exc) if isinstance(exc, ValueError) else "storage")
+                self._json(HTTPStatus.CONFLICT, {"ok": False, "error": "flag_unavailable"})
+                return
+            self._json(HTTPStatus.OK, {"ok": True, "view": view, "statuses": statuses})
+            return
+        if path == "/api/work":
+            payload = self._read_json()
+            if not isinstance(payload, dict):
+                self._json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "bad_request"})
+                return
+            try:
+                view, url = self.state.change_work(payload, self._payload_days(payload))
+                activity.observe(self.state, "work", status="ok", action=payload.get("action"))
+            except (TypeError, ValueError):
+                activity.observe(self.state, "work", status="rejected", action=payload.get("action"))
+                self._json(HTTPStatus.CONFLICT, {"ok": False, "error": "work_target"})
+                return
+            except (OSError, sqlite3.Error):
+                activity.observe(self.state, "work", status="failed", action=payload.get("action"), reason="storage")
+                self._json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": "storage"})
+                return
+            self._json(HTTPStatus.OK, {"ok": True, "view": view, "url": url})
+            return
+        if path == "/api/settings/tickets":
+            payload = self._read_json()
+            if not isinstance(payload, dict) or self.state.force_dummy:
+                self._json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "ticket_disabled"})
+                return
+            started = time.monotonic()
+            result = ticket_source.inspect_connection(self.state.config, payload)
+            projects = result.get("projects") or []
+            activity.observe(self.state, "ticket_check", action=payload.get("action"), service=payload.get("service"),
+                             duration_ms=int((time.monotonic() - started) * 1000),
+                             status="ok" if result.get("ok") else "failed", projects=len(projects),
+                             failed=sum(p.get("status") not in (None, "ok", "empty") for p in projects),
+                             empty=sum(p.get("status") == "empty" for p in projects))
+            self._json(HTTPStatus.OK if result["ok"] else HTTPStatus.BAD_REQUEST, result)
+            return
+        if path == "/api/settings/tracker-account":
+            payload = self._read_json()
+            if payload is None:
+                self._json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "bad_request"})
+                return
+            result = self.state.fetch_tracker_account(
+                str(payload.get("tool") or "redmine")
+            )
+            if result.get("ok"):
+                status = HTTPStatus.OK
+            elif result.get("error") in {"unsupported_tool", "not_configured"}:
                 status = HTTPStatus.BAD_REQUEST
             else:
                 status = HTTPStatus.BAD_GATEWAY
@@ -2934,6 +3425,20 @@ def _doctor_airgap_details(result: dict[str, Any]) -> dict[str, Any]:
     return {"checks": checks, "failed": failed}
 
 
+def warm_search_state(state: Any) -> None:
+    """起動後に検索索引と短い語の補助索引を準備する。失敗しても起動を止めない。"""
+    try:
+        source = state.search_source
+        with source.lock:
+            source.prepare(state)
+    except Exception:  # noqa: BLE001 - ウォームアップの失敗で画面を止めない
+        pass
+    try:
+        mail_archive.warm_short_index(state.config)
+    except Exception:  # noqa: BLE001 - 補助索引は検索時のフォールバックがある
+        pass
+
+
 def _handler_type(
     base: type[Handler],
     *,
@@ -2956,6 +3461,7 @@ def _handler_type(
             "state": state,
             "web_dir": web_dir,
             "auth_token": auth_token,
+            "asset_nonce": secrets.token_urlsafe(6),
             "shutdown_event": shutdown_event,
             "heartbeat_touch": staticmethod(heartbeat_touch),
             "heartbeat_leave": staticmethod(heartbeat_leave),
@@ -3028,6 +3534,9 @@ def serve(
     chosen_port = int(port) if explicit_port else int(app_cfg.get("port") or 8765)
     web_dir = Path(__file__).resolve().parent / "web"
     ensure_logs(config)
+    # Redmine の接続設定があれば、通知の役割照合に使う自分のユーザー名を
+    # 起動時に一度だけ取得して既定として保存する。失敗しても起動は続ける。
+    tracker_identity.ensure_redmine_identity(config)
 
     print(f"SituationBoard {__version__}", flush=True)
     print("起動準備をしています。画面は準備が終わると開きます。", flush=True)
@@ -3176,12 +3685,13 @@ def serve(
     write_endpoint(endpoint, token_url, __version__)
 
     def wait_for_shutdown() -> None:
-        shutdown_event.wait()
+        _wait_with_cpu_samples(shutdown_event, state.events)
         httpd.shutdown()
 
     threading.Thread(target=wait_for_shutdown, daemon=True).start()
     if managed_window:
         threading.Thread(target=watch_heartbeat, daemon=True).start()
+    threading.Thread(target=warm_search_state, args=(state,), daemon=True).start()
     if is_windows() and not state.force_dummy:
         threading.Thread(
             target=mail_archive.backfill_loop,
@@ -3263,6 +3773,7 @@ def serve(
             "normal",
             {"uptime_s": int(time.monotonic() - started_at)},
         )
+        activity.observe(state, "stop")
         httpd.server_close()
         clear_endpoint(endpoint)
         lock.release()

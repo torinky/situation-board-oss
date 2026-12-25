@@ -2,8 +2,8 @@
 status: active
 type: reference
 owner: torinky
-updated: 2026-11-12
-applies_to: v0.1.1
+updated: 2026-12-23
+applies_to: next
 supersedes: []
 superseded_by: null
 ---
@@ -35,6 +35,7 @@ python3 run.py
 |---|---|
 | `doctor` | 環境確認を表示する。`--json` で JSON を出す |
 | `build` | 表示用データ（`view.json`）を作る。`--dummy` で fixture を使う |
+| `build --no-write` | 表示用データを保存せず、描画の結果だけを確認する |
 | `serve` | ローカル画面を起動する。`--port`、`--no-browser` を受ける |
 | `demo` | fixture で画面を起動する。`--port`、`--no-browser` を受ける |
 | `logs` | ログの一覧を出す。`--bundle` で持ち帰り zip を作る |
@@ -94,7 +95,7 @@ Windows のビルドはエアギャップ外で行う。
 | `setup.cmd` | 利用者が実行する導入の入口 |
 | `install.cmd` | `setup.cmd` から呼ばれる入口 |
 | `launcher.cmd` | 導入後にアプリを起動する |
-| `verify.cmd` | 現在の release に対して環境確認、ダミー描画、ログ作成を行う |
+| `verify.cmd` | 現在の release に対して環境確認、ダミー描画（`view.json` は書き換えない）、ログ作成を行い、入力を待たずに終了する |
 | `rollback.cmd` | 直前の release に戻す |
 
 ```bat

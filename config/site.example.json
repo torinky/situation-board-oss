@@ -21,6 +21,11 @@
   "identity": {
     "me_emails": [],
     "me_names": ["自分"],
+    "tracker_accounts": {
+      "redmine": [],
+      "gitlab": [],
+      "github": []
+    },
     "team_names": [],
     "team_emails": [],
     "customer_names": [],

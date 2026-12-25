@@ -197,6 +197,16 @@ def _counted(event: CalendarEvent, count_tentative: bool) -> bool:
     return count_tentative or not event.tentative
 
 
+def _is_place(event: CalendarEvent) -> bool:
+    """作業場所だけを示す予定。会議として数えず、次の予定にもしない。"""
+    return event.show_as == "working_elsewhere"
+
+
+def _not_a_meeting(event: dict[str, Any]) -> bool:
+    """画面の予定辞書で、会議として数えないもの。"""
+    return event.get("show_as") in {"working_elsewhere", "free"}
+
+
 def _busy(
     events: list[CalendarEvent],
     start_minutes: int,
@@ -313,7 +323,11 @@ def _summary_line(
     """予定パネルの1文。予定が無い/取れないときは作らない。"""
     if status not in {"ok", "empty"}:
         return None
-    events = [event for event in today.get("events") or [] if isinstance(event, dict)]
+    events = [
+        event
+        for event in today.get("events") or []
+        if isinstance(event, dict) and not _not_a_meeting(event)
+    ]
     timed = [event for event in events if not event.get("all_day")]
     names = [str(event.get("subject") or "") for event in timed if event.get("subject")]
     overlap: list[str] = []
@@ -374,6 +388,8 @@ def _event_view(event: CalendarEvent) -> dict[str, Any]:
         "all_day": bool(event.all_day),
         "private": private,
         "tentative": bool(event.tentative),
+        "show_as": "busy" if private else event.show_as,
+        "categories": [] if private else list(event.categories),
         "location": None if private else event.location,
         "ticket_refs": []
         if private
@@ -403,6 +419,7 @@ def _next_start(today_events: list[CalendarEvent], count_tentative: bool) -> str
         parse_dt(event.start_at)
         for event in today_events
         if not event.all_day
+        and not _is_place(event)
         and _counted(event, count_tentative)
         and parse_dt(event.start_at) is not None
     ]
@@ -434,7 +451,9 @@ def _week(
         meetings = sum(
             1
             for event in day_events
-            if not event.all_day and _counted(event, cfg["count_tentative"])
+            if not event.all_day
+            and not _is_place(event)
+            and _counted(event, cfg["count_tentative"])
         )
         free_minutes, largest_gap = _free_minutes(
             day_events,
@@ -576,7 +595,11 @@ def ai_input(current: dict[str, Any]) -> dict[str, Any]:
     if str(current.get("status")) not in {"ok", "empty"}:
         return {"status": "unavailable"}
     today = current.get("today") if isinstance(current.get("today"), dict) else {}
-    events = [event for event in today.get("events") or [] if isinstance(event, dict)]
+    events = [
+        event
+        for event in today.get("events") or []
+        if isinstance(event, dict) and not _not_a_meeting(event)
+    ]
     return {
         "status": current.get("status"),
         "date": today.get("date"),
@@ -599,7 +622,11 @@ def ai_week_input(current: dict[str, Any]) -> dict[str, Any]:
     if str(current.get("status")) not in {"ok", "empty"}:
         return {"status": "unavailable"}
     today = current.get("today") if isinstance(current.get("today"), dict) else {}
-    events = [event for event in today.get("events") or [] if isinstance(event, dict)]
+    events = [
+        event
+        for event in today.get("events") or []
+        if isinstance(event, dict) and not _not_a_meeting(event)
+    ]
     as_of = parse_dt(current.get("as_of"))
 
     def event_input(event: dict[str, Any]) -> dict[str, Any]:
@@ -628,7 +655,7 @@ def ai_week_input(current: dict[str, Any]) -> dict[str, Any]:
                 "events": [
                     event_input(event)
                     for event in day.get("events") or []
-                    if isinstance(event, dict)
+                    if isinstance(event, dict) and not _not_a_meeting(event)
                 ],
             }
         )

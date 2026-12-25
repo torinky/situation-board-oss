@@ -14,19 +14,22 @@ from __future__ import annotations
 import json
 import os
 import subprocess
-import sys
 import tempfile
 import threading
+import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from . import calendar_links, outlook_diag
-from .config import app_data_dir, is_windows, repo_root, source_config
+from . import calendar_links, outlook_diag, tracker_identity
+from .config import app_data_dir, is_windows, outlook_worker_command, repo_root, source_config
 from .models import (
     CalendarEvent,
     CalendarLoadResult,
     MailLoadResult,
     MailMessage,
+    calendar_categories,
+    calendar_show_as,
     iso_or_none,
     now_local,
     to_iso,
@@ -35,7 +38,37 @@ from .models import (
 
 # Outlook COM の取得と検索用の保管を同時に走らせない。
 # 同じ Outlook に2つのワーカーが触ると、待ち時間とタイムアウトが増える。
-_WORKER_LOCK = threading.Lock()
+_WORKER_LOCK = threading.RLock()
+_ARCHIVE_YIELD: Path | None = None
+
+
+def _yield_archive() -> None:
+    """次の項目の前で保管を区切る。進行中の COM 呼び出しは中断しない。"""
+    marker = _ARCHIVE_YIELD
+    if marker is not None:
+        try:
+            marker.touch()
+        except OSError:
+            pass  # 終了済みなら一時ディレクトリも消えている。
+
+
+
+@contextmanager
+def display_workers(config: dict[str, Any], *, paired: bool):
+    """両方を実際に読むときだけ、メールと予定の間に保管を挟まない。"""
+    mail = source_config(config, "outlook")
+    calendar = source_config(config, "outlook_calendar")
+    if (
+        not paired or not is_windows() or not mail.get("enabled", True)
+        or not calendar.get("enabled") or mail.get("mode") == "dummy"
+        or calendar.get("mode") == "dummy"
+    ):
+        yield None
+        return
+    started = time.perf_counter()
+    _yield_archive()
+    with _WORKER_LOCK:
+        yield int((time.perf_counter() - started) * 1000)
 
 
 class SourceError(RuntimeError):
@@ -119,6 +152,7 @@ def _dummy_message(raw: dict[str, Any]) -> MailMessage:
         else None,
         is_from_me=bool(raw.get("is_from_me")),
         due_hint=raw.get("due_hint") if isinstance(raw.get("due_hint"), str) else None,
+        task_flag=str(raw.get("task_flag") or "unknown"),
         internet_message_id_hash=raw.get("internet_message_id_hash")
         if isinstance(raw.get("internet_message_id_hash"), str)
         else None,
@@ -135,6 +169,15 @@ def _dummy_message(raw: dict[str, Any]) -> MailMessage:
         auto_submitted=bool(raw.get("auto_submitted")),
         precedence_bulk=bool(raw.get("precedence_bulk")),
         forwarded=bool(raw.get("forwarded")),
+        notice_source=raw.get("notice_source")
+        if isinstance(raw.get("notice_source"), str)
+        else None,
+        notice_role=raw.get("notice_role")
+        if isinstance(raw.get("notice_role"), str)
+        else None,
+        notice_reason=raw.get("notice_reason")
+        if isinstance(raw.get("notice_reason"), str)
+        else None,
         last_modified_at=raw.get("last_modified_at")
         if isinstance(raw.get("last_modified_at"), str)
         else None,
@@ -283,6 +326,15 @@ def _folder_roles(config: dict[str, Any]) -> list[str]:
     return roles
 
 
+def _tracker_accounts(config: dict[str, Any]) -> dict[str, list[str]]:
+    """通知の役割照合に使うユーザー名だけを、ワーカーへ渡す形にする。
+
+    値は標準出力の引数にだけ渡し、ログ、キャッシュ、持ち帰り zip には残さない。
+    Redmine のユーザー名が未設定なら、自分のメールアドレスから候補を作る。
+    """
+    return tracker_identity.tracker_accounts(config)
+
+
 def _worker_payload(config: dict[str, Any], *, overlap_days: int | None = None) -> dict[str, Any]:
     cfg = source_config(config, "outlook")
     days = overlap_days if overlap_days is not None else cfg.get("overlap_days", 7)
@@ -335,6 +387,7 @@ def _worker_payload(config: dict[str, Any], *, overlap_days: int | None = None) 
             for value in (config.get("identity") or {}).get("me_names") or []
             if str(value).strip()
         ],
+        "tracker_accounts": _tracker_accounts(config),
         "exclude_sensitivity": [
             int(value)
             for value in cfg.get("exclude_sensitivity", [2, 3])
@@ -411,6 +464,7 @@ def _save_collect_cursor(
 
 
 _PROGRESS_KEYS = {
+    "folder_index", "item_offset", "total_folders", "cycle",
     "stage",
     "folder",
     "phase",
@@ -510,6 +564,31 @@ def _read_progress(path: Path) -> dict[str, Any] | None:
     return {"events": len(records), "last": records[-1]}
 
 
+def worker_cpu_fields(result: dict[str, Any]) -> dict[str, int]:
+    value = result.get("worker_cpu_ms")
+    return {"worker_cpu_ms": value} if type(value) is int and 0 <= value < 10**10 else {}
+
+
+@contextmanager
+def _worker_slot(payload: dict[str, Any]):
+    # 表示用のメール・予定取得の直後に、保管が待ち行列から割り込むのを防ぐ。
+    global _ARCHIVE_YIELD
+    archive = payload.get("mode") == "archive"
+    if not archive:
+        _yield_archive()
+    if not _WORKER_LOCK.acquire(blocking=not archive):
+        raise SourceError("busy")
+    try:
+        if archive:
+            _ARCHIVE_YIELD = Path(payload["progress_path"]).with_name("yield")
+            payload["yield_path"] = str(_ARCHIVE_YIELD)
+        yield
+    finally:
+        if archive:
+            _ARCHIVE_YIELD = None
+        _WORKER_LOCK.release()
+
+
 def _run_worker(
     payload: dict[str, Any],
     *,
@@ -522,14 +601,14 @@ def _run_worker(
     stdout と stderr はパイプではなく一時ファイルへ書く。
     進捗もファイルへ書かせ、時間切れでも最後の段階と件数を読めるようにする。
     """
-    cmd = command or [sys.executable, "-m", "situation_board.outlook_worker"]
+    cmd = command or outlook_worker_command()
     with tempfile.TemporaryDirectory(prefix="situation-board-outlook-") as tmp:
         out_path = Path(tmp) / "stdout.json"
         err_path = Path(tmp) / "stderr.txt"
         progress_path = Path(tmp) / "progress.jsonl"
         payload = {**payload, "progress_path": str(progress_path)}
         try:
-            with _WORKER_LOCK:
+            with _worker_slot(payload):
                 with out_path.open("wb") as out_file, err_path.open("wb") as err_file:
                     proc = subprocess.run(
                         cmd,
@@ -592,7 +671,10 @@ def list_folders(config: dict[str, Any]) -> list[dict[str, str]]:
 def load_live(config: dict[str, Any], *, overlap_days: int | None = None) -> MailLoadResult:
     if not is_windows():
         raise SourceError("unsupported_platform", "Outlook COM は Windows だけで動く")
+    from . import mail_cache
     payload = _worker_payload(config, overlap_days=overlap_days)
+    if mail_cache.cache_path(config).is_file():
+        payload["flag_delta"] = True
     if "all" in payload.get("folders", []):
         cursor = _load_collect_cursor(config)
         payload["folder_offset"] = cursor.get("offset", 0)
@@ -631,6 +713,7 @@ def load_live(config: dict[str, Any], *, overlap_days: int | None = None) -> Mai
     diagnostics = result.get("diagnostics")
     audit = result.get("audit")
     log_payload: dict[str, Any] = {
+        **worker_cpu_fields(result),
         "as_of": result.get("as_of"),
         "message_count": len(result.get("messages") or []),
     }
@@ -676,6 +759,7 @@ def load_live(config: dict[str, Any], *, overlap_days: int | None = None) -> Mai
                 ),
                 is_from_me=bool(raw.get("is_from_me")),
                 due_hint=raw.get("due_hint") if isinstance(raw.get("due_hint"), str) else None,
+                task_flag=str(raw.get("task_flag") or "unknown"),
                 internet_message_id_hash=(
                     raw.get("internet_message_id_hash")
                     if isinstance(raw.get("internet_message_id_hash"), str)
@@ -704,6 +788,15 @@ def load_live(config: dict[str, Any], *, overlap_days: int | None = None) -> Mai
                 auto_submitted=bool(raw.get("auto_submitted")),
                 precedence_bulk=bool(raw.get("precedence_bulk")),
                 forwarded=bool(raw.get("forwarded")),
+                notice_source=(
+                    raw.get("notice_source") if isinstance(raw.get("notice_source"), str) else None
+                ),
+                notice_role=(
+                    raw.get("notice_role") if isinstance(raw.get("notice_role"), str) else None
+                ),
+                notice_reason=(
+                    raw.get("notice_reason") if isinstance(raw.get("notice_reason"), str) else None
+                ),
                 last_modified_at=(
                     raw.get("last_modified_at") if isinstance(raw.get("last_modified_at"), str) else None
                 ),
@@ -720,6 +813,7 @@ def load_live(config: dict[str, Any], *, overlap_days: int | None = None) -> Mai
         is_dummy=False,
         detail="outlook com",
         audit=audit if isinstance(audit, dict) else None,
+        flag_changes=result["flag_changes"] if isinstance(result.get("flag_changes"), list) else [],
     )
 
 
@@ -767,6 +861,8 @@ def _calendar_dummy(config: dict[str, Any], as_of: str) -> CalendarLoadResult:
                 all_day=bool(raw.get("all_day")),
                 private=private,
                 tentative=bool(raw.get("tentative")),
+                show_as=calendar_show_as(raw.get("show_as"), bool(raw.get("tentative"))),
+                categories=[] if private else calendar_categories(raw.get("categories")),
                 location=raw.get("location") if isinstance(raw.get("location"), str) else None,
                 ticket_refs=calendar_links.clean_ticket_refs(
                     raw.get("ticket_refs"), subject, private
@@ -817,6 +913,7 @@ def load_calendar(
         config,
         "calendar",
         {
+            **worker_cpu_fields(result),
             "as_of": result.get("as_of"),
             "event_count": len(result.get("events") or []),
             "private_count": int(result.get("private_count") or 0),
@@ -841,6 +938,8 @@ def load_calendar(
                 all_day=bool(raw.get("all_day")),
                 private=private,
                 tentative=bool(raw.get("tentative")),
+                show_as=calendar_show_as(raw.get("show_as"), bool(raw.get("tentative"))),
+                categories=[] if private else calendar_categories(raw.get("categories")),
                 location=raw.get("location") if isinstance(raw.get("location"), str) else None,
                 ticket_refs=calendar_links.clean_ticket_refs(
                     raw.get("ticket_refs"), subject, private

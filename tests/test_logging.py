@@ -73,10 +73,13 @@ class LoggingTest(unittest.TestCase):
                     "quality": {"threads": 3, "messages": 5, "act_ratio": 0.33},
                     "ai": {
                         "calls": 2,
-                        "logical_calls": 1,
+                        "logical_calls": 2,
+                        "cache_hits": 1,
                         "attempts": 2,
-                        "success": 1,
-                        "tasks": {"daily": {"logical_calls": 1, "attempts": 2, "success": 1, "failure": 0}},
+                        "success": 2,
+                        "tasks": {
+                            "daily": {"logical_calls": 2, "attempts": 2, "success": 2, "failure": 0, "cache_hits": 1}
+                        },
                     },
                     "features": {"ai_enabled": True, "ai_used": False, "ai_fallback": True},
                     "stages": {"thread": 2, "total": 7},
@@ -100,6 +103,7 @@ class LoggingTest(unittest.TestCase):
         self.assertFalse(result["privacy"]["content_logged"])
         last = json.loads((Path(self.config["logging"]["dir"]) / "last-run.json").read_text(encoding="utf-8"))
         self.assertEqual(last["quality"]["threads"], 3)
+        self.assertEqual(last["ai"]["tasks"]["daily"]["cache_hits"], 1)
         self.assertNotIn("subject", last)
         self.assertNotIn("excerpt", last)
 

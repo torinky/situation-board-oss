@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import time
 from copy import deepcopy
-from datetime import timedelta
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Callable
 
@@ -18,6 +18,7 @@ from . import calendar_cache, change_baseline as baseline_store, digest_store, m
 from .categories import category_defs
 from .classify import build_threads, counts_of
 from .config import app_data_dir
+from .work import describe as describe_work
 from .digest import build_brief, build_weekly
 from .llm import LLMClient
 from .llm_tasks import (
@@ -31,8 +32,8 @@ from .llm_tasks import (
     weekly_summary,
 )
 from .metrics import feature_flags, quality
-from .models import MailLoadResult, Thread, now_local, parse_dt, to_iso
-from .sources import load_dummy_view, load_mail
+from .models import MailLoadResult, Thread, calendar_start, now_local, parse_dt, thread_time, to_iso
+from .sources import display_workers, load_dummy_view, load_mail
 from .split import build_splits
 from .view_range import RANGE_OPTIONS
 
@@ -112,6 +113,21 @@ def _ai_status(client: LLMClient, used: bool) -> str:
     return "na"
 
 
+def _merge_mail_cache(config: dict[str, Any], result: MailLoadResult, days: int) -> bool:
+    """取得結果を併合する。前回の断面を表示するときだけ True を返す。"""
+    restored = False
+    if result.source_status == "go":
+        result.messages = mail_cache.update(config, result.messages, as_of=result.as_of, days=days,
+                                            flag_changes=result.flag_changes)
+    else:
+        saved_at, cached = mail_cache.load_snapshot(config, days=days)
+        result.messages = cached
+        restored = bool(cached and saved_at)
+        result.as_of = saved_at if restored else None
+    result.period_start, result.period_end = mail_cache.span(result.messages, result.as_of or "")
+    return restored
+
+
 def build_view(
     config: dict[str, Any],
     *,
@@ -128,6 +144,7 @@ def build_view(
     mail_result: MailLoadResult | None = None,
     reuse_calendar: bool = False,
     mail_result_holder: dict[str, Any] | None = None,
+    mail_guard=None,
     preserve_summaries: bool = False,
     preserve_summaries_on_failure: bool = False,
 ) -> dict[str, Any]:
@@ -143,56 +160,38 @@ def build_view(
     generated = to_iso(now_local())
     report("load", "メールを読み込み中")
     calendar_data: dict[str, Any] = {}
-    with _stage(stages, "load"):
-        cache_days = _cache_days(config)
+    cache_days = _cache_days(config)
+    paired = not force_dummy and mail_result is None and not reuse_calendar
+    with _stage(stages, "load"), (mail_guard or nullcontext()), display_workers(config, paired=paired) as wait_ms:
+        if wait_ms is not None:
+            stages["load_wait"] = wait_ms
         cached_used = False
         if mail_result is not None:
             # 保存時の作り直しでは、最後に成功した断面を使い、Outlook を読み直さない。
             result = mail_result
             cached_used = bool(result.source_status != "go" and result.messages)
         else:
-            result = load_mail(config, force_dummy=force_dummy, overlap_days=organize_days)
+            with _stage(stages, "load_mail"):
+                result = load_mail(config, force_dummy=force_dummy, overlap_days=organize_days)
             if not result.is_dummy:
-                if result.source_status == "go":
-                    result.messages = mail_cache.update(
-                        config,
-                        result.messages,
-                        as_of=result.as_of,
-                        days=cache_days,
-                    )
-                else:
-                    # 取得に失敗しても、前回の実メールを as of 付きで出す。
-                    saved_at = mail_cache.cache_saved_at(config)
-                    cached = mail_cache.load_messages(
-                        config,
-                        as_of=saved_at or result.as_of,
-                        days=cache_days,
-                    )
-                    if cached and saved_at:
-                        result.messages = cached
-                        result.as_of = saved_at
-                        cached_used = True
-                    else:
-                        # 前回が無いときに fixture を出すと、実メールと誤解される。
-                        result.messages = []
-                        result.as_of = None  # type: ignore[assignment]
-                start, end = mail_cache.span(result.messages, result.as_of or "")
-                result.period_start, result.period_end = start, end
+                with _stage(stages, "load_mail_cache"):
+                    cached_used = _merge_mail_cache(config, result, cache_days)
         if mail_result_holder is not None:
             mail_result_holder["result"] = result
         # 予定は読むだけで、作成も変更もしない。
         # 取得に失敗しても、前回の予定と as of を残す。
         try:
-            if reuse_calendar:
-                # 保存時の作り直しでは、保存済みの予定だけを使う。
-                calendar_data = calendar_cache.load(config)
-            else:
-                calendar_data = calendar_cache.refresh(config, force_dummy=force_dummy)
+            with _stage(stages, "load_calendar"):
+                if reuse_calendar:
+                    calendar_data = calendar_cache.load(config)
+                else:
+                    calendar_data = calendar_cache.refresh(config, force_dummy=force_dummy)
         except Exception:  # noqa: BLE001 - 予定の失敗でメールの表示を止めない
             calendar_data = {}
     report("load", f"{len(result.messages)}通", "done")
     report("thread", "スレッドを組み立て中")
     triage_state = triage.load(config)
+    thread_cpu = time.thread_time_ns()
     with _stage(stages, "thread"):
         threads = build_threads(
             result.messages,
@@ -206,6 +205,7 @@ def build_view(
                 deepcopy(change_baseline), triage.thread_aliases(triage_state)
             ),
         )
+    stages["thread_cpu_ms"] = (time.thread_time_ns() - thread_cpu) // 1_000_000
     report("thread", f"{len(threads)}スレッド", "done")
     counts = counts_of(threads, config)
 
@@ -708,7 +708,7 @@ def build_view(
         "weekly": weekly,
         "counts": counts,
         "categories": category_defs(config),
-        "threads": [t.to_view() for t in threads],
+        "threads": [{**t.to_view(), "task_flags": describe_work(t)} for t in threads],
         "splits": splits,
         "cases": [],
         "actions": [],
@@ -799,7 +799,7 @@ def build_view(
 
 
 def _scope_label(days: int) -> str:
-    return {1: "今日", 3: "3日", 7: "今週", 14: "14日", 30: "30日"}.get(days, f"{days}日")
+    return "今日" if days == 1 else f"{days}日"
 
 
 def _prompt_versions(client: LLMClient) -> dict[str, str]:
@@ -841,6 +841,8 @@ def _daily_digest(
         return {
             "date": day,
             "generated_at": generated,
+            "source": "rule",
+            "prompt_version": client.prompt_version("daily"),
             "status": "fallback",
             "headline": "この日はメール上の動きがない。",
             "activity": [],
@@ -884,6 +886,8 @@ def _update_daily_digests(
     store = digest_store.load(config)
     today = digest_store.day_key(end) or digest_store.day_key(generated)
     version = client.prompt_version("daily")
+    # 保持日数より前の不足日を数えると、作っては削除する繰り返しになる。
+    window = min(max(1, int(days)), digest_store.KEEP_DAYS)
     if today:
         current = _daily_digest(client, threads, config, today, generated, state, schedule=schedule)
         old = (store.get("days") or {}).get(today) if isinstance(store.get("days"), dict) else None
@@ -895,13 +899,13 @@ def _update_daily_digests(
         ):
             current = old
         digest_store.put_day(store, today, current)
-    missing = digest_store.missing_key(store, end or generated, days, prompt_version=version)
+    missing = digest_store.missing_key(store, end or generated, window, prompt_version=version)
     if missing and missing != today:
         digest_store.put_day(
             store, missing, _daily_digest(client, threads, config, missing, generated, state)
         )
     digest_store.save(config, store)
-    return digest_store.current_week(store, end or generated, days, prompt_version=version)
+    return digest_store.current_week(store, end or generated, window, prompt_version=version)
 
 
 def _cfg_days(config: dict[str, Any]) -> int:
@@ -922,13 +926,11 @@ def _recent_threads(threads: list[Thread], end: str, days: int) -> list[Thread]:
     end_dt = parse_dt(end)
     if end_dt is None:
         return threads
-    cutoff = end_dt - timedelta(days=max(1, days))
+    cutoff = calendar_start(end_dt, days)
     out: list[Thread] = []
     for thread in threads:
-        when = parse_dt(thread.last_at)
-        if when is None and thread.elapsed_days is not None:
-            when = end_dt - timedelta(days=max(0, thread.elapsed_days))
-        if when is None or when >= cutoff:
+        when = thread_time(thread.last_at, thread.elapsed_days, end_dt)
+        if when is None or cutoff <= when <= end_dt:
             out.append(thread)
     return out
 
@@ -964,8 +966,21 @@ class _stage:
 def write_view(config: dict[str, Any], view: dict[str, Any]) -> Path:
     data_dir = app_data_dir(config)
     data_dir.mkdir(parents=True, exist_ok=True)
+    from .search import revision
+    from tempfile import NamedTemporaryFile
+
     path = data_dir / "view.json"
-    path.write_text(json.dumps(view, ensure_ascii=False, indent=2), encoding="utf-8")
+    view["search_revision"] = revision(view)
+    content = json.dumps(view, ensure_ascii=False, indent=2)
+    # 書き込み途中の断面を検索へ渡さない。
+    stream = NamedTemporaryFile(dir=data_dir, delete=False, suffix=".tmp", mode="w", encoding="utf-8")
+    temp = Path(stream.name)
+    try:
+        with stream:
+            stream.write(content)
+        temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)
     return path
 
 

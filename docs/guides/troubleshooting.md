@@ -2,8 +2,8 @@
 status: active
 type: guide
 owner: torinky
-updated: 2026-12-08
-applies_to: v0.1.53
+updated: 2026-12-23
+applies_to: next
 supersedes: []
 superseded_by: null
 ---
@@ -38,7 +38,7 @@ superseded_by: null
 | `EDGEAI_HOME` を設定したのに standalone が動かない | `runtime.json`、`launcher.cmd` | standalone も `%EDGEAI_HOME%` を使う。`runtime.json` の `python` と `launcher.cmd` の `%EDGEAI_HOME%` を確認する |
 | client-setup を後から入れた | `%LOCALAPPDATA%\EdgeAI\bin\python` | Python は同じ場所の1つだけになる。`verify.cmd` で `win32com` と Outlook の1件読みを確認する |
 | 既存の EdgeAI Python で `win32com` を読めない | `%LOCALAPPDATA%\EdgeAI\bin\python` | client-setup を修復する。standalone を入れ直すなら `setup.cmd --force` を使う |
-| `同じ版をもう一度入れたい` | `releases\<版数>` | `setup.cmd` をそのまま再実行する。複写は飛ばし、設定案内だけを行う。複写し直すなら `--force` |
+| `同じ版をもう一度入れたい` | `releases\<版数>` | `setup.cmd` をそのまま再実行する。本体は再利用し、起動・更新ツールを入れ替える。複写し直すなら `--force` |
 | `configure.cmd` で `先に setup.cmd を実行してください` と出る | `site\config.json`、`configure.cmd` の版 | 版を上げて `setup.cmd` を再実行する。設定は `%LOCALAPPDATA%\SituationBoard\site\config.json` にある |
 | `rollback.cmd` で `release がありません` と出る | `current.txt`、`releases`、`rollback.cmd` の版 | 版を上げて `setup.cmd` を再実行し、`rollback.cmd` を更新する |
 | `release が見つかりません` | `current.txt`、`releases` | `setup.cmd` をやり直す。`current.txt` を手で壊さない |
@@ -67,9 +67,9 @@ superseded_by: null
 | WEEK が「日次 n/7」のまま | `data\digests.json`、AI の接続 | 日次要約は1回の整理で最大2日分できる。AI が失敗すると増えない |
 | 環境確認で `embed NG` が出る | `ai.embed_model`、`ai.embed_path` | チャットは動く。埋め込みだけ別のモデル名かパスにする。AI Toolkit と同じく、`embed_base_url` に `/v1` を入れず `embed_path` を `/v1/embeddings` にする |
 | SPLIT を作り直したい | SPLIT パネルの `再処理` | メール取得から全体を再計算する。進捗HUDが出る |
-| 更新後に起動しない | `current.txt`、`releases` | `rollback.cmd` で直前の版に戻す |
+| 更新後に画面が戻らない | `current.txt`、`logs\lifecycle-history.jsonl` の `start` と `window` | 起動中の表示が消えたら `SituationBoard.cmd`、開かなければ `launcher.cmd` を試す。本体が 0.1.86 以降でも古い更新ツールが残ることがある。画面を閉じ、現在の版か新版の ZIP を空のフォルダーに展開し、 `setup.cmd` を一度実行する。新版を起動できない場合は `rollback.cmd` で前の版に戻せる |
 | 更新したのに前の版の画面が出る | `logs\lifecycle-history.jsonl`、`data\instance.json` | `update.cmd` は切り替えの前に古い版を止める。古い画面が残ったときは `stop.cmd` を実行し、`SituationBoard.cmd` で開き直す |
-| 画面を閉じたのにプロセスが残る | `data\instance.json`、`logs\lifecycle-history.jsonl` | `stop.cmd` を実行する。残るときは `launcher.cmd` とログを確認する |
+| 画面を閉じたのにプロセスが残る | `logs\lifecycle-history.jsonl` の `launcher_exit`、`data\instance.json` | `launcher_exit` の `cleanup_ok` と残存物の真偽値を確認する。`cleanup_ok` が `false` なら、その理由と `child_exited` を見る。`stop.cmd` を実行し、残るときは `launcher.cmd` とログを確認する |
 | 起動時にダイアログが出る | ダイアログの理由、`logs\lifecycle-history.jsonl` | `setup.cmd` を実行する。直らないときは `launcher.cmd` で詳しい状況を見る |
 | 版数が分からない | 設定画面の「このアプリについて」 | 版数を確認する。表示が `不明` のときは画面を再読み込みする |
 

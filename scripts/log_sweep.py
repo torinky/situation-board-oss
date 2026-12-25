@@ -15,6 +15,7 @@ import json
 import re
 import sys
 import zipfile
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -28,6 +29,7 @@ KNOWN_FILES = (
     "manifest.json",
     "events.jsonl",
     "airgap-history.jsonl",
+    "lifecycle-history.jsonl",
     "airgap-latest.json",
     "airgap-setup.json",
     "outlook-diagnostics.jsonl",
@@ -170,7 +172,65 @@ def _last(rows: Iterable[dict[str, Any]], name: str) -> dict[str, Any]:
     return found or {}
 
 
-def _update_signals(events: list[dict[str, Any]], airgap: list[dict[str, Any]]) -> dict[str, Any]:
+def _lifecycle_signals(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    exits = [row for row in rows if row.get("event") == "launcher_exit"]
+    last = exits[-1] if exits else {}
+    return {
+        "exits": len(exits),
+        "clean_runs": sum(1 for row in exits if row.get("cleanup_ok") is True),
+        "leftover_runs": sum(
+            1 for row in exits
+            if row.get("cleanup_ok") is False or _code(row.get("result")) == "leftover"
+        ),
+        "orphan_replaced_runs": sum(
+            1 for row in exits if row.get("orphan_replaced") is True
+        ),
+        "stale_instance_runs": sum(
+            1 for row in rows if _code(row.get("reason")) == "stale_instance"
+        ),
+        "stop_failed_runs": sum(
+            1 for row in rows if _code(row.get("reason")) == "stop_failed"
+        ),
+        "last": {
+            "result": _code(last.get("result")),
+            "reason": _code(last.get("reason")),
+            "cleanup_ok": _flag(last.get("cleanup_ok")),
+            "child_exited": _flag(last.get("child_exited")),
+            "orphan_replaced": _flag(last.get("orphan_replaced")),
+            "instance_present": _flag(last.get("instance_present")),
+            "instance_lock_present": _flag(last.get("instance_lock_present")),
+            "shutdown_request_present": _flag(last.get("shutdown_request_present")),
+            "launcher_lock_present": _flag(last.get("launcher_lock_present")),
+        }
+        if last
+        else None,
+    }
+
+
+def _restart_status(install: dict, version: str | None, lifecycle: list[dict]) -> str:
+    """更新完了直前の起動記録を照合する。後日の手動起動では成功としない。"""
+    if not version or install.get("reason") not in {"installed", "restart_failed", "restart_timeout"}:
+        return "unknown"
+    for row in reversed(lifecycle):
+        if row.get("event") != "start":
+            continue
+        try:
+            elapsed = datetime.fromisoformat(install["ts"]) - datetime.fromisoformat(row["ts"])
+        except (KeyError, ValueError, TypeError):
+            return "unknown"
+        if elapsed.total_seconds() < 0:
+            continue
+        if elapsed.total_seconds() > 300 or row.get("to_version") not in (None, version):
+            return "unknown"
+        if row.get("result") == "fail":
+            return "failed"
+        if row.get("result") == "started":
+            return "responding" if row.get("to_version") == version else "launch_only"
+        return "unknown"
+    return "unknown"
+
+
+def _update_signals(events: list[dict], airgap: list[dict], lifecycle: list[dict]) -> dict[str, Any]:
     checks = [row for row in events if row.get("event") == "update_check"]
     applies = [row for row in events if row.get("event") == "update_apply"]
     notices = [row for row in events if row.get("event") == "update_notice"]
@@ -184,6 +244,7 @@ def _update_signals(events: list[dict[str, Any]], airgap: list[dict[str, Any]]) 
     install = _last(airgap, "airgap.update")
     details = install.get("details") if isinstance(install.get("details"), dict) else {}
     return {
+        "restart": _restart_status(install, _version(details.get("to_version")), lifecycle),
         "check": {
             "runs": len(checks),
             "force": _flag(check.get("force")),
@@ -276,6 +337,7 @@ def _archive_signals(diag: list[dict[str, Any]]) -> dict[str, Any]:
             "partial": _flag(last.get("partial")),
             "folder_index": _count(last.get("folder_index")),
             "item_offset": _count(last.get("item_offset")),
+            "pending": _count(last.get("pending")),
             "total_folders": _count(last.get("total_folders")),
             "cycle": _count(last.get("cycle")),
             "duration_ms": _count(last.get("duration_ms")),
@@ -364,6 +426,29 @@ def _thread_signals(diag: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _cpu_signals(events, diag, last_run):
+    """最終セッションの観測区間と取得ごとの CPU 時間を分ける。欠測はゼロにしない。"""
+    # run_finished は処理ごとの別セッション。最後のサーバーの記録だけを基準にする。
+    session = next((row.get("session") for row in reversed(events)
+                    if row.get("event") in {"cpu_sample", "refresh_start", "browser"}
+                    and row.get("session")), None)
+    samples = [row for row in events if row.get("event") == "cpu_sample"
+               and row.get("session") == session and session
+               and type(row.get("elapsed_ms")) is int and row["elapsed_ms"] > 0
+               and type(row.get("server_cpu_ms")) is int and row["server_cpu_ms"] >= 0]
+    stages = last_run.get("stages")
+    return {
+        "samples": len(samples),
+        "elapsed_ms": sum(row["elapsed_ms"] for row in samples) if samples else None,
+        "server_cpu_ms": sum(row["server_cpu_ms"] for row in samples) if samples else None,
+        "last_thread_cpu_ms": _count(stages.get("thread_cpu_ms")) if isinstance(stages, dict) else None,
+        "last_worker_cpu_ms": {
+            mode: _count(_last(diag, mode).get("worker_cpu_ms"))
+            for mode in ("collect", "calendar", "archive_collect")
+        },
+    }
+
+
 def _runtime_signals(
     events: list[dict[str, Any]],
     airgap: list[dict[str, Any]],
@@ -374,6 +459,7 @@ def _runtime_signals(
     startup = _last(airgap, "airgap.startup")
     window = _last(airgap, "airgap.window")
     ai = _last(airgap, "airgap.ai")
+    browser = _last(events, "browser")
     client_errors = [row for row in events if row.get("event") == "client_error"]
     checks: dict[str, Any] = {}
     raw_checks = doctor.get("checks") if isinstance(doctor.get("checks"), dict) else {}
@@ -392,6 +478,7 @@ def _runtime_signals(
     counts = last_run.get("counts") if isinstance(last_run.get("counts"), dict) else {}
     ai_raw = last_run.get("ai") if isinstance(last_run.get("ai"), dict) else {}
     return {
+        "motion": {key: _flag(browser.get(key)) for key in ("reduced_motion", "animations_enabled")},
         "app_version": _version(latest.get("app_version") or startup.get("app_version")),
         "startup": {
             "result": _code(startup.get("result")),
@@ -445,7 +532,13 @@ def _candidates(signals: dict[str, Any]) -> list[dict[str, Any]]:
     install = update.get("installer") or {}
     apply = update.get("apply") or {}
     if install:
-        if install.get("result") == "ok" and apply.get("last_ok") is True:
+        restart = update.get("restart")
+        if install.get("result") == "ok" and restart != "responding":
+            add("120", "verify", "版の切り替え後に新版の応答を確認できない", {
+                "restart": restart, "installer": install,
+            })
+        elif (install.get("result") == "ok" and apply.get("last_ok") is True
+              and apply.get("last_version") == install.get("to_version")):
             add("120", "close-candidate", "画面から更新を開始し、インストーラが成功した", {
                 "apply": apply,
                 "installer": install,
@@ -460,6 +553,21 @@ def _candidates(signals: dict[str, Any]) -> list[dict[str, Any]]:
             add("124", "verify", "失敗時に戻せる版が残っている", install)
     if update.get("notice"):
         add("123", "verify", "更新の知らせの操作が記録された", update.get("notice"))
+    lifecycle = signals.get("lifecycle") or {}
+    if lifecycle.get("exits"):
+        last_exit = lifecycle.get("last") or {}
+        if lifecycle.get("leftover_runs") or last_exit.get("cleanup_ok") is False:
+            add("153", "verify", "終了時の後始末に残った子プロセスまたはファイルがある", {
+                "last": last_exit,
+                "leftover_runs": lifecycle.get("leftover_runs"),
+            })
+        elif lifecycle.get("stale_instance_runs"):
+            add("153", "verify", "古いインスタンスの記録があり、終了時の後始末の確認が必要", {
+                "stale_instance_runs": lifecycle.get("stale_instance_runs"),
+                "last": last_exit,
+            })
+        elif lifecycle.get("clean_runs") and last_exit.get("cleanup_ok") is True:
+            add("153", "close-candidate", "ランチャー終了時に残った子プロセスとファイルがない", last_exit)
     settings = signals.get("settings") or {}
     if settings.get("first_run_opened"):
         add("111", "verify", "初回起動でフォルダ設定が開いた", {
@@ -519,12 +627,15 @@ def build_digest(source: Path) -> dict[str, Any]:
         last_run = reader.json("last-run.json")
         install_state = reader.json("airgap-setup.json")
         manifest = reader.json("manifest.json")
+        lifecycle = reader.jsonl("lifecycle-history.jsonl")
         if not latest and install_state:
             latest = install_state
         signals = {
-            "update": _update_signals(events, airgap),
+            "update": _update_signals(events, airgap, lifecycle),
+            "lifecycle": _lifecycle_signals(lifecycle),
             "settings": _settings_signals(events),
             "archive": _archive_signals(diag),
+            "cpu": _cpu_signals(events, diag, last_run),
             "mail": _mail_signals(airgap),
             "threads": _thread_signals(diag),
             "runtime": _runtime_signals(events, airgap, latest, doctor, last_run),

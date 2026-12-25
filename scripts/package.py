@@ -56,6 +56,8 @@ APP_INCLUDE = [
     "fixtures/mock",
     "tests",
     "docs",
+    # 実行時の releases は除外したまま、配布文書のリンク先だけを収録する。
+    "docs/releases",
     "run.py",
     "pyproject.toml",
     "README.md",
@@ -188,6 +190,12 @@ def stage_tree(stage: Path, version: str, profile: str, runtime_dir: Path | None
         else:
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dst)
+    # --version で作る試験用の2版でも、起動したサーバと manifest の版を一致させる。
+    if version != read_version():
+        for path, key in ((app / "src/situation_board/__init__.py", "__version__"), (app / "pyproject.toml", "version")):
+            text = path.read_text(encoding="utf-8")
+            text = re.sub(rf'^{key}\s*=\s*"[^"]+"', f'{key} = "{version}"', text, count=1, flags=re.MULTILINE)
+            path.write_text(text, encoding="utf-8", newline="\n")
     for rel in ROOT_INCLUDE:
         src = ROOT / "packaging" / rel
         if not src.is_file():
@@ -258,7 +266,8 @@ def run_precheck(version: str, skip_tests: bool, skip_retrospective: bool, log) 
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=300,
+            # Windows の初回導入・更新とブラウザー操作を含む全テストは5分を超える。
+            timeout=15 * 60,
             check=False,
         )
         output = (proc.stdout or "") + (proc.stderr or "")
@@ -460,6 +469,8 @@ def verify_zip(out: Path) -> dict[str, Any]:
             python_rel = RUNTIME_DIR + "/" + str(runtime.get("python") or "bin/python/python/python.exe")
             if python_rel not in names:
                 raise SystemExit(f"runtime の Python がありません: {python_rel}")
+            if str(PurePosixPath(python_rel).with_name("pythonw.exe")) not in names:
+                raise SystemExit("runtime に pythonw.exe がありません。runtime を作り直してください。")
 
         for name in names:
             if name.startswith("/") or "\\" in name or ".." in PurePosixPath(name).parts:

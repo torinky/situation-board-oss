@@ -82,12 +82,14 @@ class LauncherTest(unittest.TestCase):
             home = Path(tmp)
             self.assertTrue(launcher.browser_enabled(home))
 
-    def test_heartbeat_is_disabled_when_app_window_is_tracked(self):
+    def test_heartbeat_is_enabled_whenever_the_window_is_managed_by_browser(self):
         with mock.patch.object(launcher, "browser_enabled", return_value=True):
             with mock.patch("situation_board.browser.find_app_browser", return_value=Path("/tmp/edge")):
-                self.assertFalse(launcher.heartbeat_managed(Path("/tmp/home")))
+                self.assertTrue(launcher.heartbeat_managed(Path("/tmp/home")))
             with mock.patch("situation_board.browser.find_app_browser", return_value=None):
                 self.assertTrue(launcher.heartbeat_managed(Path("/tmp/home")))
+        with mock.patch.object(launcher, "browser_enabled", return_value=False):
+            self.assertFalse(launcher.heartbeat_managed(Path("/tmp/home")))
 
     def test_browser_can_be_disabled(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -183,6 +185,44 @@ class LauncherTest(unittest.TestCase):
                 child.kill()
                 child.wait(timeout=5)
 
+    def test_job_allows_breakaway_for_update(self):
+        self.assertTrue(launcher.JOB_LIMIT_FLAGS & launcher.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)
+        self.assertTrue(launcher.JOB_LIMIT_FLAGS & launcher.JOB_OBJECT_LIMIT_BREAKAWAY_OK)
+
+    @unittest.skipUnless(sys.platform == "win32", "Job Object は Windows だけで使う")
+    def test_breakaway_child_survives_job_close(self):
+        job = launcher.WindowsJob()
+        if not job.active:
+            self.skipTest("Job Object を作れない環境")
+        spawn = (
+            "import subprocess,sys,time;"
+            "p=subprocess.Popen([sys.executable,'-c','import time; time.sleep(30)'],"
+            "creationflags=subprocess.CREATE_BREAKAWAY_FROM_JOB|subprocess.CREATE_NO_WINDOW);"
+            "print(p.pid, flush=True);"
+            "time.sleep(30)"
+        )
+        parent = subprocess.Popen(
+            [sys.executable, "-c", spawn],
+            stdout=subprocess.PIPE,
+            text=True,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        child_pid = None
+        try:
+            job.assign(parent)
+            child_pid = int(parent.stdout.readline().strip())
+            job.close()
+            parent.wait(timeout=10)
+            self.assertTrue(launcher.app_control.pid_alive(child_pid))
+        finally:
+            if child_pid:
+                launcher.app_control.terminate_pid(child_pid)
+            if parent.poll() is None:
+                parent.kill()
+                parent.wait(timeout=5)
+            if parent.stdout is not None:
+                parent.stdout.close()
+
     def test_wait_for_window_stops_browser_when_server_stops(self):
         class FakeProcess:
             def __init__(self, code):
@@ -255,6 +295,304 @@ class LauncherTest(unittest.TestCase):
                 code = launcher.run(home, timeout=0.2, dialog=False)
             self.assertEqual(code, 1)
             show.assert_called_once_with("current_missing", dialog=False)
+
+    def test_stop_server_terminates_child_when_app_is_not_running(self):
+        class FakeProcess:
+            pid = 4242
+
+            def __init__(self):
+                self.returncode = None
+                self.terminated = False
+
+            def poll(self):
+                return self.returncode
+
+            def wait(self, timeout=None):
+                if self.returncode is None:
+                    raise subprocess.TimeoutExpired("fake", timeout or 0)
+                return self.returncode
+
+            def terminate(self):
+                self.terminated = True
+                self.returncode = 1
+
+            def kill(self):
+                self.returncode = -9
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            data = home / "data"
+            data.mkdir()
+            lock = data / "instance.lock"
+            lock.write_bytes(b"0")
+            server = FakeProcess()
+            with mock.patch.object(
+                launcher.app_control,
+                "stop",
+                return_value={"ok": True, "result": "skip", "reason": "not_running"},
+            ):
+                ok = launcher.stop_server(home, server)
+        self.assertTrue(ok)
+        self.assertTrue(server.terminated)
+        if sys.platform == "win32":
+            self.assertFalse(lock.exists())
+
+    def test_run_cleans_up_server_when_launcher_raises(self):
+        class FakeProcess:
+            pid = 4242
+
+            def __init__(self):
+                self.returncode = None
+                self.terminated = False
+
+            def poll(self):
+                return self.returncode
+
+            def wait(self, timeout=None):
+                if self.returncode is None:
+                    raise subprocess.TimeoutExpired("fake", timeout or 0)
+                return self.returncode
+
+            def terminate(self):
+                self.terminated = True
+                self.returncode = 1
+
+            def kill(self):
+                self.returncode = -9
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / "site").mkdir()
+            (home / "site" / "config.json").write_text("{}", encoding="utf-8")
+            (home / "current.txt").write_text("0.1.52\n", encoding="utf-8")
+            app = home / "releases" / "0.1.52" / "app"
+            (app / "src").mkdir(parents=True)
+            data = home / "data"
+            data.mkdir()
+            (data / "instance.json").write_text(
+                json.dumps({"pid": 4242, "version": "0.1.52", "url": "http://127.0.0.1:1/?token=x"}),
+                encoding="utf-8",
+            )
+            (data / "instance.lock").write_bytes(b"0")
+            server = FakeProcess()
+            job = mock.Mock()
+            with (
+                mock.patch.object(launcher, "start_splash", return_value=None),
+                mock.patch.object(launcher, "WindowsJob", return_value=job),
+                mock.patch.object(launcher, "browser_enabled", return_value=True),
+                mock.patch.object(launcher, "heartbeat_managed", return_value=True),
+                mock.patch.object(
+                    launcher.app_control,
+                    "prepare",
+                    return_value={"ok": True, "result": "skip", "reason": "not_running"},
+                ),
+                mock.patch.object(
+                    launcher.app_control,
+                    "inspect",
+                    return_value={"running": False, "reason": "not_running"},
+                ),
+                mock.patch.object(launcher, "start_server", return_value=server),
+                mock.patch.object(launcher, "wait_for_endpoint", return_value="http://127.0.0.1:1/?token=x"),
+                mock.patch.object(launcher, "open_window", side_effect=RuntimeError("boom")),
+                mock.patch.object(launcher, "show_error"),
+                mock.patch.object(
+                    launcher.app_control,
+                    "stop",
+                    return_value={"ok": True, "result": "skip", "reason": "not_running"},
+                ),
+            ):
+                with self.assertRaises(RuntimeError):
+                    launcher.run(home, timeout=0.2, dialog=False)
+            self.assertTrue(server.terminated)
+            self.assertFalse((data / "instance.json").exists())
+            if sys.platform == "win32":
+                self.assertFalse((data / "instance.lock").exists())
+            rows = [
+                json.loads(line)
+                for line in (home / "logs" / "lifecycle-history.jsonl").read_text(
+                    encoding="utf-8"
+                ).splitlines()
+                if line.strip()
+            ]
+            exits = [row for row in rows if row.get("event") == "launcher_exit"]
+            self.assertEqual(len(exits), 1)
+            exit_row = exits[0]
+            self.assertEqual(exit_row["result"], "clean")
+            self.assertEqual(exit_row["reason"], "launcher_exception")
+            self.assertTrue(exit_row["cleanup_ok"])
+            self.assertTrue(exit_row["child_exited"])
+            self.assertFalse(exit_row["instance_present"])
+            self.assertFalse(exit_row["shutdown_request_present"])
+            if sys.platform == "win32":
+                self.assertFalse(exit_row["instance_lock_present"])
+                self.assertFalse(exit_row["launcher_lock_present"])
+            self.assertNotIn("http://", json.dumps(exit_row, ensure_ascii=False))
+            self.assertNotIn("token", json.dumps(exit_row, ensure_ascii=False).lower())
+
+    def test_run_records_leftover_when_child_cannot_be_stopped(self):
+        class StuckProcess:
+            pid = 4242
+
+            def __init__(self):
+                self.returncode = None
+
+            def poll(self):
+                return self.returncode
+
+            def wait(self, timeout=None):
+                return None
+
+            def terminate(self):
+                pass
+
+            def kill(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / "site").mkdir()
+            (home / "site" / "config.json").write_text("{}", encoding="utf-8")
+            (home / "current.txt").write_text("0.1.90\n", encoding="utf-8")
+            app = home / "releases" / "0.1.90" / "app"
+            (app / "src").mkdir(parents=True)
+            data = home / "data"
+            data.mkdir()
+            (data / "instance.json").write_text(
+                json.dumps({"pid": 4242, "version": "0.1.90", "url": "http://127.0.0.1:1/?token=x"}),
+                encoding="utf-8",
+            )
+            (data / "instance.lock").write_bytes(b"0")
+            server = StuckProcess()
+            with (
+                mock.patch.object(launcher, "start_splash", return_value=None),
+                mock.patch.object(launcher, "WindowsJob", return_value=mock.Mock()),
+                mock.patch.object(launcher, "browser_enabled", return_value=False),
+                mock.patch.object(launcher, "heartbeat_managed", return_value=True),
+                mock.patch.object(launcher, "show_error"),
+                mock.patch.object(launcher, "record_failure"),
+                mock.patch.object(launcher, "terminate_process"),
+                mock.patch.object(
+                    launcher.app_control,
+                    "prepare",
+                    return_value={"ok": True, "result": "skip", "reason": "not_running"},
+                ),
+                mock.patch.object(
+                    launcher.app_control,
+                    "inspect",
+                    return_value={"running": False, "reason": "not_running"},
+                ),
+                mock.patch.object(launcher, "start_server", return_value=server),
+                mock.patch.object(launcher, "wait_for_endpoint", return_value="http://127.0.0.1:1/?token=x"),
+                mock.patch.object(launcher, "stop_server", return_value=False),
+            ):
+                code = launcher.run(home, timeout=0.2, dialog=False)
+            rows = [
+                json.loads(line)
+                for line in (home / "logs" / "lifecycle-history.jsonl").read_text(
+                    encoding="utf-8"
+                ).splitlines()
+                if line.strip()
+            ]
+        self.assertEqual(code, 1)
+        exit_row = next(row for row in rows if row.get("event") == "launcher_exit")
+        self.assertEqual(exit_row["result"], "leftover")
+        self.assertEqual(exit_row["reason"], "server_stopped")
+        self.assertFalse(exit_row["cleanup_ok"])
+        self.assertFalse(exit_row["child_exited"])
+        self.assertTrue(exit_row["instance_present"])
+        self.assertTrue(exit_row["instance_lock_present"])
+
+    def test_run_replaces_unmanaged_same_version_server(self):
+        class FakeProcess:
+            pid = 5555
+
+            def __init__(self):
+                self.returncode = 0
+
+            def poll(self):
+                return self.returncode
+
+            def wait(self, timeout=None):
+                return self.returncode
+
+        running = {
+            "running": True,
+            "version": "0.1.52",
+            "url": "http://127.0.0.1:1/?token=x",
+            "reason": "running",
+        }
+        stopped = {"running": False, "reason": "not_running"}
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / "site").mkdir()
+            (home / "site" / "config.json").write_text("{}", encoding="utf-8")
+            (home / "current.txt").write_text("0.1.52\n", encoding="utf-8")
+            app = home / "releases" / "0.1.52" / "app"
+            (app / "src").mkdir(parents=True)
+            (home / "data").mkdir()
+            server = FakeProcess()
+
+            def fake_stop_server(_home, child):
+                child.returncode = 0
+                return True
+
+            with (
+                mock.patch.object(launcher, "start_splash", return_value=None),
+                mock.patch.object(launcher, "WindowsJob", return_value=mock.Mock()),
+                mock.patch.object(launcher, "browser_enabled", return_value=True),
+                mock.patch.object(launcher, "heartbeat_managed", return_value=True),
+                mock.patch.object(launcher, "open_existing") as open_existing,
+                mock.patch.object(launcher, "record_window"),
+                mock.patch.object(launcher, "show_error"),
+                mock.patch.object(launcher, "record_failure"),
+                mock.patch.object(
+                    launcher.app_control,
+                    "prepare",
+                    return_value={"ok": True, "result": "skip", "reason": "same_version"},
+                ),
+                mock.patch.object(
+                    launcher.app_control,
+                    "inspect",
+                    side_effect=[running, stopped],
+                ),
+                mock.patch.object(
+                    launcher.app_control,
+                    "stop",
+                    return_value={
+                        "ok": True,
+                        "result": "stopped",
+                        "reason": "shutdown_requested",
+                        "method": "api",
+                    },
+                ) as stop,
+                mock.patch.object(launcher.app_control, "clear_shutdown_request"),
+                mock.patch.object(launcher, "start_server", return_value=server) as start_server,
+                mock.patch.object(launcher, "wait_for_endpoint", return_value="http://127.0.0.1:1/?token=x"),
+                mock.patch.object(
+                    launcher,
+                    "open_window",
+                    return_value=(FakeProcess(), "app"),
+                ),
+                mock.patch.object(launcher, "wait_for_window", return_value="window_closed"),
+                mock.patch.object(launcher, "stop_server", side_effect=fake_stop_server),
+            ):
+                code = launcher.run(home, timeout=0.2, dialog=False)
+            rows = [
+                json.loads(line)
+                for line in (home / "logs" / "lifecycle-history.jsonl").read_text(
+                    encoding="utf-8"
+                ).splitlines()
+                if line.strip()
+            ]
+        self.assertEqual(code, 0)
+        stop.assert_called_once()
+        open_existing.assert_not_called()
+        start_server.assert_called_once()
+        exit_row = next(row for row in rows if row.get("event") == "launcher_exit")
+        self.assertEqual(exit_row["result"], "clean")
+        self.assertEqual(exit_row["reason"], "window_closed")
+        self.assertTrue(exit_row["cleanup_ok"])
+        self.assertTrue(exit_row["orphan_replaced"])
 
 
 if __name__ == "__main__":

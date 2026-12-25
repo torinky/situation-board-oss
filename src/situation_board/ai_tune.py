@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from . import ai, ai_fit
+from . import ai, ai_fit, llm_gate, prompt_settings
 from .ai_budget import default_margin, estimate_messages_tokens, estimate_tokens
 from .config import app_data_dir
 
@@ -37,6 +37,11 @@ APPLY_KEYS = {
     "max_tokens_split",
     "max_tokens_split_action",
     "max_tokens_split_chain",
+    "max_input_tokens_classify",
+    "max_input_tokens_daily",
+    "max_input_tokens_weekly",
+    "max_input_tokens_split_action",
+    "max_input_tokens_split_chain",
     "classify_batch_size",
     "max_threads_per_run",
     "max_excerpt_chars",
@@ -209,13 +214,25 @@ def _http(config: dict[str, Any], url: str, payload: dict[str, Any] | None, time
         headers["Authorization"] = f"Bearer {key}"
     request = urllib.request.Request(url, data=data, headers=headers, method="POST" if data else "GET")
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            body = response.read().decode("utf-8", errors="replace")
+        if not llm_gate.wait(60.0):
+            raise ProbeError("cooldown")
+        with llm_gate.slot():
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                body = response.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:
         try:
             detail = exc.read().decode("utf-8", errors="replace")[:600]
         except Exception:  # noqa: BLE001
             detail = ""
+        if exc.code == 429 or exc.code >= 500:
+            headers_obj = getattr(exc, "headers", None)
+            retry_after = llm_gate.parse_retry_after(
+                headers_obj.get("Retry-After") if headers_obj is not None else None
+            )
+            llm_gate.pause(
+                min(60.0, retry_after if retry_after is not None else 1.0),
+                reason=f"http_{exc.code}",
+            )
         raise ProbeError(f"http_{exc.code}", detail) from exc
     except Exception as exc:  # noqa: BLE001
         raise ProbeError(type(exc).__name__, str(exc)[:200]) from exc
@@ -649,7 +666,7 @@ def calibrate(
         "max_tokens_daily": 2000,
         "max_tokens_weekly": 2800,
         "max_tokens_split": 1600,
-        "max_tokens_split_action": 1000,
+        "max_tokens_split_action": 1600,
         "max_tokens_split_chain": 1200,
     }
     if thinking and thinking_control == "budget":
@@ -662,13 +679,38 @@ def calibrate(
     else:
         think_extra = 0
     caps = {key: min(hard_output, value + think_extra) for key, value in base_caps.items()}
+    default_input_caps = {
+        "max_input_tokens_classify": 6000,
+        "max_input_tokens_daily": 5000,
+        "max_input_tokens_weekly": 8000,
+        "max_input_tokens_split_action": 4000,
+        "max_input_tokens_split_chain": 5000,
+    }
+    task_caps = {
+        "classify": caps["max_tokens_classify"],
+        "daily": caps["max_tokens_daily"],
+        "weekly": caps["max_tokens_weekly"],
+        "split_action": caps["max_tokens_split_action"],
+        "split_chain": caps["max_tokens_split_chain"],
+    }
+    input_caps = {
+        key: min(default, max(512, context_window - margin - task_caps[task]))
+        for task, (key, default) in zip(
+            task_caps,
+            default_input_caps.items(),
+        )
+    }
     classify_cap = caps["max_tokens_classify"]
-    hint = ai_fit.classify_hint(config, str(cfg.get("classify_prompt_version") or "classify-v7"))
+    hint = ai_fit.classify_hint(
+        config, prompt_settings.base_version(config, "classify")
+    )
     # 実測があればそれを使う。なければ日本語の本文と 14 項目の出力から見積る。
     per_thread_tokens = hint["in_per_item"] or 260
     per_item_output = hint["out_per_item"] or 110
     input_room = max(512, context_window - margin - classify_cap)
-    batch_by_input = max(1, input_room // max(64, per_thread_tokens))
+    capped_room = max(512, input_caps["max_input_tokens_classify"] - 800)
+    effective_input_room = min(input_room, capped_room)
+    batch_by_input = max(1, effective_input_room // max(64, per_thread_tokens))
     batch_by_output = max(1, classify_cap // max(40, per_item_output))
     batch_size = max(1, min(15, batch_by_input, batch_by_output))
     if hint["items_ceiling"] > 1:
@@ -696,6 +738,7 @@ def calibrate(
         "context_window": context_window,
         "context_margin_tokens": margin,
         **caps,
+        **input_caps,
         "classify_batch_size": batch_size,
         "max_threads_per_run": max_threads,
         "max_excerpt_chars": excerpt_chars,
@@ -715,10 +758,15 @@ def calibrate(
         "max_tokens_daily": f"日次要約の出力上限 {caps['max_tokens_daily']:,}。",
         "max_tokens_weekly": f"週次要約の出力上限 {caps['max_tokens_weekly']:,}。",
         "max_tokens_split": f"旧分割の出力上限 {caps['max_tokens_split']:,}。",
-        "max_tokens_split_action": f"1単位の要処置判定の出力上限 {caps['max_tokens_split_action']:,}。",
+        "max_tokens_split_action": f"複数単位の要処置判定の出力上限 {caps['max_tokens_split_action']:,}。",
         "max_tokens_split_chain": f"チェーン完了の補助の出力上限 {caps['max_tokens_split_chain']:,}。",
+        "max_input_tokens_classify": f"分類1回の入力上限 {input_caps['max_input_tokens_classify']:,}。窓と設定の小さい方。",
+        "max_input_tokens_daily": f"日次1回の入力上限 {input_caps['max_input_tokens_daily']:,}。窓と設定の小さい方。",
+        "max_input_tokens_weekly": f"週次1回の入力上限 {input_caps['max_input_tokens_weekly']:,}。窓と設定の小さい方。",
+        "max_input_tokens_split_action": f"要処置判定1回の入力上限 {input_caps['max_input_tokens_split_action']:,}。複数話題をまとめる範囲。",
+        "max_input_tokens_split_chain": f"チェーン補助1回の入力上限 {input_caps['max_input_tokens_split_chain']:,}。",
         "classify_batch_size": (
-            f"入力の余り {input_room:,} を 1スレッド {per_thread_tokens} で割り、"
+            f"入力の余り {effective_input_room:,}（窓と入力上限の小さい方）を 1スレッド {per_thread_tokens} で割り、"
             f"出力 {classify_cap:,} を 1件 {per_item_output} で割った小さい方。"
             + ("実測値を使った。" if hint["in_per_item"] else "実測がまだないため見積り。")
         ),
@@ -851,7 +899,7 @@ def learned_status(config: dict[str, Any]) -> dict[str, Any]:
 
     保存するのは件数とトークン数だけ。件名、本文、プロンプトは返さない。
     """
-    version = str(_cfg(config).get("classify_prompt_version") or "classify-v7")
+    version = prompt_settings.base_version(config, "classify")
     entry = ai_fit.load(config, "classify", version)
     hint = ai_fit.classify_hint(config, version)
     return {
